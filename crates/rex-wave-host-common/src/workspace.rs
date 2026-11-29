@@ -1,6 +1,7 @@
-//! Workspace resolution for native runners (`ProjectDefault`, `ExistingPath`, `ManagedWorktree`).
+//! Hardened workspace resolution (`ProjectDefault`, `ExistingPath`, `ManagedWorktree`)
+//! shared across ACP and native runners with a single cross-runner `WORKTREE_LOCK`.
 
-use crate::common::scrub_daemon_env;
+use crate::env::scrub_daemon_env;
 use rex_wave_api::wave::{BaseBranch, Workspace};
 use rex_wave_api::{RoleName, WaveSlug};
 use rex_wave_fs::EntryKind;
@@ -46,13 +47,14 @@ fn ensure_real_dir(path: &Path, label: &str) -> Result<(), HostError> {
         .map_err(|e| HostError::Rejected(format!("create {label} {}: {e}", path.display())))
 }
 
-/// Resolves the working directory for `req`, provisioning `<project>/.worktrees/rex-wave/<wave>/<role>`
-/// when `Workspace::ManagedWorktree` is requested inside a Git repository.
-pub async fn resolve_worker_workspace(
+/// Resolves the working directory for `req`, provisioning
+/// `<project>/.worktrees/rex-wave/<wave>/<role>` when `Workspace::ManagedWorktree`
+/// is requested inside a Git repository, and also returns the project display title.
+pub async fn resolve_worker_workspace_with_title(
     req: &SpawnRequest,
     bb_data_dir: Option<&Path>,
-) -> Result<PathBuf, HostError> {
-    let (project_root, _) = resolve_project_workspace_location(&req.project, bb_data_dir)?;
+) -> Result<(PathBuf, String), HostError> {
+    let (project_root, title) = resolve_project_workspace_location(&req.project, bb_data_dir)?;
     if !project_root.is_dir() {
         return Err(HostError::Rejected(format!(
             "project workspace directory does not exist: {}",
@@ -60,8 +62,8 @@ pub async fn resolve_worker_workspace(
         )));
     }
 
-    match &req.agent.workspace {
-        Workspace::ProjectDefault => Ok(project_root),
+    let cwd = match &req.agent.workspace {
+        Workspace::ProjectDefault => project_root,
         Workspace::ExistingPath { path } => {
             let raw = path.to_string_lossy();
             let candidate = if path.is_absolute() || raw.starts_with("~/") {
@@ -79,12 +81,25 @@ pub async fn resolve_worker_workspace(
                     resolved.display()
                 )));
             }
-            Ok(resolved)
+            resolved
         }
         Workspace::ManagedWorktree { base } => {
-            ensure_managed_worktree(&project_root, req, base).await
+            ensure_managed_worktree(&project_root, req, base).await?
         }
-    }
+    };
+    Ok((cwd, title))
+}
+
+/// Resolves the working directory for `req`, provisioning
+/// `<project>/.worktrees/rex-wave/<wave>/<role>` when `Workspace::ManagedWorktree`
+/// is requested inside a Git repository.
+pub async fn resolve_worker_workspace(
+    req: &SpawnRequest,
+    bb_data_dir: Option<&Path>,
+) -> Result<PathBuf, HostError> {
+    resolve_worker_workspace_with_title(req, bb_data_dir)
+        .await
+        .map(|(cwd, _)| cwd)
 }
 
 async fn ensure_managed_worktree(
@@ -336,9 +351,6 @@ async fn verify_or_heal_worktree_for(
         return marker.wave == wave.as_str() && marker.role == role.as_str();
     }
 
-    // Recover from an interrupted prior attempt only when `rex-wave` recorded an explicit
-    // creation-intent marker in `<git-common-dir>/rex-wave-worktree-intents/` before invoking
-    // `git worktree add`, so unrelated user worktrees at the same path are never adopted.
     let expected_wt = canon_proj
         .join(".worktrees")
         .join("rex-wave")

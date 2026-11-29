@@ -1554,66 +1554,15 @@ impl ClaudeBridge {
         thread: &HostThreadId,
         interaction: &HostInteractionId,
         resolution: &InteractionResolution,
-    ) -> Result<(Arc<ClaudeWorkerState>, String), HostError> {
-        let worker = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_thread(thread)
-            .ok_or_else(|| HostError::Rejected(format!("unknown Claude thread {thread}")))?;
-
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Claude thread {thread} is retired"
-            )));
-        }
-
-        if worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
-            return Err(HostError::Unreachable(format!(
-                "Claude thread {thread} stdin is closed"
-            )));
-        }
-
-        let cur_gen = worker.generation.load(Ordering::Acquire);
-        let response_line = {
-            let mut controls = worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            controls.retain(|c| c.generation == cur_gen);
-            let Some(front) = controls.front() else {
-                return Err(HostError::Rejected(format!(
-                    "no pending Claude control_request on {thread}"
-                )));
-            };
-            if &front.interaction.id != interaction {
-                return Err(HostError::Rejected(format!(
-                    "Claude thread {thread} is blocked on {}, not {interaction}",
-                    front.interaction.id
-                )));
-            }
-            encode_claude_control_response(
-                interaction.as_str(),
-                resolution,
-                &front.orig_input,
-                front.permission_suggestions.as_ref(),
-            )?
-        };
-
-        Ok((worker, response_line))
-    }
-
-    async fn resolve_worker(
-        &self,
-        thread: &HostThreadId,
-        interaction: &HostInteractionId,
-        resolution: &InteractionResolution,
-    ) -> Result<(), HostError> {
+    ) -> Result<
+        (
+            Arc<ClaudeWorkerState>,
+            u64,
+            mpsc::UnboundedSender<StdinLine>,
+            String,
+        ),
+        HostError,
+    > {
         let worker = self
             .registry
             .lock()
@@ -1662,6 +1611,18 @@ impl ClaudeBridge {
                 front.permission_suggestions.as_ref(),
             )?
         };
+
+        Ok((worker, stdin_gen, stdin_tx, response_line))
+    }
+
+    async fn resolve_worker(
+        &self,
+        thread: &HostThreadId,
+        interaction: &HostInteractionId,
+        resolution: &InteractionResolution,
+    ) -> Result<(), HostError> {
+        let (worker, stdin_gen, stdin_tx, response_line) =
+            self.validate_resolve_worker(thread, interaction, resolution)?;
 
         if let Err(err) = write_stdin_line(&stdin_tx, response_line, "Claude").await {
             let msg = format!("write Claude control_response for {interaction}: {err}");

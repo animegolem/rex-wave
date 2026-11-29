@@ -7,9 +7,7 @@ use rex_wave_api::read::{
     AgentEvent, AgentEventKind, ContextCategory, ContextCategoryKind, Read, ThreadContextUsage,
     ThreadPageView,
 };
-use rex_wave_api::room::{
-    Body, RoomEnsure, RoomEvent, RoomId, RoomJoin, RoomOrigin, RoomPost, RoomRef,
-};
+use rex_wave_api::room::{Body, RoomEnsure, RoomEvent, RoomJoin, RoomOrigin, RoomPost, RoomRef};
 use rex_wave_api::wave::{
     Activity, BaseBranch, InteractionKind, InteractionResolution, Observation, PendingInteraction,
     PermissionMode, Question, SteerDeliveryMode, WaveEvent, WaveObserve, WaveView, WorkerPhase,
@@ -1824,65 +1822,30 @@ pub fn load_bb_projects_from_dir(dir: &Path) -> BTreeMap<BbProjectId, String> {
 
     let db_path = dir.join("bb.db");
     if db_path.is_file()
-        && let Ok(output) = std::process::Command::new("sqlite3")
-            .args([
-                "-readonly",
-                "-json",
-                &format!("file:{}?mode=ro", db_path.display()),
-                "SELECT id, name FROM projects",
-            ])
-            .output()
-        && output.status.success()
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok(mut stmt) = conn.prepare("SELECT id, name FROM projects")
+        && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
     {
-        parse_project_rows(&val, &mut map);
+        for row in rows.flatten() {
+            let (id_str, name_raw) = row;
+            let name = name_raw.trim();
+            if !name.is_empty()
+                && let Ok(id) = BbProjectId::parse(id_str)
+            {
+                map.insert(id, name.to_owned());
+            }
+        }
     }
     map
 }
 
+use rex_wave_host_common::ErasedBackend;
 pub use rex_wave_runtime::BridgeBackend;
-
-trait ErasedBackend: Send + Sync {
-    fn call_as(&self, me: Principal, cmd: WireCommand) -> BoxFut<'_, Result<WireReply, ApiError>>;
-    fn call_worker(
-        &self,
-        me: Principal,
-        thread: Option<BbThreadId>,
-        cmd: WireCommand,
-    ) -> BoxFut<'_, Result<WireReply, ApiError>>;
-    fn handles_worker_wait_parking(&self) -> bool;
-    fn parked_scope(
-        &self,
-        worker: &Principal,
-        wait: &rex_wave_api::read::Wait,
-    ) -> Option<(Option<RoomId>, Seq)>;
-}
-
-impl<B: BridgeBackend> ErasedBackend for B {
-    fn call_as(&self, me: Principal, cmd: WireCommand) -> BoxFut<'_, Result<WireReply, ApiError>> {
-        let client = self.client(me);
-        Box::pin(async move { client.call_wire(cmd).await })
-    }
-    fn call_worker(
-        &self,
-        me: Principal,
-        thread: Option<BbThreadId>,
-        cmd: WireCommand,
-    ) -> BoxFut<'_, Result<WireReply, ApiError>> {
-        let client = self.worker_client(me, thread);
-        Box::pin(async move { client.call_wire(cmd).await })
-    }
-    fn handles_worker_wait_parking(&self) -> bool {
-        BridgeBackend::handles_worker_wait_parking(self)
-    }
-    fn parked_scope(
-        &self,
-        worker: &Principal,
-        wait: &rex_wave_api::read::Wait,
-    ) -> Option<(Option<RoomId>, Seq)> {
-        self.parked_room_and_since(worker, wait)
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
@@ -10825,7 +10788,7 @@ mod tests {
     use rex_wave_api::board::{BoardEnsure, BoardEvent, BoardId, BoardInfo};
     use rex_wave_api::read::{Page, ThreadPage, Wait};
     use rex_wave_api::room::{
-        Mentions, Posted, RoomEvent, RoomInfo, RoomOrigin, RoomPost, RoomRef,
+        Mentions, Posted, RoomEvent, RoomId, RoomInfo, RoomOrigin, RoomPost, RoomRef,
     };
     use rex_wave_api::wave::{
         AgentSpec, FileSystemGrant, GrantedPermissions, NetworkGrant, UserAnswer, WaveFinish,

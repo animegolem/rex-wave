@@ -1060,7 +1060,7 @@ fn validate_codex_request_answer(
                         .into(),
                 ));
             }
-            validate_codex_raw_permissions_subset_or_profile(perms_obj, requested_permissions)?;
+            validate_codex_raw_permissions_profile(perms_obj, requested_permissions)?;
             Ok(value.clone())
         }
         "item/tool/requestUserInput" => {
@@ -1104,13 +1104,6 @@ fn validate_codex_request_answer(
             "unsupported Codex approval method {other}"
         ))),
     }
-}
-
-fn validate_codex_raw_permissions_subset_or_profile(
-    perms_obj: &Map<String, Value>,
-    requested_permissions: Option<&Value>,
-) -> Result<(), HostError> {
-    validate_codex_raw_permissions_profile(perms_obj, requested_permissions)
 }
 
 pub fn encode_codex_approval_result(
@@ -2155,54 +2148,8 @@ impl CodexBridge {
         interaction: &HostInteractionId,
         resolution: &InteractionResolution,
     ) -> Result<(), HostError> {
-        let worker = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_thread(thread)
-            .ok_or_else(|| HostError::Rejected(format!("unknown Codex thread {thread}")))?;
-
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Codex thread {thread} is retired"
-            )));
-        }
-
-        if worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
-            return Err(HostError::Unreachable(format!(
-                "Codex thread {thread} stdin closed"
-            )));
-        }
-
-        let (rpc_id, result) = {
-            let approvals = worker
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(front) = approvals.front() else {
-                return Err(HostError::Rejected(format!(
-                    "no pending Codex approval on {thread}"
-                )));
-            };
-            if &front.interaction.id != interaction {
-                return Err(HostError::Rejected(format!(
-                    "Codex thread {thread} is blocked on {}, not {interaction}",
-                    front.interaction.id
-                )));
-            }
-            let encoded = encode_codex_approval_result_full(
-                &front.method,
-                resolution,
-                front.requested_permissions.as_ref(),
-                front.question_ids.as_ref(),
-            )?;
-            (front.rpc_id.clone(), encoded)
-        };
+        let (worker, rpc_id, result) =
+            self.validate_resolve_worker(thread, interaction, resolution)?;
 
         if let Err(err) = worker.rpc_respond(rpc_id.clone(), result).await {
             let msg = format!("deliver Codex approval {interaction}: {err}");

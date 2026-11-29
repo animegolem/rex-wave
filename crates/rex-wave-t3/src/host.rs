@@ -33,6 +33,7 @@ use rex_wave_api::wave::{
     WaveObserve, WaveView, WorkerPhase,
 };
 use rex_wave_api::*;
+use rex_wave_host_common::{BoundedPinStore, ErasedBackend};
 pub use rex_wave_runtime::BridgeBackend;
 use rex_wave_runtime::{AgentFeed, BoxFut, LocalClient, Reactor, Router, spawn_reactor};
 use rex_wave_waves::{AgentHost, HostError, SpawnRequest};
@@ -42,16 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, oneshot, watch};
 
-trait ErasedBackend: Send + Sync {
-    fn call_as(&self, me: Principal, cmd: WireCommand) -> BoxFut<'_, Result<WireReply, ApiError>>;
-}
-
-impl<B: BridgeBackend> ErasedBackend for B {
-    fn call_as(&self, me: Principal, cmd: WireCommand) -> BoxFut<'_, Result<WireReply, ApiError>> {
-        let client = self.client(me);
-        Box::pin(async move { client.call_wire(cmd).await })
-    }
-}
+const MAX_SHELL_ACTION_RETRIES: u32 = 30;
 
 #[derive(Clone, Debug, Default)]
 struct PreSpawnT3Suppressions {
@@ -799,48 +791,17 @@ enum ThreadShellAction {
     Removed,
 }
 
-#[derive(Default)]
-struct PinnedModelStore {
-    order: std::collections::VecDeque<(WaveSlug, RoleName, u32)>,
-    entries: HashMap<(WaveSlug, RoleName, u32), String>,
-}
+type PinnedModelStore = BoundedPinStore<(WaveSlug, RoleName, u32), String>;
 
 fn load_t3_model_pins(state_dir: &std::path::Path) -> PinnedModelStore {
     let path = state_dir.join("t3-model-pins.json");
-    let Ok(bytes) = rex_wave_fs::read_regular_bounded(&path, 2 * 1024 * 1024) else {
-        return PinnedModelStore::default();
-    };
-    let Ok(rows) = serde_json::from_slice::<Vec<(WaveSlug, RoleName, u32, String)>>(&bytes) else {
-        return PinnedModelStore::default();
-    };
-    let mut store = PinnedModelStore::default();
-    for (w, r, a, model) in rows {
-        let key = (w, r, a);
-        if !store.entries.contains_key(&key) {
-            store.order.push_back(key.clone());
-        }
-        store.entries.insert(key, model);
-    }
-    store
+    BoundedPinStore::load_rows::<(WaveSlug, RoleName, u32, String), _>(&path, |(w, r, a, m)| {
+        ((w, r, a), m)
+    })
 }
 
-fn save_t3_model_pins(
-    state_dir: &std::path::Path,
-    store: &PinnedModelStore,
-) -> std::io::Result<()> {
-    let path = state_dir.join("t3-model-pins.json");
-    let rows: Vec<(WaveSlug, RoleName, u32, String)> = store
-        .order
-        .iter()
-        .filter_map(|k| {
-            store
-                .entries
-                .get(k)
-                .map(|m| (k.0.clone(), k.1.clone(), k.2, m.clone()))
-        })
-        .collect();
-    let bytes = serde_json::to_vec(&rows).map_err(std::io::Error::other)?;
-    rex_wave_fs::write_atomic_path(&path, &bytes, 0o600, false)
+fn encode_t3_model_pins(store: &PinnedModelStore) -> std::io::Result<Vec<u8>> {
+    store.encode_rows(|k, m| (k.0.clone(), k.1.clone(), k.2, m.clone()))
 }
 
 /// Core bridge to a T3 Code 0.1.11 server. Exposes [`T3Host`] (`AgentHost`) and
@@ -854,6 +815,7 @@ pub struct T3Bridge {
     mirror_lock: tokio::sync::Mutex<()>,
     cmd_nonce: AtomicU64,
     pinned_models: std::sync::Mutex<PinnedModelStore>,
+    pin_io_lock: tokio::sync::Mutex<()>,
     project_names_tx: watch::Sender<Arc<BTreeMap<BbProjectId, String>>>,
     project_names_rx: watch::Receiver<Arc<BTreeMap<BbProjectId, String>>>,
 }
@@ -880,6 +842,7 @@ impl T3Bridge {
             mirror_lock: tokio::sync::Mutex::new(()),
             cmd_nonce: AtomicU64::new(1),
             pinned_models: std::sync::Mutex::new(loaded_pins),
+            pin_io_lock: tokio::sync::Mutex::new(()),
             project_names_tx,
             project_names_rx,
         });
@@ -1317,6 +1280,9 @@ impl T3Bridge {
                         ShellUpdateDisposition::TerminalArchived => break true,
                         ShellUpdateDisposition::RetryNeeded => {
                             retry_attempt = retry_attempt.saturating_add(1);
+                            if retry_attempt >= MAX_SHELL_ACTION_RETRIES {
+                                break matches!(action, ThreadShellAction::Removed);
+                            }
                             if retry_attempt == 1 {
                                 tokio::task::yield_now().await;
                                 continue;
@@ -3717,7 +3683,6 @@ impl T3Bridge {
             .pinned_models
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
             .get(attempt_key)
             .cloned()
         {
@@ -3738,29 +3703,39 @@ impl T3Bridge {
                 ))
             })?
         };
-        let mut pinned = self.pinned_models.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = pinned.entries.get(attempt_key).cloned() {
-            return Ok(existing);
-        }
-        let mut evicted: Option<((WaveSlug, RoleName, u32), String)> = None;
-        if pinned.entries.len() >= 1024
-            && let Some(oldest) = pinned.order.pop_front()
-            && let Some(val) = pinned.entries.remove(&oldest)
-        {
-            evicted = Some((oldest, val));
-        }
-        pinned.order.push_back(attempt_key.clone());
-        pinned.entries.insert(attempt_key.clone(), resolved.clone());
-        if let Some(ref state_dir) = self.cfg.state_dir
-            && let Err(e) = save_t3_model_pins(state_dir, &pinned)
-        {
-            pinned.entries.remove(attempt_key);
-            pinned.order.pop_back();
-            if let Some((old_k, old_v)) = evicted {
-                pinned.order.push_front(old_k.clone());
-                pinned.entries.insert(old_k, old_v);
+        let _io_guard = self.pin_io_lock.lock().await;
+        let (evicted, bytes_opt) = {
+            let mut pinned = self.pinned_models.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = pinned.get(attempt_key).cloned() {
+                return Ok(existing);
             }
-            return Err(HostError::Unreachable(format!("persist T3 model pin: {e}")));
+            let evicted = pinned.insert_if_absent(attempt_key.clone(), resolved.clone());
+            let bytes_opt = if self.cfg.state_dir.is_some() {
+                match encode_t3_model_pins(&pinned) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        pinned.rollback_insert(attempt_key, evicted);
+                        return Err(HostError::Unreachable(format!("encode T3 model pin: {e}")));
+                    }
+                }
+            } else {
+                None
+            };
+            (evicted, bytes_opt)
+        };
+        if let (Some(state_dir), Some(bytes)) = (self.cfg.state_dir.as_ref(), bytes_opt) {
+            let path = state_dir.join("t3-model-pins.json");
+            let write_res = tokio::task::spawn_blocking(move || {
+                PinnedModelStore::write_bytes_atomic(&path, &bytes)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(format!("pin write join error: {e}")))
+            .and_then(|r| r);
+            if let Err(e) = write_res {
+                let mut pinned = self.pinned_models.lock().unwrap_or_else(|e| e.into_inner());
+                pinned.rollback_insert(attempt_key, evicted);
+                return Err(HostError::Unreachable(format!("persist T3 model pin: {e}")));
+            }
         }
         Ok(resolved)
     }

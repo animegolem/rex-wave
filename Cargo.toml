@@ -11,6 +11,7 @@ members = [
     "crates/rex-wave-waves",
     "crates/rex-wave-notify",
     "crates/rex-wave-mailbridge",
+    "crates/rex-wave-host-common",
     "crates/rex-wave-bb",
     "crates/rex-wave-t3",
     "crates/rex-wave-acp",
@@ -62,6 +63,7 @@ rex-wave-board = { path = "crates/rex-wave-board" }
 rex-wave-waves = { path = "crates/rex-wave-waves" }
 rex-wave-notify = { path = "crates/rex-wave-notify" }
 rex-wave-mailbridge = { path = "crates/rex-wave-mailbridge" }
+rex-wave-host-common = { path = "crates/rex-wave-host-common" }
 rex-wave-bb = { path = "crates/rex-wave-bb" }
 rex-wave-t3 = { path = "crates/rex-wave-t3" }
 rex-wave-acp = { path = "crates/rex-wave-acp" }

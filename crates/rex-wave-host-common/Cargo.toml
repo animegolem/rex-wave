@@ -1,0 +1,24 @@
+[package]
+name = "rex-wave-host-common"
+description = "Shared host-runner primitives: hardened git worktree isolation, process-group reaping, daemon env scrubbing, RFC 6455 WebSocket framing, in-memory AgentFeed log, and worker observation/registry helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+rex-wave-api.workspace = true
+rex-wave-fs.workspace = true
+rex-wave-runtime.workspace = true
+rex-wave-transport.workspace = true
+rex-wave-waves.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

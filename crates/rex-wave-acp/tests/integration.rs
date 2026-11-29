@@ -753,7 +753,7 @@ async fn acp_full_lifecycle_streaming_permission_refusal_and_pgroup_reap() {
         "child must lead its own process group"
     );
     let expected_wt = rex_wave_fs::canonicalize_existing_prefix(
-        &repo.join(".worktrees/rex-wave-w-acp-life-author"),
+        &repo.join(".worktrees/rex-wave/w-acp-life/author"),
     )
     .unwrap();
     assert_eq!(
@@ -1447,10 +1447,10 @@ for raw in sys.stdin:
         rex_wave_waves::HostError::Rejected(_)
     ));
 
-    // Symlink alias at `.worktrees/rex-wave-...` pointing to main repo is rejected by ManagedWorktree.
+    // Symlink alias at `.worktrees/rex-wave/<wave>/<role>` pointing to main repo is rejected by ManagedWorktree.
     let git_repo = init_temp_git_repo(tmp.path());
-    std::fs::create_dir_all(git_repo.join(".worktrees")).unwrap();
-    std::os::unix::fs::symlink(&git_repo, git_repo.join(".worktrees/rex-wave-w-symlink-r1"))
+    std::fs::create_dir_all(git_repo.join(".worktrees/rex-wave/w-symlink")).unwrap();
+    std::os::unix::fs::symlink(&git_repo, git_repo.join(".worktrees/rex-wave/w-symlink/r1"))
         .unwrap();
     let symlink_err = host
         .spawn(rex_wave_waves::SpawnRequest {
@@ -1556,9 +1556,9 @@ for raw in sys.stdin:
             .await
     });
     let wait_pid = Instant::now() + Duration::from_secs(5);
-    let pgid: u32 = loop {
+    let pgid: i32 = loop {
         if let Ok(s) = std::fs::read_to_string(&pid_file)
-            && let Ok(n) = s.trim().parse::<u32>()
+            && let Ok(n) = s.trim().parse::<i32>()
         {
             break n;
         }

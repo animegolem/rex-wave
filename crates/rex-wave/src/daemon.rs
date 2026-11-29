@@ -796,8 +796,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         Registry::<Waves>::new(journal.clone(), hub.clone()),
         default_target,
         Some(config_svc.subscribe()),
-    )
-    .with_state_dir(state_dir.clone());
+    );
 
     let room_svc = Registry::<Rooms>::new(journal.clone(), hub.clone());
     let mail_bridge = Arc::new(

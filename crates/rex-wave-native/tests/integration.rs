@@ -141,8 +141,7 @@ impl TestHarness {
             Registry::<Waves>::new(journal.clone(), hub.clone()),
             RunnerKind::Claude,
             Some(config_svc.subscribe()),
-        )
-        .with_state_dir(state_dir.clone());
+        );
 
         let router = Arc::new(Router {
             room: Registry::<Rooms>::new(journal.clone(), hub.clone()),

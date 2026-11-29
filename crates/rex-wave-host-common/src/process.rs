@@ -94,11 +94,11 @@ impl Drop for LiveChild {
 fn classify_spawn_io_error(err: io::Error) -> HostError {
     let permanent_os = matches!(
         err.raw_os_error(),
-        Some(libc_code)
-            if libc_code == rustix::io::Errno::NOENT.raw_os_error()
-                || libc_code == rustix::io::Errno::ACCESS.raw_os_error()
-                || libc_code == rustix::io::Errno::NOTDIR.raw_os_error()
-                || libc_code == rustix::io::Errno::NOEXEC.raw_os_error()
+        Some(code)
+            if code == rustix::io::Errno::NOENT.raw_os_error()
+                || code == rustix::io::Errno::ACCESS.raw_os_error()
+                || code == rustix::io::Errno::NOTDIR.raw_os_error()
+                || code == rustix::io::Errno::NOEXEC.raw_os_error()
     );
     if permanent_os
         || matches!(
@@ -106,9 +106,9 @@ fn classify_spawn_io_error(err: io::Error) -> HostError {
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
         )
     {
-        HostError::Rejected(format!("spawn native worker process: {err}"))
+        HostError::Rejected(format!("spawn worker process: {err}"))
     } else {
-        HostError::Unreachable(format!("spawn native worker process: {err}"))
+        HostError::Unreachable(format!("spawn worker process: {err}"))
     }
 }
 

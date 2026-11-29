@@ -132,10 +132,10 @@ export default async function rexWaveBridge(bb: BbPluginApi) {
         if (daemon === socket) {
           daemon = null;
           watched.clear();
-        }
-        for (const [id, done] of toolCalls) {
-          done({ ok: false, text: "rex-wave daemon disconnected" });
-          toolCalls.delete(id);
+          for (const [id, done] of toolCalls) {
+            done({ ok: false, text: "rex-wave daemon disconnected" });
+            toolCalls.delete(id);
+          }
         }
       },
       onError(_socket, error) {
@@ -246,9 +246,16 @@ export default async function rexWaveBridge(bb: BbPluginApi) {
     (signal: Extract<Up, { t: "thread" }>["signal"]) =>
     async (p: { thread: Thread; error?: string | null }) => {
       const sequence = nextSignalSeq();
-      const meta = await waveMetaOf(p.thread);
+      let meta: WaveMeta | null;
+      try {
+        meta = await waveMetaOf(p.thread);
+      } catch {
+        return;
+      }
       if (!meta) return;
-      if (signal === "created") await bb.storage.kv.set(metaKey(meta), p.thread.id);
+      if (signal === "created") {
+        await bb.storage.kv.set(metaKey(meta), p.thread.id).catch(() => {});
+      }
       up({
         t: "thread",
         signal,
@@ -294,7 +301,12 @@ export default async function rexWaveBridge(bb: BbPluginApi) {
 
   bb.events.on("interaction.pending", async ({ thread, interaction }) => {
     const sequence = nextSignalSeq();
-    const meta = await waveMetaOf(thread);
+    let meta: WaveMeta | null;
+    try {
+      meta = await waveMetaOf(thread);
+    } catch {
+      return;
+    }
     if (meta) {
       up({ t: "interaction", thread_id: thread.id, meta, interaction, sequence });
     }
@@ -378,5 +390,9 @@ export default async function rexWaveBridge(bb: BbPluginApi) {
     daemon?.close(1012, "plugin reload");
     daemon = null;
     watched.clear();
+    for (const [id, done] of toolCalls) {
+      done({ ok: false, text: "rex-wave plugin reloading" });
+      toolCalls.delete(id);
+    }
   });
 }

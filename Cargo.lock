@@ -1502,6 +1502,7 @@ dependencies = [
  "rex-wave-api",
  "rex-wave-board",
  "rex-wave-fs",
+ "rex-wave-host-common",
  "rex-wave-notify",
  "rex-wave-rooms",
  "rex-wave-runtime",
@@ -1534,9 +1535,11 @@ version = "0.1.0"
 dependencies = [
  "rex-wave-api",
  "rex-wave-fs",
+ "rex-wave-host-common",
  "rex-wave-runtime",
  "rex-wave-store",
  "rex-wave-waves",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
@@ -1566,6 +1569,23 @@ dependencies = [
  "rustix",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rex-wave-host-common"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom 0.3.4",
+ "rex-wave-api",
+ "rex-wave-fs",
+ "rex-wave-runtime",
+ "rex-wave-transport",
+ "rex-wave-waves",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1614,6 +1634,7 @@ dependencies = [
  "rex-wave-api",
  "rex-wave-board",
  "rex-wave-fs",
+ "rex-wave-host-common",
  "rex-wave-mailbridge",
  "rex-wave-notify",
  "rex-wave-rooms",
@@ -1684,12 +1705,12 @@ dependencies = [
 name = "rex-wave-t3"
 version = "0.1.0"
 dependencies = [
- "base64",
  "futures-core",
  "futures-util",
  "rex-wave-api",
  "rex-wave-board",
  "rex-wave-fs",
+ "rex-wave-host-common",
  "rex-wave-rooms",
  "rex-wave-runtime",
  "rex-wave-store",

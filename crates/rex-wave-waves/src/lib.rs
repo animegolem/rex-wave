@@ -2066,7 +2066,7 @@ impl<H: AgentHost> WaveConductor<H> {
                             })
                             .await;
                     }
-                    return Err(ApiError::Transport(format!("BB rejected action: {err}")));
+                    return Err(ApiError::Transport(format!("Host rejected action: {err}")));
                 }
             }
         }
