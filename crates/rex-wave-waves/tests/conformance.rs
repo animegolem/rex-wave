@@ -177,11 +177,11 @@ fn step_strategy() -> impl Strategy<Value = WaveStep> {
     ]
 }
 
-fn keys_for(kind: u8) -> Vec<String> {
+fn keys_for(kind: u8) -> Vec<SuppressionKey> {
     match kind {
-        1 => vec!["fe:1:turn_boom".into()],
-        2 => vec!["fp:1:cyber_safeguard".into()],
-        3 => vec!["ft:1:2".into()],
+        1 => vec![SuppressionKey::errored("1", "turn_boom")],
+        2 => vec![SuppressionKey::refused("1", "cyber_safeguard")],
+        3 => vec![SuppressionKey::failure_ticket("ft:1:2")],
         _ => Vec::new(),
     }
 }
@@ -509,7 +509,7 @@ proptest! {
                             if matches!(act, Activity::Idle) {
                                 sticky_refusal_threads.remove(&(role_idx, live_th.clone()));
                             } else if matches!(act, Activity::Refused { .. })
-                                || keys.iter().any(|k| k.starts_with("fp:"))
+                                || keys.iter().any(SuppressionKey::is_refused)
                             {
                                 sticky_refusal_threads.insert((role_idx, live_th.clone()));
                             }
@@ -557,7 +557,7 @@ proptest! {
                     .expect("TurnsSuppressed handled");
                     if !is_finished
                         && !res.0.is_empty()
-                        && keys.iter().any(|k| k.starts_with("fp:"))
+                        && keys.iter().any(SuppressionKey::is_refused)
                     {
                         let applies = match &prev_phase {
                             WorkerPhase::Requested { .. } => true,
@@ -807,7 +807,7 @@ fn pre_spawn_cross_talk_preserves_target_thread_refusal_over_foreign_error() {
             role: author.clone(),
             observation: Observation::turns_suppressed(
                 th_a.clone(),
-                vec!["fp:1:policy_block".into()],
+                vec![SuppressionKey::refused("1", "policy_block")],
             ),
         }),
     )
@@ -821,7 +821,10 @@ fn pre_spawn_cross_talk_preserves_target_thread_refusal_over_foreign_error() {
         WaveCommand::WaveObserve(WaveObserve {
             wave: spec.slug.clone(),
             role: author.clone(),
-            observation: Observation::turns_suppressed(th_b, vec!["fe:1:foreign_crash".into()]),
+            observation: Observation::turns_suppressed(
+                th_b,
+                vec![SuppressionKey::errored("1", "foreign_crash")],
+            ),
         }),
     )
     .expect("suppress B");
@@ -1285,7 +1288,10 @@ fn pre_spawn_candidate_failures_and_metadata_isolate_per_thread() {
         WaveCommand::WaveObserve(WaveObserve {
             wave: spec.slug.clone(),
             role: author.clone(),
-            observation: Observation::turns_suppressed(th_b.clone(), vec!["s1".into()]),
+            observation: Observation::turns_suppressed(
+                th_b.clone(),
+                vec![SuppressionKey::host("s1")],
+            ),
         }),
     )
     .expect("suppress non-failure B");
@@ -1301,7 +1307,7 @@ fn pre_spawn_candidate_failures_and_metadata_isolate_per_thread() {
             observation: Observation::turns_suppressed_with_seq(
                 th_a.clone(),
                 Some(20),
-                vec!["fp:s1:policy_refused".into()],
+                vec![SuppressionKey::refused("s1", "policy_refused")],
             ),
         }),
     )
@@ -1442,7 +1448,10 @@ fn pre_spawn_candidate_failures_and_metadata_isolate_per_thread() {
         WaveCommand::WaveObserve(WaveObserve {
             wave: spec.slug.clone(),
             role: verifier.clone(),
-            observation: Observation::turns_suppressed(th_vb, vec!["fe:s1:other_error".into()]),
+            observation: Observation::turns_suppressed(
+                th_vb,
+                vec![SuppressionKey::errored("s1", "other_error")],
+            ),
         }),
     )
     .expect("ver B err");
@@ -1457,7 +1466,7 @@ fn pre_spawn_candidate_failures_and_metadata_isolate_per_thread() {
             role: verifier.clone(),
             observation: Observation::turns_suppressed(
                 th_va.clone(),
-                vec!["fp:s1:ver_refused".into()],
+                vec![SuppressionKey::refused("s1", "ver_refused")],
             ),
         }),
     )
@@ -1499,7 +1508,7 @@ fn pre_spawn_candidate_failures_and_metadata_isolate_per_thread() {
             role: late_unbound.clone(),
             observation: Observation::turns_suppressed(
                 th_lu.clone(),
-                vec!["fp:s1:unbound_refused".into()],
+                vec![SuppressionKey::refused("s1", "unbound_refused")],
             ),
         }),
     )
@@ -2001,7 +2010,7 @@ fn unbound_fencing_covers_post_completion_refusals_retired_archives_and_pre_spaw
             observation: Observation::turns_suppressed_with_seq(
                 th_auth.clone(),
                 Some(20),
-                vec!["fp:s2:newer_policy".into()],
+                vec![SuppressionKey::refused("s2", "newer_policy")],
             ),
         }),
     )
@@ -2018,7 +2027,7 @@ fn unbound_fencing_covers_post_completion_refusals_retired_archives_and_pre_spaw
             observation: Observation::turns_suppressed_with_seq(
                 th_auth.clone(),
                 Some(10),
-                vec!["fp:s1:stale_policy".into()],
+                vec![SuppressionKey::refused("s1", "stale_policy")],
             ),
         }),
     )
@@ -2092,7 +2101,7 @@ fn unbound_fencing_covers_post_completion_refusals_retired_archives_and_pre_spaw
             observation: Observation::turns_suppressed_with_seq(
                 th_ver_b,
                 Some(5),
-                vec!["fp:s1:foreign_refusal".into()],
+                vec![SuppressionKey::refused("s1", "foreign_refusal")],
             ),
         }),
     )
@@ -2212,7 +2221,7 @@ fn unbound_fencing_covers_post_completion_refusals_retired_archives_and_pre_spaw
             observation: Observation::turns_suppressed_with_seq(
                 th_scout.clone(),
                 Some(12),
-                vec!["fp:s1:post_finish_refusal".into()],
+                vec![SuppressionKey::refused("s1", "post_finish_refusal")],
             ),
         }),
     )

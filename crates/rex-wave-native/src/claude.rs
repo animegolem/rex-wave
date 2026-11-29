@@ -1,9 +1,10 @@
 //! Native Claude Code `stream-json` runner (`ClaudeBridge`, `ClaudeHost`, `ClaudeFeed`).
 
 use crate::common::{
-    BoundedLine, ErasedBackend, MAX_STDOUT_LINE_BYTES, ObserverItem, StdinLine, ThreadEventLog,
-    WorkerRegistry, flush_observer, format_thread_id, parse_prefixed_thread_id,
-    provision_native_worker_token, read_bounded_line, reject_non_empty_granted_permissions,
+    BoundedLine, ErasedBackend, MAX_STDOUT_LINE_BYTES, NativeLifecycle, ObserverItem, StdinLine,
+    ThreadEventLog, WorkerRegistry, emit_post_resolve_activity, emit_worker_activity,
+    flush_observer, format_thread_id, parse_prefixed_thread_id, provision_native_worker_token,
+    push_cancelled_prompts, read_bounded_line, reject_non_empty_granted_permissions,
     revoke_native_worker_token, scrub_daemon_env, spawn_stdin_writer, spawn_worker_observer,
     truncate_summary, write_stdin_line,
 };
@@ -33,8 +34,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::process::Command;
@@ -747,20 +747,66 @@ struct ClaudeTurnQueue {
     queued: VecDeque<String>,
 }
 
-fn push_cancelled_claude_prompts(
-    log_lock: &Mutex<ThreadEventLog>,
-    cancelled: Vec<String>,
-    why: &str,
-) {
-    if cancelled.is_empty() {
-        return;
+impl ClaudeTurnQueue {
+    fn reset_and_drain(&mut self) -> Vec<String> {
+        self.in_flight = false;
+        self.dispatching = false;
+        self.interrupt_pending = false;
+        self.unstarted_prompt = None;
+        self.queued.drain(..).collect()
     }
-    let mut log = log_lock.lock().unwrap_or_else(|e| e.into_inner());
-    for queued in cancelled {
-        let preview = truncate_summary(queued.trim(), 160);
-        log.push_event(AgentEventKind::Other {
-            bb_type: format!("cancelled_queued_prompt ({why}): {preview}"),
-        });
+
+    fn clear_in_flight_and_drain(&mut self) -> Vec<String> {
+        self.in_flight = false;
+        self.interrupt_pending = false;
+        self.unstarted_prompt = None;
+        self.queued.drain(..).collect()
+    }
+}
+
+/// Cohesive per-worker state protected by a single lock so lifecycle, generation,
+/// stdin handle, control queue, and turn queue transitions are atomic.
+struct ClaudeCore {
+    lifecycle: NativeLifecycle,
+    generation: u64,
+    interrupt_seq: u64,
+    session_id: Option<String>,
+    last_model: Option<ModelId>,
+    last_account: Option<String>,
+    stdin_tx: Option<(u64, mpsc::UnboundedSender<StdinLine>)>,
+    pending_controls: VecDeque<PendingClaudeControl>,
+    tool_names: HashMap<String, String>,
+    turn_queue: ClaudeTurnQueue,
+}
+
+impl ClaudeCore {
+    fn new() -> Self {
+        Self {
+            lifecycle: NativeLifecycle::Live,
+            generation: 1,
+            interrupt_seq: 0,
+            session_id: None,
+            last_model: None,
+            last_account: None,
+            stdin_tx: None,
+            pending_controls: VecDeque::new(),
+            tool_names: HashMap::new(),
+            turn_queue: ClaudeTurnQueue {
+                in_flight: true,
+                in_flight_generation: 1,
+                dispatching: false,
+                interrupt_pending: false,
+                unstarted_prompt: None,
+                queued: VecDeque::new(),
+            },
+        }
+    }
+
+    fn begin_retire(&mut self) -> Vec<String> {
+        self.lifecycle.begin_retire();
+        self.pending_controls.clear();
+        self.stdin_tx.take();
+        self.turn_queue.clear_in_flight_and_drain()
     }
 }
 
@@ -773,57 +819,32 @@ struct ClaudeWorkerState {
     worker_token: Option<String>,
     log: Arc<Mutex<ThreadEventLog>>,
     observer: mpsc::UnboundedSender<ObserverItem>,
-    retiring: AtomicBool,
-    retired: AtomicBool,
-    unresumable_dead: AtomicBool,
-    turn_queue: Mutex<ClaudeTurnQueue>,
-    generation: AtomicU64,
-    interrupt_seq: AtomicU64,
-    session_id: Mutex<Option<String>>,
-    last_model: Mutex<Option<ModelId>>,
-    last_account: Mutex<Option<String>>,
-    stdin_tx: Mutex<Option<(u64, mpsc::UnboundedSender<StdinLine>)>>,
+    core: Mutex<ClaudeCore>,
     live_child: tokio::sync::Mutex<Option<LiveChild>>,
-    pending_controls: Mutex<VecDeque<PendingClaudeControl>>,
-    tool_names: Mutex<HashMap<String, String>>,
     turn_lock: tokio::sync::Mutex<()>,
 }
 
 impl ClaudeWorkerState {
+    fn lock_core(&self) -> MutexGuard<'_, ClaudeCore> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn preferred_model_hint(&self) -> Option<String> {
-        self.last_model
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock_core()
+            .last_model
             .as_ref()
             .map(|m| m.as_str().to_owned())
             .or_else(|| self.req.agent.model.as_ref().map(|m| m.as_str().to_owned()))
     }
 
     fn emit_activity(&self, activity: Activity, include_settled: bool) {
-        let (host_seq, settled_seq) = {
-            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.activity = activity.clone();
-            match &activity {
-                Activity::Blocked { interaction } => {
-                    log.pending = Some(interaction.clone());
-                }
-                _ => {
-                    log.pending = None;
-                }
-            }
-            let hseq = log.next_host_seq();
-            let sseq = include_settled.then(|| log.last_event_seq()).flatten();
-            (hseq, sseq)
-        };
-        let _ = self.observer.send(ObserverItem::Observe(
-            Observation::activity_with_seq_and_bounds(
-                activity,
-                self.thread.clone(),
-                Some(host_seq),
-                settled_seq,
-                Vec::new(),
-            ),
-        ));
+        emit_worker_activity(
+            &self.log,
+            &self.observer,
+            &self.thread,
+            activity,
+            include_settled,
+        );
     }
 
     fn emit_runtime_meta_if_changed(
@@ -831,22 +852,24 @@ impl ClaudeWorkerState {
         actual_model: Option<ModelId>,
         actual_account: Option<String>,
     ) {
-        let mut emit_model = None;
-        if let Some(m) = actual_model {
-            let mut slot = self.last_model.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref() != Some(&m) {
-                *slot = Some(m.clone());
+        let (emit_model, emit_account) = {
+            let mut core = self.lock_core();
+            let mut emit_model = None;
+            if let Some(m) = actual_model
+                && core.last_model.as_ref() != Some(&m)
+            {
+                core.last_model = Some(m.clone());
                 emit_model = Some(m);
             }
-        }
-        let mut emit_account = None;
-        if let Some(a) = actual_account {
-            let mut slot = self.last_account.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref() != Some(&a) {
-                *slot = Some(a.clone());
+            let mut emit_account = None;
+            if let Some(a) = actual_account
+                && core.last_account.as_ref() != Some(&a)
+            {
+                core.last_account = Some(a.clone());
                 emit_account = Some(a);
             }
-        }
+            (emit_model, emit_account)
+        };
         if emit_model.is_some() || emit_account.is_some() {
             let _ = self
                 .observer
@@ -879,12 +902,11 @@ impl Drop for ClaudeSpawnGuard {
         if !self.armed {
             return;
         }
-        self.worker.retiring.store(true, Ordering::Release);
-        self.worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        {
+            let mut core = self.worker.lock_core();
+            core.lifecycle.begin_retire();
+            core.stdin_tx.take();
+        }
         claim_and_kill_pgid(&self.pgid_slot);
         revoke_native_worker_token(self.state_dir.as_deref(), &self.thread);
     }
@@ -1009,8 +1031,7 @@ impl ClaudeBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_thread(&thread)
-            && !existing.retiring.load(Ordering::Acquire)
-            && !existing.retired.load(Ordering::Acquire)
+            && !existing.lock_core().lifecycle.is_retiring_or_retired()
         {
             return Ok(thread);
         }
@@ -1049,26 +1070,8 @@ impl ClaudeBridge {
             worker_token,
             log,
             observer,
-            retiring: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-            unresumable_dead: AtomicBool::new(false),
-            turn_queue: Mutex::new(ClaudeTurnQueue {
-                in_flight: true,
-                in_flight_generation: 1,
-                dispatching: false,
-                interrupt_pending: false,
-                unstarted_prompt: None,
-                queued: VecDeque::new(),
-            }),
-            generation: AtomicU64::new(1),
-            interrupt_seq: AtomicU64::new(0),
-            session_id: Mutex::new(None),
-            last_model: Mutex::new(None),
-            last_account: Mutex::new(None),
-            stdin_tx: Mutex::new(None),
+            core: Mutex::new(ClaudeCore::new()),
             live_child: tokio::sync::Mutex::new(None),
-            pending_controls: Mutex::new(VecDeque::new()),
-            tool_names: Mutex::new(HashMap::new()),
             turn_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1090,10 +1093,7 @@ impl ClaudeBridge {
         };
 
         let generation = live.generation;
-        {
-            let mut slot = worker.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
-            *slot = Some((generation, stdin_tx.clone()));
-        }
+        worker.lock_core().stdin_tx = Some((generation, stdin_tx.clone()));
         {
             let mut log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
             log.push_event(AgentEventKind::UserMessage {
@@ -1109,14 +1109,13 @@ impl ClaudeBridge {
         )
         .await
         {
-            worker.retiring.store(true, Ordering::Release);
+            {
+                let mut core = worker.lock_core();
+                core.lifecycle.begin_retire();
+                core.stdin_tx.take();
+            }
             revoke_native_worker_token(self.cfg.state_dir.as_deref(), &thread);
             drop(stdin_tx);
-            worker
-                .stdin_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
             terminate_process_group(&mut live, self.cfg.retire_grace).await;
             cleanup_guard.disarm();
             return Err(HostError::Unreachable(format!(
@@ -1151,25 +1150,18 @@ impl ClaudeBridge {
         record_user_event: bool,
     ) -> Result<(), HostError> {
         let thread = &worker.thread;
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            let cancelled = {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                tq.in_flight = false;
-                tq.dispatching = false;
-                tq.interrupt_pending = false;
-                tq.unstarted_prompt = None;
-                tq.queued.drain(..).collect::<Vec<_>>()
-            };
-            push_cancelled_claude_prompts(&worker.log, cancelled, "retired");
-            return Err(HostError::Rejected(format!(
-                "Claude thread {thread} is retired"
-            )));
-        }
-
         {
-            let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-            tq.in_flight = true;
-            tq.dispatching = true;
+            let mut core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                let cancelled = core.turn_queue.reset_and_drain();
+                drop(core);
+                push_cancelled_prompts(&worker.log, cancelled, "retired");
+                return Err(HostError::Rejected(format!(
+                    "Claude thread {thread} is retired"
+                )));
+            }
+            core.turn_queue.in_flight = true;
+            core.turn_queue.dispatching = true;
         }
 
         struct DispatchCancelGuard<'a> {
@@ -1181,47 +1173,29 @@ impl ClaudeBridge {
                 if !self.armed {
                     return;
                 }
-                let (cancelled, has_live_stdin) = {
-                    let has_stdin = self
-                        .worker
-                        .stdin_tx
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some();
-                    let mut tq = self
-                        .worker
-                        .turn_queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    tq.dispatching = false;
-                    if !has_stdin {
-                        tq.in_flight = false;
-                        tq.interrupt_pending = false;
-                        tq.unstarted_prompt = None;
-                        (tq.queued.drain(..).collect::<Vec<_>>(), false)
-                    } else {
-                        (Vec::new(), true)
-                    }
-                };
-                push_cancelled_claude_prompts(&self.worker.log, cancelled, "dispatch_cancelled");
-                if !has_live_stdin && !self.worker.retiring.load(Ordering::Acquire) {
-                    let can_resume = self
-                        .worker
-                        .session_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .is_some();
-                    if can_resume {
-                        self.worker.emit_activity(Activity::Idle, false);
-                    } else {
-                        self.worker.emit_activity(
-                            Activity::Errored {
+                let (cancelled, post_activity) = {
+                    let mut core = self.worker.lock_core();
+                    core.turn_queue.dispatching = false;
+                    if core.stdin_tx.is_none() {
+                        let cancelled = core.turn_queue.clear_in_flight_and_drain();
+                        let act = if core.lifecycle.is_retiring_or_retired() {
+                            None
+                        } else if core.session_id.is_some() {
+                            Some(Activity::Idle)
+                        } else {
+                            Some(Activity::Errored {
                                 error: "Claude prompt dispatch cancelled before session start"
                                     .into(),
-                            },
-                            false,
-                        );
+                            })
+                        };
+                        (cancelled, act)
+                    } else {
+                        (Vec::new(), None)
                     }
+                };
+                push_cancelled_prompts(&self.worker.log, cancelled, "dispatch_cancelled");
+                if let Some(act) = post_activity {
+                    self.worker.emit_activity(act, false);
                 }
             }
         }
@@ -1235,11 +1209,7 @@ impl ClaudeBridge {
             .await;
         cancel_guard.armed = false;
 
-        worker
-            .turn_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .dispatching = false;
+        worker.lock_core().turn_queue.dispatching = false;
 
         res
     }
@@ -1252,32 +1222,18 @@ impl ClaudeBridge {
     ) -> Result<(), HostError> {
         let thread = &worker.thread;
         let prompt_line = encode_claude_user_turn(prompt_text);
-        let existing_stdin = worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned();
-
-        if existing_stdin.is_none()
-            && worker
-                .session_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
-            let cancelled = {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                tq.in_flight = false;
-                tq.interrupt_pending = false;
-                tq.unstarted_prompt = None;
-                tq.queued.drain(..).collect::<Vec<_>>()
-            };
-            push_cancelled_claude_prompts(&worker.log, cancelled, "session_unavailable");
-            return Err(HostError::Unreachable(format!(
-                "Claude thread {thread} exited before reporting session_id; cannot resume"
-            )));
-        }
+        let existing_stdin = {
+            let mut core = worker.lock_core();
+            if core.stdin_tx.is_none() && core.session_id.is_none() {
+                let cancelled = core.turn_queue.clear_in_flight_and_drain();
+                drop(core);
+                push_cancelled_prompts(&worker.log, cancelled, "session_unavailable");
+                return Err(HostError::Unreachable(format!(
+                    "Claude thread {thread} exited before reporting session_id; cannot resume"
+                )));
+            }
+            core.stdin_tx.clone()
+        };
 
         if record_user_event {
             let mut log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
@@ -1291,99 +1247,74 @@ impl ClaudeBridge {
         let mut sent = false;
         if let Some((cur_gen, tx)) = existing_stdin {
             {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                tq.in_flight = true;
-                tq.in_flight_generation = cur_gen;
-                tq.interrupt_pending = false;
-                tq.unstarted_prompt = Some(prompt_text.to_owned());
+                let mut core = worker.lock_core();
+                core.turn_queue.in_flight = true;
+                core.turn_queue.in_flight_generation = cur_gen;
+                core.turn_queue.interrupt_pending = false;
+                core.turn_queue.unstarted_prompt = Some(prompt_text.to_owned());
             }
             if write_stdin_line(&tx, prompt_line.clone(), "Claude")
                 .await
                 .is_ok()
-            {
-                let still_open = worker
+                && worker
+                    .lock_core()
                     .stdin_tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
-                    .is_some_and(|(g, _)| *g == cur_gen);
-                if still_open {
-                    sent = true;
-                }
+                    .is_some_and(|(g, _)| *g == cur_gen)
+            {
+                sent = true;
             }
         }
 
         if !sent {
-            // Fence generation and transfer turn ownership BEFORE awaiting old-process teardown so
-            // the exiting process's stdout reader cannot clear `in_flight` or emit a stale `Idle`.
-            let next_gen = worker.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                tq.in_flight = true;
-                tq.in_flight_generation = next_gen;
-                tq.interrupt_pending = false;
-                tq.unstarted_prompt = None;
-            }
-            worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            worker
-                .stdin_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-
-            let session_id = match worker
-                .session_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                Some(sid) => sid,
-                None => {
+            // Atomically fence generation, transfer turn ownership, clear old controls/stdin,
+            // and capture session_id BEFORE awaiting old-process teardown so the exiting
+            // process's stdout reader cannot clear `in_flight` or emit a stale `Idle`.
+            let (next_gen, session_id) = {
+                let mut core = worker.lock_core();
+                core.generation = core.generation.saturating_add(1);
+                let next_gen = core.generation;
+                core.turn_queue.in_flight = true;
+                core.turn_queue.in_flight_generation = next_gen;
+                core.turn_queue.interrupt_pending = false;
+                core.turn_queue.unstarted_prompt = None;
+                core.pending_controls.clear();
+                core.stdin_tx.take();
+                let Some(sid) = core.session_id.clone() else {
+                    let cancelled = core.turn_queue.clear_in_flight_and_drain();
+                    drop(core);
                     let msg = format!(
                         "Claude thread {thread} exited before reporting session_id; cannot resume"
                     );
-                    let cancelled = {
-                        let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        tq.in_flight = false;
-                        tq.queued.drain(..).collect::<Vec<_>>()
-                    };
-                    push_cancelled_claude_prompts(&worker.log, cancelled, "session_unavailable");
+                    push_cancelled_prompts(&worker.log, cancelled, "session_unavailable");
                     worker.emit_activity(Activity::Errored { error: msg.clone() }, false);
                     return Err(HostError::Unreachable(msg));
-                }
+                };
+                (next_gen, sid)
             };
 
             if let Some(mut old_live) = worker.live_child.lock().await.take() {
                 terminate_process_group(&mut old_live, Duration::from_millis(200)).await;
             }
 
-            if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-                let cancelled = {
-                    let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    tq.in_flight = false;
-                    tq.queued.drain(..).collect::<Vec<_>>()
-                };
-                push_cancelled_claude_prompts(&worker.log, cancelled, "retired");
-                return Err(HostError::Rejected(format!(
-                    "Claude thread {thread} is retired"
-                )));
+            {
+                let mut core = worker.lock_core();
+                if core.lifecycle.is_retiring_or_retired() {
+                    let cancelled = core.turn_queue.clear_in_flight_and_drain();
+                    drop(core);
+                    push_cancelled_prompts(&worker.log, cancelled, "retired");
+                    return Err(HostError::Rejected(format!(
+                        "Claude thread {thread} is retired"
+                    )));
+                }
             }
 
-            let (mut new_live, _pgid_slot, new_stdin) =
+            let (new_live, _pgid_slot, new_stdin) =
                 match self.spawn_process_for_worker(worker, Some(&session_id), next_gen) {
                     Ok(triple) => triple,
                     Err(err) => {
-                        let cancelled = {
-                            let mut tq =
-                                worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                            tq.in_flight = false;
-                            tq.queued.drain(..).collect::<Vec<_>>()
-                        };
-                        push_cancelled_claude_prompts(&worker.log, cancelled, "respawn_failed");
+                        let cancelled = worker.lock_core().turn_queue.clear_in_flight_and_drain();
+                        push_cancelled_prompts(&worker.log, cancelled, "respawn_failed");
                         worker.emit_activity(
                             Activity::Errored {
                                 error: err.to_string(),
@@ -1393,44 +1324,35 @@ impl ClaudeBridge {
                         return Err(err);
                     }
                 };
-            {
+            let retired = {
                 let mut child_guard = worker.live_child.lock().await;
-                if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire)
-                {
-                    drop(child_guard);
-                    drop(new_stdin);
-                    terminate_process_group(&mut new_live, self.cfg.retire_grace).await;
-                    let cancelled = {
-                        let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        tq.in_flight = false;
-                        tq.queued.drain(..).collect::<Vec<_>>()
-                    };
-                    push_cancelled_claude_prompts(&worker.log, cancelled, "retired");
-                    return Err(HostError::Rejected(format!(
-                        "Claude thread {thread} retired during respawn"
-                    )));
+                let mut core = worker.lock_core();
+                if core.lifecycle.is_retiring_or_retired() {
+                    Some((core.turn_queue.clear_in_flight_and_drain(), new_live))
+                } else {
+                    core.stdin_tx = Some((next_gen, new_stdin.clone()));
+                    *child_guard = Some(new_live);
+                    None
                 }
-                {
-                    let mut slot = worker.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
-                    *slot = Some((next_gen, new_stdin.clone()));
-                }
-                *child_guard = Some(new_live);
+            };
+            if let Some((cancelled, mut new_live)) = retired {
+                drop(new_stdin);
+                terminate_process_group(&mut new_live, self.cfg.retire_grace).await;
+                push_cancelled_prompts(&worker.log, cancelled, "retired");
+                return Err(HostError::Rejected(format!(
+                    "Claude thread {thread} retired during respawn"
+                )));
             }
             if let Err(err) = write_stdin_line(&new_stdin, prompt_line, "Claude").await {
                 let msg = format!("write resumed prompt to Claude stdin: {err}");
                 let cancelled = {
-                    let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    tq.in_flight = false;
-                    tq.queued.drain(..).collect::<Vec<_>>()
+                    let mut core = worker.lock_core();
+                    core.stdin_tx.take();
+                    core.turn_queue.clear_in_flight_and_drain()
                 };
-                push_cancelled_claude_prompts(&worker.log, cancelled, "stdin_error");
+                push_cancelled_prompts(&worker.log, cancelled, "stdin_error");
                 worker.emit_activity(Activity::Errored { error: msg.clone() }, false);
                 drop(new_stdin);
-                worker
-                    .stdin_tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
                 if let Some(mut live) = worker.live_child.lock().await.take() {
                     terminate_process_group(&mut live, self.cfg.retire_grace).await;
                 }
@@ -1455,16 +1377,15 @@ impl ClaudeBridge {
             .ok_or_else(|| HostError::Rejected(format!("unknown Claude thread {thread}")))?;
 
         let _turn_guard = worker.turn_lock.lock().await;
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Claude thread {thread} is retired"
-            )));
-        }
-
-        let cur_gen = worker.generation.load(Ordering::Acquire);
-        let send_interrupt = {
-            let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-            if tq.in_flight {
+        let interrupt_target = {
+            let mut core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                return Err(HostError::Rejected(format!(
+                    "Claude thread {thread} is retired"
+                )));
+            }
+            let cur_gen = core.generation;
+            if core.turn_queue.in_flight {
                 match mode {
                     SteerDeliveryMode::Start => {
                         return Err(HostError::Rejected(format!(
@@ -1472,34 +1393,31 @@ impl ClaudeBridge {
                         )));
                     }
                     SteerDeliveryMode::Auto | SteerDeliveryMode::QueueIfActive => {
-                        tq.queued.push_back(body.as_str().to_owned());
+                        core.turn_queue.queued.push_back(body.as_str().to_owned());
                         return Ok(());
                     }
                     SteerDeliveryMode::Steer | SteerDeliveryMode::SteerIfActive => {
-                        tq.interrupt_pending = true;
-                        tq.queued.push_back(body.as_str().to_owned());
-                        true
+                        core.turn_queue.interrupt_pending = true;
+                        core.turn_queue.queued.push_back(body.as_str().to_owned());
+                        let seq = {
+                            core.interrupt_seq = core.interrupt_seq.saturating_add(1);
+                            core.interrupt_seq
+                        };
+                        Some((seq, core.stdin_tx.clone()))
                     }
                 }
             } else {
-                tq.in_flight = true;
-                tq.in_flight_generation = cur_gen;
-                tq.interrupt_pending = false;
-                tq.unstarted_prompt = None;
-                false
+                core.turn_queue.in_flight = true;
+                core.turn_queue.in_flight_generation = cur_gen;
+                core.turn_queue.interrupt_pending = false;
+                core.turn_queue.unstarted_prompt = None;
+                None
             }
         };
 
-        if send_interrupt {
-            let stdin_pair = worker
-                .stdin_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned();
+        if let Some((seq, stdin_pair)) = interrupt_target {
             let write_err = match stdin_pair {
                 Some((stdin_gen, tx)) => {
-                    let seq = worker.interrupt_seq.fetch_add(1, Ordering::Relaxed) + 1;
                     write_stdin_line(&tx, encode_claude_interrupt_request(seq), "Claude")
                         .await
                         .err()
@@ -1509,23 +1427,23 @@ impl ClaudeBridge {
             };
             if let Some((failed_gen, err)) = write_err {
                 let msg = format!("write Claude interrupt control_request: {err}");
-                if let Some(fg) = failed_gen {
-                    let mut slot = worker.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_some_and(|(g, _)| *g == fg) {
-                        *slot = None;
+                let (cancelled, should_report) = {
+                    let mut core = worker.lock_core();
+                    if let Some(fg) = failed_gen
+                        && core.stdin_tx.as_ref().is_some_and(|(g, _)| *g == fg)
+                    {
+                        core.stdin_tx = None;
                     }
-                }
-                let cancelled = {
-                    let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    if failed_gen.is_none_or(|fg| tq.in_flight_generation == fg) {
-                        tq.in_flight = false;
-                        tq.interrupt_pending = false;
-                        tq.unstarted_prompt = None;
-                    }
-                    tq.queued.drain(..).collect::<Vec<_>>()
+                    let cancelled =
+                        if failed_gen.is_none_or(|fg| core.turn_queue.in_flight_generation == fg) {
+                            core.turn_queue.clear_in_flight_and_drain()
+                        } else {
+                            core.turn_queue.queued.drain(..).collect()
+                        };
+                    (cancelled, !core.lifecycle.is_retiring_or_retired())
                 };
-                push_cancelled_claude_prompts(&worker.log, cancelled, "interrupt_delivery_failed");
-                if !worker.retiring.load(Ordering::Acquire) {
+                push_cancelled_prompts(&worker.log, cancelled, "interrupt_delivery_failed");
+                if should_report {
                     worker.emit_activity(Activity::Errored { error: msg.clone() }, true);
                     if let Some(fg) = failed_gen {
                         let maybe_live = {
@@ -1570,30 +1488,19 @@ impl ClaudeBridge {
             .get_thread(thread)
             .ok_or_else(|| HostError::Rejected(format!("unknown Claude thread {thread}")))?;
 
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Claude thread {thread} is retired"
-            )));
-        }
-
-        let (stdin_gen, stdin_tx) = worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| {
+        let (stdin_gen, stdin_tx, response_line) = {
+            let mut core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                return Err(HostError::Rejected(format!(
+                    "Claude thread {thread} is retired"
+                )));
+            }
+            let (stdin_gen, stdin_tx) = core.stdin_tx.clone().ok_or_else(|| {
                 HostError::Unreachable(format!("Claude thread {thread} stdin is closed"))
             })?;
-
-        let cur_gen = worker.generation.load(Ordering::Acquire);
-        let response_line = {
-            let mut controls = worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            controls.retain(|c| c.generation == cur_gen);
-            let Some(front) = controls.front() else {
+            let cur_gen = core.generation;
+            core.pending_controls.retain(|c| c.generation == cur_gen);
+            let Some(front) = core.pending_controls.front() else {
                 return Err(HostError::Rejected(format!(
                     "no pending Claude control_request on {thread}"
                 )));
@@ -1604,12 +1511,13 @@ impl ClaudeBridge {
                     front.interaction.id
                 )));
             }
-            encode_claude_control_response(
+            let response_line = encode_claude_control_response(
                 interaction.as_str(),
                 resolution,
                 &front.orig_input,
                 front.permission_suggestions.as_ref(),
-            )?
+            )?;
+            (stdin_gen, stdin_tx, response_line)
         };
 
         Ok((worker, stdin_gen, stdin_tx, response_line))
@@ -1626,30 +1534,23 @@ impl ClaudeBridge {
 
         if let Err(err) = write_stdin_line(&stdin_tx, response_line, "Claude").await {
             let msg = format!("write Claude control_response for {interaction}: {err}");
-            {
-                let mut slot = worker.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.as_ref().is_some_and(|(g, _)| *g == stdin_gen) {
-                    *slot = None;
+            let (cancelled, should_report) = {
+                let mut core = worker.lock_core();
+                if core.stdin_tx.as_ref().is_some_and(|(g, _)| *g == stdin_gen) {
+                    core.stdin_tx = None;
                 }
-            }
-            worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|c| c.generation != stdin_gen);
-            let cancelled = {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                if tq.in_flight_generation == stdin_gen {
-                    tq.in_flight = false;
-                    tq.interrupt_pending = false;
-                    tq.unstarted_prompt = None;
-                }
-                tq.queued.drain(..).collect::<Vec<_>>()
+                core.pending_controls.retain(|c| c.generation != stdin_gen);
+                let cancelled = if core.turn_queue.in_flight_generation == stdin_gen {
+                    core.turn_queue.clear_in_flight_and_drain()
+                } else {
+                    core.turn_queue.queued.drain(..).collect()
+                };
+                let should_report =
+                    !core.lifecycle.is_retiring_or_retired() && core.generation == stdin_gen;
+                (cancelled, should_report)
             };
-            push_cancelled_claude_prompts(&worker.log, cancelled, "approval_delivery_failed");
-            if !worker.retiring.load(Ordering::Acquire)
-                && worker.generation.load(Ordering::Acquire) == stdin_gen
-            {
+            push_cancelled_prompts(&worker.log, cancelled, "approval_delivery_failed");
+            if should_report {
                 worker.emit_activity(Activity::Errored { error: msg.clone() }, true);
                 let maybe_live = {
                     let mut guard = worker.live_child.lock().await;
@@ -1667,47 +1568,33 @@ impl ClaudeBridge {
         }
 
         let (popped, next_blocked) = {
-            let latest_gen = worker.generation.load(Ordering::Acquire);
-            let mut controls = worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            controls.retain(|c| c.generation == latest_gen);
+            let mut core = worker.lock_core();
+            let latest_gen = core.generation;
+            core.pending_controls.retain(|c| c.generation == latest_gen);
             if latest_gen == stdin_gen
-                && controls
+                && core
+                    .pending_controls
                     .front()
                     .is_some_and(|f| &f.interaction.id == interaction && f.generation == stdin_gen)
             {
-                controls.pop_front();
-                (true, controls.front().map(|p| p.interaction.clone()))
+                core.pending_controls.pop_front();
+                (
+                    true,
+                    core.pending_controls.front().map(|p| p.interaction.clone()),
+                )
             } else {
                 (false, None)
             }
         };
 
         if popped {
-            match next_blocked {
-                Some(next_interaction) => {
-                    worker.emit_activity(
-                        Activity::Blocked {
-                            interaction: next_interaction,
-                        },
-                        false,
-                    );
-                }
-                None => {
-                    let still_blocked_on_this = {
-                        let log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
-                        matches!(
-                            &log.activity,
-                            Activity::Blocked { interaction: cur } if &cur.id == interaction
-                        )
-                    };
-                    if still_blocked_on_this {
-                        worker.emit_activity(Activity::Working, false);
-                    }
-                }
-            }
+            emit_post_resolve_activity(
+                &worker.log,
+                &worker.observer,
+                &worker.thread,
+                interaction,
+                next_blocked,
+            );
         }
 
         Ok(())
@@ -1730,25 +1617,8 @@ impl ClaudeBridge {
             return Ok(());
         };
 
-        worker.retiring.store(true, Ordering::Release);
-        let cancelled = {
-            let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-            tq.in_flight = false;
-            tq.interrupt_pending = false;
-            tq.unstarted_prompt = None;
-            tq.queued.drain(..).collect::<Vec<_>>()
-        };
-        push_cancelled_claude_prompts(&worker.log, cancelled, "retired");
-        worker
-            .pending_controls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let cancelled = worker.lock_core().begin_retire();
+        push_cancelled_prompts(&worker.log, cancelled, "retired");
 
         if let Some(mut live) = worker.live_child.lock().await.take() {
             terminate_process_group(&mut live, self.cfg.retire_grace).await;
@@ -1769,7 +1639,7 @@ impl ClaudeBridge {
             .unwrap_or_else(|e| e.into_inner())
             .remove(thread);
 
-        if !worker.retired.swap(true, Ordering::AcqRel) {
+        if worker.lock_core().lifecycle.finish_retire() {
             let _ = worker
                 .observer
                 .send(ObserverItem::Observe(Observation::archived_for(
@@ -1792,12 +1662,12 @@ impl ClaudeBridge {
             .unwrap_or_else(|e| e.into_inner())
             .get_thread(thread);
         match worker {
-            Some(w) if w.retired.load(Ordering::Acquire) => Ok(Some(Observation::archived_for(
-                thread.clone(),
-                Some(w.attempt),
-            ))),
-            Some(w) if w.unresumable_dead.load(Ordering::Acquire) => {
-                Ok(Some(Observation::activity_with_bounds(
+            Some(w) => match w.lock_core().lifecycle {
+                NativeLifecycle::Retired => Ok(Some(Observation::archived_for(
+                    thread.clone(),
+                    Some(w.attempt),
+                ))),
+                NativeLifecycle::Dead => Ok(Some(Observation::activity_with_bounds(
                     Activity::Errored {
                         error:
                             "native Claude worker exited before establishing a resumable session"
@@ -1806,9 +1676,9 @@ impl ClaudeBridge {
                     thread.clone(),
                     None,
                     Vec::new(),
-                )))
-            }
-            Some(_) => Ok(None),
+                ))),
+                NativeLifecycle::Live | NativeLifecycle::Retiring => Ok(None),
+            },
             None => {
                 revoke_native_worker_token(self.cfg.state_dir.as_deref(), thread);
                 Ok(Some(Observation::activity_with_bounds(
@@ -1855,7 +1725,7 @@ async fn run_claude_stdout_reader(
     while let Ok(Some(item)) =
         read_bounded_line(&mut reader, &mut scratch, MAX_STDOUT_LINE_BYTES).await
     {
-        if worker.generation.load(Ordering::Acquire) != generation {
+        if worker.lock_core().generation != generation {
             break;
         }
         match item {
@@ -1894,21 +1764,24 @@ async fn run_claude_stdout_reader(
         .and_then(|r| r.ok())
         .unwrap_or_default();
 
-    if worker.retiring.load(Ordering::Acquire) {
-        return;
-    }
-
-    // If a newer generation was already spawned (e.g. `--resume`), reap only our own
-    // process group and never clobber the newer generation's turn or stdin state.
-    if worker.generation.load(Ordering::Acquire) != generation {
-        claim_and_kill_pgid(&pgid_slot);
-        return;
-    }
-
     {
-        let mut slot = worker.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|(g, _)| *g == generation) {
-            slot.take();
+        let mut core = worker.lock_core();
+        if core.lifecycle.is_retiring_or_retired() {
+            return;
+        }
+        // If a newer generation was already spawned (e.g. `--resume`), reap only our own
+        // process group and never clobber the newer generation's turn or stdin state.
+        if core.generation != generation {
+            drop(core);
+            claim_and_kill_pgid(&pgid_slot);
+            return;
+        }
+        if core
+            .stdin_tx
+            .as_ref()
+            .is_some_and(|(g, _)| *g == generation)
+        {
+            core.stdin_tx.take();
         }
     }
 
@@ -1933,68 +1806,60 @@ async fn run_claude_stdout_reader(
         }
     };
 
-    worker
-        .pending_controls
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|c| c.generation != generation);
-
-    if worker.retiring.load(Ordering::Acquire)
-        || worker.generation.load(Ordering::Acquire) != generation
-    {
-        return;
-    }
-
-    let can_resume = worker
-        .session_id
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    if !can_resume {
-        worker.unresumable_dead.store(true, Ordering::Release);
-        revoke_native_worker_token(worker.state_dir.as_deref(), &worker.thread);
-    }
-
-    let (owns_state, mid_turn, resume_target, cancelled_prompts) = {
-        let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-        if tq.dispatching
-            || worker.generation.load(Ordering::Acquire) != generation
-            || (tq.in_flight && tq.in_flight_generation != generation)
-        {
-            (false, false, None, Vec::new())
+    let (owns_state, mid_turn, resume_target, cancelled_prompts, revoke_token) = {
+        let mut core = worker.lock_core();
+        core.pending_controls.retain(|c| c.generation != generation);
+        if core.lifecycle.is_retiring_or_retired() || core.generation != generation {
+            (false, false, None, Vec::new(), false)
         } else {
-            let was_in_flight = tq.in_flight;
-            let unstarted = tq.unstarted_prompt.take();
-            tq.interrupt_pending = false;
-            if exit_status.is_some_and(|s| s.success()) && can_resume {
-                if let Some(p) = unstarted {
-                    let next_gen = worker.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    tq.in_flight = true;
-                    tq.in_flight_generation = next_gen;
-                    (true, was_in_flight, Some((p, false)), Vec::new())
-                } else if let Some(next) = tq.queued.pop_front() {
-                    let next_gen = worker.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    tq.in_flight = true;
-                    tq.in_flight_generation = next_gen;
-                    (true, was_in_flight, Some((next, true)), Vec::new())
-                } else {
-                    tq.in_flight = false;
-                    (true, was_in_flight, None, Vec::new())
-                }
+            let can_resume = core.session_id.is_some();
+            if !can_resume {
+                core.lifecycle.mark_dead();
+            }
+            if core.turn_queue.dispatching
+                || (core.turn_queue.in_flight && core.turn_queue.in_flight_generation != generation)
+            {
+                (false, false, None, Vec::new(), !can_resume)
             } else {
-                tq.in_flight = false;
-                let drained = tq.queued.drain(..).collect::<Vec<_>>();
-                (true, was_in_flight, None, drained)
+                let was_in_flight = core.turn_queue.in_flight;
+                let unstarted = core.turn_queue.unstarted_prompt.take();
+                core.turn_queue.interrupt_pending = false;
+                if exit_status.is_some_and(|s| s.success()) && can_resume {
+                    if let Some(p) = unstarted {
+                        core.generation = core.generation.saturating_add(1);
+                        let next_gen = core.generation;
+                        core.turn_queue.in_flight = true;
+                        core.turn_queue.in_flight_generation = next_gen;
+                        (true, was_in_flight, Some((p, false)), Vec::new(), false)
+                    } else if let Some(next) = core.turn_queue.queued.pop_front() {
+                        core.generation = core.generation.saturating_add(1);
+                        let next_gen = core.generation;
+                        core.turn_queue.in_flight = true;
+                        core.turn_queue.in_flight_generation = next_gen;
+                        (true, was_in_flight, Some((next, true)), Vec::new(), false)
+                    } else {
+                        core.turn_queue.in_flight = false;
+                        (true, was_in_flight, None, Vec::new(), false)
+                    }
+                } else {
+                    core.turn_queue.in_flight = false;
+                    let drained = core.turn_queue.queued.drain(..).collect::<Vec<_>>();
+                    (true, was_in_flight, None, drained, !can_resume)
+                }
             }
         }
     };
+
+    if revoke_token {
+        revoke_native_worker_token(worker.state_dir.as_deref(), &worker.thread);
+    }
 
     if !owns_state {
         return;
     }
 
     if !cancelled_prompts.is_empty() {
-        push_cancelled_claude_prompts(&worker.log, cancelled_prompts, "process_exit");
+        push_cancelled_prompts(&worker.log, cancelled_prompts, "process_exit");
     }
 
     {
@@ -2008,7 +1873,7 @@ async fn run_claude_stdout_reader(
         let w = worker.clone();
         tokio::spawn(async move {
             let _guard = w.turn_lock.lock().await;
-            if !w.retiring.load(Ordering::Acquire) && !w.retired.load(Ordering::Acquire) {
+            if !w.lock_core().lifecycle.is_retiring_or_retired() {
                 let _ = bridge
                     .dispatch_prompt_now(&w, &next_prompt, record_user_event)
                     .await;
@@ -2063,33 +1928,36 @@ fn handle_claude_line(
     last_assistant_usage: &mut Option<ThreadContextUsage>,
     generation: u64,
 ) {
-    if worker.generation.load(Ordering::Acquire) != generation {
-        return;
-    }
-
-    if let Some(sid) = val
-        .get("session_id")
-        .or_else(|| val.get("sessionId"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let ty = val.get("type").and_then(|v| v.as_str());
     {
-        *worker.session_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.to_owned());
-    }
-
-    let Some(ty) = val.get("type").and_then(|v| v.as_str()) else {
-        return;
-    };
-
-    // Only turn-execution frames prove the process consumed a newly written stdin prompt;
-    // ambient frames like `rate_limit_event` or `control_response` must leave `unstarted_prompt`
-    // armed so a process exiting cleanly before reading stdin still triggers `--resume`.
-    if matches!(ty, "assistant" | "user" | "control_request" | "result") {
-        let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-        if tq.in_flight_generation == generation {
-            tq.unstarted_prompt = None;
+        let mut core = worker.lock_core();
+        if core.generation != generation {
+            return;
+        }
+        if let Some(sid) = val
+            .get("session_id")
+            .or_else(|| val.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            core.session_id = Some(sid.to_owned());
+        }
+        // Only turn-execution frames prove the process consumed a newly written stdin prompt;
+        // ambient frames like `rate_limit_event` or `control_response` must leave `unstarted_prompt`
+        // armed so a process exiting cleanly before reading stdin still triggers `--resume`.
+        if matches!(
+            ty,
+            Some("assistant" | "user" | "control_request" | "result")
+        ) && core.turn_queue.in_flight_generation == generation
+        {
+            core.turn_queue.unstarted_prompt = None;
         }
     }
+
+    let Some(ty) = ty else {
+        return;
+    };
 
     match ty {
         "system" => {
@@ -2149,9 +2017,8 @@ fn handle_claude_line(
                                     .to_owned();
                                 if let Some(id) = block.get("id").and_then(|v| v.as_str()) {
                                     worker
+                                        .lock_core()
                                         .tool_names
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
                                         .insert(id.to_owned(), name.clone());
                                 }
                                 let summary = block
@@ -2188,14 +2055,7 @@ fn handle_claude_line(
                     let tool_name = block
                         .get("tool_use_id")
                         .and_then(|v| v.as_str())
-                        .and_then(|id| {
-                            worker
-                                .tool_names
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(id)
-                                .cloned()
-                        })
+                        .and_then(|id| worker.lock_core().tool_names.get(id).cloned())
                         .unwrap_or_else(|| "tool".to_owned());
                     let ok = !block
                         .get("is_error")
@@ -2224,15 +2084,14 @@ fn handle_claude_line(
                 return;
             };
             let next_state = {
-                let mut controls = worker
+                let mut core = worker.lock_core();
+                let was_front = core
                     .pending_controls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let was_front = controls
                     .front()
                     .is_some_and(|p| p.interaction.id.as_str() == req_id_raw);
-                controls.retain(|p| p.interaction.id.as_str() != req_id_raw);
-                was_front.then(|| controls.front().map(|p| p.interaction.clone()))
+                core.pending_controls
+                    .retain(|p| p.interaction.id.as_str() != req_id_raw);
+                was_front.then(|| core.pending_controls.front().map(|p| p.interaction.clone()))
             };
             if let Some(maybe_next) = next_state {
                 match maybe_next {
@@ -2263,9 +2122,8 @@ fn handle_claude_line(
             let subtype = req_obj.get("subtype").and_then(|v| v.as_str());
             if subtype != Some("can_use_tool") {
                 if let Some(tx) = worker
+                    .lock_core()
                     .stdin_tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|(_, tx)| tx.clone())
                 {
@@ -2280,9 +2138,8 @@ fn handle_claude_line(
             }
             let Ok(interaction_id) = HostInteractionId::parse(req_id_raw) else {
                 if let Some(tx) = worker
+                    .lock_core()
                     .stdin_tx
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|(_, tx)| tx.clone())
                 {
@@ -2318,13 +2175,10 @@ fn handle_claude_line(
                 summary: summary.clone(),
             };
             let publish_now = {
-                let mut controls = worker
-                    .pending_controls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                controls.retain(|c| c.generation == generation);
-                let was_empty = controls.is_empty();
-                controls.push_back(PendingClaudeControl {
+                let mut core = worker.lock_core();
+                core.pending_controls.retain(|c| c.generation == generation);
+                let was_empty = core.pending_controls.is_empty();
+                core.pending_controls.push_back(PendingClaudeControl {
                     generation,
                     interaction: interaction.clone(),
                     orig_input,
@@ -2343,17 +2197,11 @@ fn handle_claude_line(
             }
         }
         "result" => {
-            worker
-                .pending_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|c| c.generation != generation);
-
-            let had_model = worker
-                .last_model
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
+            let had_model = {
+                let mut core = worker.lock_core();
+                core.pending_controls.retain(|c| c.generation != generation);
+                core.last_model.is_some()
+            };
             let hint = worker.preferred_model_hint();
             let (model, account) =
                 extract_claude_runtime_meta_with_hint(val, hint.as_deref(), !had_model);
@@ -2383,14 +2231,16 @@ fn handle_claude_line(
             let result_subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
 
             let (owns_turn, effective_activity, next_queued, cancelled_prompts) = {
-                let mut tq = worker.turn_queue.lock().unwrap_or_else(|e| e.into_inner());
-                if worker.generation.load(Ordering::Acquire) != generation
-                    || (tq.in_flight && tq.in_flight_generation != generation)
+                let mut core = worker.lock_core();
+                if core.generation != generation
+                    || (core.turn_queue.in_flight
+                        && core.turn_queue.in_flight_generation != generation)
                 {
                     (false, raw_activity, None, Vec::new())
                 } else {
-                    tq.unstarted_prompt = None;
-                    let was_interrupted = std::mem::replace(&mut tq.interrupt_pending, false);
+                    core.turn_queue.unstarted_prompt = None;
+                    let was_interrupted =
+                        std::mem::replace(&mut core.turn_queue.interrupt_pending, false);
                     let activity = if was_interrupted
                         && result_subtype == "error_during_execution"
                         && !matches!(raw_activity, Activity::Refused { .. })
@@ -2400,17 +2250,17 @@ fn handle_claude_line(
                         raw_activity
                     };
 
-                    if !worker.retiring.load(Ordering::Acquire)
+                    if !core.lifecycle.is_retiring_or_retired()
                         && matches!(activity, Activity::Idle)
-                        && let Some(next) = tq.queued.pop_front()
+                        && let Some(next) = core.turn_queue.queued.pop_front()
                     {
-                        tq.in_flight = true;
-                        tq.in_flight_generation = generation;
+                        core.turn_queue.in_flight = true;
+                        core.turn_queue.in_flight_generation = generation;
                         (true, activity, Some(next), Vec::new())
                     } else {
-                        tq.in_flight = false;
+                        core.turn_queue.in_flight = false;
                         let cancelled = if !matches!(activity, Activity::Idle) {
-                            tq.queued.drain(..).collect::<Vec<_>>()
+                            core.turn_queue.queued.drain(..).collect::<Vec<_>>()
                         } else {
                             Vec::new()
                         };
@@ -2429,7 +2279,7 @@ fn handle_claude_line(
                     Activity::Errored { .. } => "turn_errored",
                     _ => "turn_ended",
                 };
-                push_cancelled_claude_prompts(&worker.log, cancelled_prompts, why);
+                push_cancelled_prompts(&worker.log, cancelled_prompts, why);
             }
 
             if let Some(next_prompt) = next_queued
@@ -2438,7 +2288,7 @@ fn handle_claude_line(
                 let w = worker.clone();
                 tokio::spawn(async move {
                     let _guard = w.turn_lock.lock().await;
-                    if !w.retiring.load(Ordering::Acquire) && !w.retired.load(Ordering::Acquire) {
+                    if !w.lock_core().lifecycle.is_retiring_or_retired() {
                         let _ = bridge.dispatch_prompt_now(&w, &next_prompt, true).await;
                     }
                 });

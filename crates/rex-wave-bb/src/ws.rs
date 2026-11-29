@@ -1,7 +1,7 @@
-use crate::HostError;
 pub(crate) use rex_wave_host_common::ws::{WsInbound, WsReader, WsWriter, parse_ws_url};
 #[cfg(test)]
 pub(crate) use rex_wave_host_common::ws::{read_http_headers, ws_accept};
+use rex_wave_waves::HostError;
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};

@@ -5794,7 +5794,9 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
                     observation: Observation::TurnsSuppressed { keys, .. },
                 }) = &env.event
                     && role.as_str() == "anchorpromo"
-                    && keys.iter().any(|k| k == "o1")
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k, rex_wave_api::wave::SuppressionKey::Host { key } if key == "o1"))
                     && !self.0.swap(true, Ordering::SeqCst)
                 {
                     return Err(StoreError::Backend("injected one failed append".into()));
@@ -6245,13 +6247,21 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
                 }) = &env.event
                 {
                     if role.as_str() == "singlefail"
-                        && keys.iter().any(|k| k == "o1")
+                        && keys
+                            .iter()
+                            .any(|k| matches!(k, rex_wave_api::wave::SuppressionKey::Host { key } if key == "o1"))
                         && self.failed_single.fetch_add(1, Ordering::SeqCst) < 8
                     {
                         return Err(StoreError::Backend("injected single failed append".into()));
                     }
                     if role.as_str() == "beforerefine"
-                        && keys.iter().any(|k| k == "fail_ticket:1:any")
+                        && keys.iter().any(|k| {
+                            matches!(
+                                k,
+                                rex_wave_api::wave::SuppressionKey::FailureTicket { key }
+                                    if key == "fail_ticket:1:any"
+                            )
+                        })
                         && self.failed_anon_ticket.fetch_add(1, Ordering::SeqCst) < 8
                     {
                         return Err(StoreError::Backend(

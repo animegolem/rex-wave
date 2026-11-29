@@ -1,9 +1,10 @@
 //! Native Codex `app-server` stdio JSON-RPC 2.0 runner (`CodexBridge`, `CodexHost`, `CodexFeed`).
 
 use crate::common::{
-    BoundedLine, ErasedBackend, MAX_STDOUT_LINE_BYTES, ObserverItem, StdinLine, ThreadEventLog,
-    WorkerRegistry, flush_observer, format_thread_id, parse_prefixed_thread_id,
-    provision_native_worker_token, read_bounded_line, reject_non_empty_granted_permissions,
+    BoundedLine, ErasedBackend, MAX_STDOUT_LINE_BYTES, NativeLifecycle, ObserverItem, StdinLine,
+    ThreadEventLog, WorkerRegistry, emit_post_resolve_activity, emit_worker_activity,
+    flush_observer, format_thread_id, parse_prefixed_thread_id, provision_native_worker_token,
+    push_cancelled_prompts, read_bounded_line, reject_non_empty_granted_permissions,
     revoke_native_worker_token, scrub_daemon_env, spawn_stdin_writer, spawn_worker_observer,
     truncate_summary, write_stdin_line,
 };
@@ -34,8 +35,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::BufReader;
 use tokio::process::Command;
@@ -1318,23 +1318,6 @@ struct PendingCodexApproval {
     question_ids: Option<HashSet<String>>,
 }
 
-fn push_cancelled_codex_prompts(
-    log_lock: &Mutex<ThreadEventLog>,
-    cancelled: Vec<String>,
-    why: &str,
-) {
-    if cancelled.is_empty() {
-        return;
-    }
-    let mut log = log_lock.lock().unwrap_or_else(|e| e.into_inner());
-    for queued in cancelled {
-        let preview = truncate_summary(queued.trim(), 160);
-        log.push_event(AgentEventKind::Other {
-            bb_type: format!("cancelled_queued_prompt ({why}): {preview}"),
-        });
-    }
-}
-
 /// Wire-ordered per-worker turn state updated synchronously from the stdout reader
 /// so batched `turn/start` response + `turn/started` + `turn/completed` frames never
 /// leave a completed turn marked active.
@@ -1348,6 +1331,50 @@ struct CodexTurnState {
     queued_turns: VecDeque<String>,
 }
 
+impl CodexTurnState {
+    fn clear_and_drain(&mut self) -> Vec<String> {
+        self.in_flight = false;
+        self.active_turn_id = None;
+        self.queued_turns.drain(..).collect()
+    }
+}
+
+/// Cohesive per-worker state protected by a single lock so lifecycle, RPC correlation,
+/// stdin handle, approval queue, and turn state transitions are atomic.
+struct CodexCore {
+    lifecycle: NativeLifecycle,
+    next_rpc_id: u64,
+    codex_thread_id: Option<String>,
+    turn_state: CodexTurnState,
+    streamed_items: HashSet<String>,
+    last_error: Option<Value>,
+    stdin_tx: Option<mpsc::UnboundedSender<StdinLine>>,
+    pending_rpc: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+    pending_approvals: VecDeque<PendingCodexApproval>,
+}
+
+impl CodexCore {
+    fn new(stdin_tx: mpsc::UnboundedSender<StdinLine>) -> Self {
+        Self {
+            lifecycle: NativeLifecycle::Live,
+            next_rpc_id: 1,
+            codex_thread_id: None,
+            turn_state: CodexTurnState::default(),
+            streamed_items: HashSet::new(),
+            last_error: None,
+            stdin_tx: Some(stdin_tx),
+            pending_rpc: HashMap::new(),
+            pending_approvals: VecDeque::new(),
+        }
+    }
+
+    fn fail_all_pending_rpc(&mut self, reason: &str) {
+        for (_, tx) in self.pending_rpc.drain() {
+            let _ = tx.send(Err(reason.to_owned()));
+        }
+    }
+}
+
 struct CodexWorkerState {
     thread: HostThreadId,
     attempt: u32,
@@ -1355,47 +1382,24 @@ struct CodexWorkerState {
     state_dir: Option<PathBuf>,
     log: Arc<Mutex<ThreadEventLog>>,
     observer: mpsc::UnboundedSender<ObserverItem>,
-    retiring: AtomicBool,
-    retired: AtomicBool,
-    process_dead: AtomicBool,
-    next_rpc_id: AtomicU64,
-    codex_thread_id: Mutex<Option<String>>,
-    turn_state: Mutex<CodexTurnState>,
-    streamed_items: Mutex<HashSet<String>>,
-    last_error: Mutex<Option<Value>>,
-    stdin_tx: Mutex<Option<mpsc::UnboundedSender<StdinLine>>>,
+    core: Mutex<CodexCore>,
     live_child: tokio::sync::Mutex<Option<LiveChild>>,
-    pending_rpc: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
-    pending_approvals: Mutex<VecDeque<PendingCodexApproval>>,
     turn_lock: tokio::sync::Mutex<()>,
 }
 
 impl CodexWorkerState {
+    fn lock_core(&self) -> MutexGuard<'_, CodexCore> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn emit_activity(&self, activity: Activity, include_settled: bool) {
-        let (host_seq, settled_seq) = {
-            let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-            log.activity = activity.clone();
-            match &activity {
-                Activity::Blocked { interaction } => {
-                    log.pending = Some(interaction.clone());
-                }
-                _ => {
-                    log.pending = None;
-                }
-            }
-            let hseq = log.next_host_seq();
-            let sseq = include_settled.then(|| log.last_event_seq()).flatten();
-            (hseq, sseq)
-        };
-        let _ = self.observer.send(ObserverItem::Observe(
-            Observation::activity_with_seq_and_bounds(
-                activity,
-                self.thread.clone(),
-                Some(host_seq),
-                settled_seq,
-                Vec::new(),
-            ),
-        ));
+        emit_worker_activity(
+            &self.log,
+            &self.observer,
+            &self.thread,
+            activity,
+            include_settled,
+        );
     }
 
     async fn rpc_call(
@@ -1404,19 +1408,23 @@ impl CodexWorkerState {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, HostError> {
-        let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-        if method == "turn/start" {
-            self.turn_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .turn_start_rpc_ids
-                .insert(id);
-        }
         let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut pending = self.pending_rpc.lock().unwrap_or_else(|e| e.into_inner());
-            pending.insert(id, reply_tx);
-        }
+        let (id, stdin_tx) = {
+            let mut core = self.lock_core();
+            let Some(tx) = core.stdin_tx.clone() else {
+                return Err(HostError::Unreachable(format!(
+                    "Codex thread {} stdin closed",
+                    self.thread
+                )));
+            };
+            let id = core.next_rpc_id;
+            core.next_rpc_id = core.next_rpc_id.saturating_add(1);
+            if method == "turn/start" {
+                core.turn_state.turn_start_rpc_ids.insert(id);
+            }
+            core.pending_rpc.insert(id, reply_tx);
+            (id, tx)
+        };
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -1426,38 +1434,12 @@ impl CodexWorkerState {
         })
         .to_string();
 
-        let stdin_tx = self
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                if method == "turn/start" {
-                    self.turn_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .turn_start_rpc_ids
-                        .remove(&id);
-                }
-                self.pending_rpc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                HostError::Unreachable(format!("Codex thread {} stdin closed", self.thread))
-            })?;
-
         if let Err(err) = write_stdin_line(&stdin_tx, payload, "Codex").await {
+            let mut core = self.lock_core();
             if method == "turn/start" {
-                self.turn_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .turn_start_rpc_ids
-                    .remove(&id);
+                core.turn_state.turn_start_rpc_ids.remove(&id);
             }
-            self.pending_rpc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
+            core.pending_rpc.remove(&id);
             return Err(HostError::Unreachable(format!(
                 "send Codex RPC {method}: {err}"
             )));
@@ -1472,17 +1454,11 @@ impl CodexWorkerState {
                 "Codex process closed while awaiting {method}"
             ))),
             Err(_) => {
+                let mut core = self.lock_core();
                 if method == "turn/start" {
-                    self.turn_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .turn_start_rpc_ids
-                        .remove(&id);
+                    core.turn_state.turn_start_rpc_ids.remove(&id);
                 }
-                self.pending_rpc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
+                core.pending_rpc.remove(&id);
                 Err(HostError::Unreachable(format!(
                     "Codex RPC {method} timed out after {}ms",
                     timeout.as_millis()
@@ -1498,14 +1474,9 @@ impl CodexWorkerState {
             "params": params,
         })
         .to_string();
-        let stdin_tx = self
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                HostError::Unreachable(format!("Codex thread {} stdin closed", self.thread))
-            })?;
+        let stdin_tx = self.lock_core().stdin_tx.clone().ok_or_else(|| {
+            HostError::Unreachable(format!("Codex thread {} stdin closed", self.thread))
+        })?;
         write_stdin_line(&stdin_tx, payload, "Codex")
             .await
             .map_err(|e| HostError::Unreachable(format!("send Codex notification {method}: {e}")))
@@ -1518,24 +1489,12 @@ impl CodexWorkerState {
             "result": result,
         })
         .to_string();
-        let stdin_tx = self
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                HostError::Unreachable(format!("Codex thread {} stdin closed", self.thread))
-            })?;
+        let stdin_tx = self.lock_core().stdin_tx.clone().ok_or_else(|| {
+            HostError::Unreachable(format!("Codex thread {} stdin closed", self.thread))
+        })?;
         write_stdin_line(&stdin_tx, payload, "Codex")
             .await
             .map_err(|e| HostError::Unreachable(format!("send Codex approval response: {e}")))
-    }
-
-    fn fail_all_pending_rpc(&self, reason: &str) {
-        let mut pending = self.pending_rpc.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(reason.to_owned()));
-        }
     }
 }
 
@@ -1558,13 +1517,12 @@ impl Drop for CodexSpawnGuard {
         if !self.armed {
             return;
         }
-        self.worker.retiring.store(true, Ordering::Release);
-        self.worker.fail_all_pending_rpc("Codex handshake aborted");
-        self.worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        {
+            let mut core = self.worker.lock_core();
+            core.lifecycle.begin_retire();
+            core.fail_all_pending_rpc("Codex handshake aborted");
+            core.stdin_tx.take();
+        }
         claim_and_kill_pgid(&self.pgid_slot);
         revoke_native_worker_token(self.state_dir.as_deref(), &self.thread);
     }
@@ -1630,8 +1588,7 @@ impl CodexBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_thread(&thread)
-            && !existing.retiring.load(Ordering::Acquire)
-            && !existing.retired.load(Ordering::Acquire)
+            && !existing.lock_core().lifecycle.is_retiring_or_retired()
         {
             return Ok(thread);
         }
@@ -1709,18 +1666,8 @@ impl CodexBridge {
             state_dir: self.cfg.state_dir.clone(),
             log,
             observer,
-            retiring: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-            process_dead: AtomicBool::new(false),
-            next_rpc_id: AtomicU64::new(1),
-            codex_thread_id: Mutex::new(None),
-            turn_state: Mutex::new(CodexTurnState::default()),
-            streamed_items: Mutex::new(HashSet::new()),
-            last_error: Mutex::new(None),
-            stdin_tx: Mutex::new(Some(stdin_tx)),
+            core: Mutex::new(CodexCore::new(stdin_tx)),
             live_child: tokio::sync::Mutex::new(Some(live)),
-            pending_rpc: Mutex::new(HashMap::new()),
-            pending_approvals: Mutex::new(VecDeque::new()),
             turn_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1741,14 +1688,13 @@ impl CodexBridge {
 
         let handshake_res = self.run_codex_handshake(&worker, &cwd, &req).await;
         if let Err(err) = handshake_res {
-            worker.retiring.store(true, Ordering::Release);
+            {
+                let mut core = worker.lock_core();
+                core.lifecycle.begin_retire();
+                core.fail_all_pending_rpc("Codex handshake failed");
+                core.stdin_tx.take();
+            }
             revoke_native_worker_token(self.cfg.state_dir.as_deref(), &thread);
-            worker.fail_all_pending_rpc("Codex handshake failed");
-            worker
-                .stdin_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
             if let Some(mut live) = worker.live_child.lock().await.take() {
                 terminate_process_group(&mut live, self.cfg.retire_grace).await;
             }
@@ -1845,10 +1791,7 @@ impl CodexBridge {
             })?
             .to_owned();
 
-        *worker
-            .codex_thread_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(codex_tid.clone());
+        worker.lock_core().codex_thread_id = Some(codex_tid.clone());
 
         let actual_model = thread_res
             .get("model")
@@ -1883,10 +1826,7 @@ impl CodexBridge {
             turn_params.insert("outputSchema".into(), schema.clone());
         }
 
-        {
-            let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-            ts.in_flight = true;
-        }
+        worker.lock_core().turn_state.in_flight = true;
         {
             let mut log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
             log.push_event(AgentEventKind::UserMessage {
@@ -1902,9 +1842,9 @@ impl CodexBridge {
             )
             .await
         {
-            let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-            ts.in_flight = false;
-            ts.active_turn_id = None;
+            let mut core = worker.lock_core();
+            core.turn_state.in_flight = false;
+            core.turn_state.active_turn_id = None;
             return Err(err);
         }
 
@@ -1917,18 +1857,17 @@ impl CodexBridge {
         codex_tid: String,
         prompt_text: &str,
     ) -> Result<(), HostError> {
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            let cancelled = {
-                let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-                ts.in_flight = false;
-                ts.active_turn_id = None;
-                ts.queued_turns.drain(..).collect::<Vec<_>>()
-            };
-            push_cancelled_codex_prompts(&worker.log, cancelled, "retired");
-            return Err(HostError::Rejected(format!(
-                "Codex thread {} is retired",
-                worker.thread
-            )));
+        {
+            let mut core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                let cancelled = core.turn_state.clear_and_drain();
+                drop(core);
+                push_cancelled_prompts(&worker.log, cancelled, "retired");
+                return Err(HostError::Rejected(format!(
+                    "Codex thread {} is retired",
+                    worker.thread
+                )));
+            }
         }
 
         let mut params = Map::new();
@@ -1956,14 +1895,13 @@ impl CodexBridge {
             .rpc_call("turn/start", Value::Object(params), self.cfg.rpc_timeout)
             .await
         {
-            let cancelled = {
-                let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-                ts.in_flight = false;
-                ts.active_turn_id = None;
-                ts.queued_turns.drain(..).collect::<Vec<_>>()
+            let (cancelled, should_report) = {
+                let mut core = worker.lock_core();
+                let cancelled = core.turn_state.clear_and_drain();
+                (cancelled, !core.lifecycle.is_retiring_or_retired())
             };
-            push_cancelled_codex_prompts(&worker.log, cancelled, "turn_start_failed");
-            if !worker.retiring.load(Ordering::Acquire) {
+            push_cancelled_prompts(&worker.log, cancelled, "turn_start_failed");
+            if should_report {
                 worker.emit_activity(
                     Activity::Errored {
                         error: err.to_string(),
@@ -1994,24 +1932,17 @@ impl CodexBridge {
             .ok_or_else(|| HostError::Rejected(format!("unknown Codex thread {thread}")))?;
 
         let _turn_guard = worker.turn_lock.lock().await;
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Codex thread {thread} is retired"
-            )));
-        }
-
-        let codex_tid = worker
-            .codex_thread_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
+        let (codex_tid, steer_target) = {
+            let mut core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                return Err(HostError::Rejected(format!(
+                    "Codex thread {thread} is retired"
+                )));
+            }
+            let codex_tid = core.codex_thread_id.clone().ok_or_else(|| {
                 HostError::Rejected(format!("Codex thread {thread} has no active session"))
             })?;
-
-        let steer_target = {
-            let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-            if ts.in_flight {
+            let steer_target = if core.turn_state.in_flight {
                 match mode {
                     SteerDeliveryMode::Start => {
                         return Err(HostError::Rejected(format!(
@@ -2019,23 +1950,28 @@ impl CodexBridge {
                         )));
                     }
                     SteerDeliveryMode::Auto | SteerDeliveryMode::QueueIfActive => {
-                        ts.queued_turns.push_back(body.as_str().to_owned());
+                        core.turn_state
+                            .queued_turns
+                            .push_back(body.as_str().to_owned());
                         return Ok(());
                     }
                     SteerDeliveryMode::Steer | SteerDeliveryMode::SteerIfActive => {
-                        match ts.active_turn_id.clone() {
+                        match core.turn_state.active_turn_id.clone() {
                             Some(tid) => Some(tid),
                             None => {
-                                ts.queued_turns.push_back(body.as_str().to_owned());
+                                core.turn_state
+                                    .queued_turns
+                                    .push_back(body.as_str().to_owned());
                                 return Ok(());
                             }
                         }
                     }
                 }
             } else {
-                ts.in_flight = true;
+                core.turn_state.in_flight = true;
                 None
-            }
+            };
+            (codex_tid, steer_target)
         };
 
         if let Some(expected_turn_id) = steer_target {
@@ -2063,12 +1999,14 @@ impl CodexBridge {
                 }
                 Err(HostError::Rejected(_)) if mode == SteerDeliveryMode::SteerIfActive => {
                     let should_start = {
-                        let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if ts.in_flight {
-                            ts.queued_turns.push_back(body.as_str().to_owned());
+                        let mut core = worker.lock_core();
+                        if core.turn_state.in_flight {
+                            core.turn_state
+                                .queued_turns
+                                .push_back(body.as_str().to_owned());
                             false
                         } else {
-                            ts.in_flight = true;
+                            core.turn_state.in_flight = true;
                             true
                         }
                     };
@@ -2097,29 +2035,19 @@ impl CodexBridge {
             .get_thread(thread)
             .ok_or_else(|| HostError::Rejected(format!("unknown Codex thread {thread}")))?;
 
-        if worker.retiring.load(Ordering::Acquire) || worker.retired.load(Ordering::Acquire) {
-            return Err(HostError::Rejected(format!(
-                "Codex thread {thread} is retired"
-            )));
-        }
-
-        if worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
-        {
-            return Err(HostError::Unreachable(format!(
-                "Codex thread {thread} stdin closed"
-            )));
-        }
-
         let (rpc_id, result) = {
-            let approvals = worker
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(front) = approvals.front() else {
+            let core = worker.lock_core();
+            if core.lifecycle.is_retiring_or_retired() {
+                return Err(HostError::Rejected(format!(
+                    "Codex thread {thread} is retired"
+                )));
+            }
+            if core.stdin_tx.is_none() {
+                return Err(HostError::Unreachable(format!(
+                    "Codex thread {thread} stdin closed"
+                )));
+            }
+            let Some(front) = core.pending_approvals.front() else {
                 return Err(HostError::Rejected(format!(
                     "no pending Codex approval on {thread}"
                 )));
@@ -2153,27 +2081,18 @@ impl CodexBridge {
 
         if let Err(err) = worker.rpc_respond(rpc_id.clone(), result).await {
             let msg = format!("deliver Codex approval {interaction}: {err}");
-            worker.process_dead.store(true, Ordering::Release);
-            worker
-                .stdin_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            worker
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            worker.fail_all_pending_rpc("Codex stdin broken during approval delivery");
-            let cancelled = {
-                let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-                ts.in_flight = false;
-                ts.active_turn_id = None;
-                ts.queued_turns.drain(..).collect::<Vec<_>>()
+            let (cancelled, should_report) = {
+                let mut core = worker.lock_core();
+                core.lifecycle.mark_dead();
+                core.stdin_tx.take();
+                core.pending_approvals.clear();
+                core.fail_all_pending_rpc("Codex stdin broken during approval delivery");
+                let cancelled = core.turn_state.clear_and_drain();
+                (cancelled, !core.lifecycle.is_retiring_or_retired())
             };
-            push_cancelled_codex_prompts(&worker.log, cancelled, "approval_delivery_failed");
+            push_cancelled_prompts(&worker.log, cancelled, "approval_delivery_failed");
             revoke_native_worker_token(worker.state_dir.as_deref(), &worker.thread);
-            if !worker.retiring.load(Ordering::Acquire) {
+            if should_report {
                 worker.emit_activity(Activity::Errored { error: msg.clone() }, true);
                 if let Some(mut live) = worker.live_child.lock().await.take() {
                     terminate_process_group(&mut live, self.cfg.retire_grace).await;
@@ -2183,44 +2102,32 @@ impl CodexBridge {
         }
 
         let (popped, next_blocked) = {
-            let mut approvals = worker
+            let mut core = worker.lock_core();
+            if core
                 .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if approvals
                 .front()
                 .is_some_and(|f| &f.interaction.id == interaction && f.rpc_id == rpc_id)
             {
-                approvals.pop_front();
-                (true, approvals.front().map(|p| p.interaction.clone()))
+                core.pending_approvals.pop_front();
+                (
+                    true,
+                    core.pending_approvals
+                        .front()
+                        .map(|p| p.interaction.clone()),
+                )
             } else {
                 (false, None)
             }
         };
 
         if popped {
-            match next_blocked {
-                Some(next_interaction) => {
-                    worker.emit_activity(
-                        Activity::Blocked {
-                            interaction: next_interaction,
-                        },
-                        false,
-                    );
-                }
-                None => {
-                    let still_blocked_on_this = {
-                        let log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
-                        matches!(
-                            &log.activity,
-                            Activity::Blocked { interaction: cur } if &cur.id == interaction
-                        )
-                    };
-                    if still_blocked_on_this {
-                        worker.emit_activity(Activity::Working, false);
-                    }
-                }
-            }
+            emit_post_resolve_activity(
+                &worker.log,
+                &worker.observer,
+                &worker.thread,
+                interaction,
+                next_blocked,
+            );
         }
         Ok(())
     }
@@ -2242,20 +2149,16 @@ impl CodexBridge {
             return Ok(());
         };
 
-        worker.retiring.store(true, Ordering::Release);
-
-        let codex_tid = worker
-            .codex_thread_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let (turn_id, cancelled) = {
-            let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-            ts.in_flight = false;
-            let drained = ts.queued_turns.drain(..).collect::<Vec<_>>();
-            (ts.active_turn_id.take(), drained)
+        let (codex_tid, turn_id, cancelled) = {
+            let mut core = worker.lock_core();
+            core.lifecycle.begin_retire();
+            let codex_tid = core.codex_thread_id.clone();
+            let turn_id = core.turn_state.active_turn_id.take();
+            core.turn_state.in_flight = false;
+            let cancelled = core.turn_state.queued_turns.drain(..).collect::<Vec<_>>();
+            (codex_tid, turn_id, cancelled)
         };
-        push_cancelled_codex_prompts(&worker.log, cancelled, "retired");
+        push_cancelled_prompts(&worker.log, cancelled, "retired");
 
         if let (Some(ctid), Some(tid)) = (codex_tid, turn_id) {
             let _ = worker
@@ -2267,17 +2170,12 @@ impl CodexBridge {
                 .await;
         }
 
-        worker
-            .pending_approvals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        worker.fail_all_pending_rpc("Codex worker retired");
-        worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        {
+            let mut core = worker.lock_core();
+            core.pending_approvals.clear();
+            core.fail_all_pending_rpc("Codex worker retired");
+            core.stdin_tx.take();
+        }
 
         if let Some(mut live) = worker.live_child.lock().await.take() {
             terminate_process_group(&mut live, self.cfg.retire_grace).await;
@@ -2298,7 +2196,7 @@ impl CodexBridge {
             .unwrap_or_else(|e| e.into_inner())
             .remove(thread);
 
-        if !worker.retired.swap(true, Ordering::AcqRel) {
+        if worker.lock_core().lifecycle.finish_retire() {
             let _ = worker
                 .observer
                 .send(ObserverItem::Observe(Observation::archived_for(
@@ -2321,21 +2219,21 @@ impl CodexBridge {
             .unwrap_or_else(|e| e.into_inner())
             .get_thread(thread);
         match worker {
-            Some(w) if w.retired.load(Ordering::Acquire) => Ok(Some(Observation::archived_for(
-                thread.clone(),
-                Some(w.attempt),
-            ))),
-            Some(w) if w.process_dead.load(Ordering::Acquire) => {
-                Ok(Some(Observation::activity_with_bounds(
+            Some(w) => match w.lock_core().lifecycle {
+                NativeLifecycle::Retired => Ok(Some(Observation::archived_for(
+                    thread.clone(),
+                    Some(w.attempt),
+                ))),
+                NativeLifecycle::Dead => Ok(Some(Observation::activity_with_bounds(
                     Activity::Errored {
                         error: "native Codex app-server process exited".into(),
                     },
                     thread.clone(),
                     None,
                     Vec::new(),
-                )))
-            }
-            Some(_) => Ok(None),
+                ))),
+                NativeLifecycle::Live | NativeLifecycle::Retiring => Ok(None),
+            },
             None => {
                 revoke_native_worker_token(self.cfg.state_dir.as_deref(), thread);
                 Ok(Some(Observation::activity_with_bounds(
@@ -2408,18 +2306,15 @@ async fn run_codex_stdout_reader(
         .and_then(|r| r.ok())
         .unwrap_or_default();
 
-    worker.fail_all_pending_rpc("Codex stdout closed");
-
-    if worker.retiring.load(Ordering::Acquire) {
-        return;
+    {
+        let mut core = worker.lock_core();
+        core.fail_all_pending_rpc("Codex stdout closed");
+        if core.lifecycle.is_retiring_or_retired() {
+            return;
+        }
+        core.lifecycle.mark_dead();
+        core.stdin_tx.take();
     }
-
-    worker.process_dead.store(true, Ordering::Release);
-    worker
-        .stdin_tx
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
     // Codex app-server has no post-exit session resume; revoke its bearer token and reap its group.
     revoke_native_worker_token(worker.state_dir.as_deref(), &worker.thread);
 
@@ -2436,25 +2331,19 @@ async fn run_codex_stdout_reader(
         None
     };
 
-    if worker.retiring.load(Ordering::Acquire) {
-        return;
-    }
-
-    worker
-        .pending_approvals
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-
     let (had_in_flight_or_queued, cancelled_prompts) = {
-        let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-        let active = ts.in_flight || ts.active_turn_id.is_some() || !ts.queued_turns.is_empty();
-        ts.in_flight = false;
-        ts.active_turn_id = None;
-        let drained = ts.queued_turns.drain(..).collect::<Vec<_>>();
+        let mut core = worker.lock_core();
+        if core.lifecycle.is_retiring_or_retired() {
+            return;
+        }
+        core.pending_approvals.clear();
+        let active = core.turn_state.in_flight
+            || core.turn_state.active_turn_id.is_some()
+            || !core.turn_state.queued_turns.is_empty();
+        let drained = core.turn_state.clear_and_drain();
         (active, drained)
     };
-    push_cancelled_codex_prompts(&worker.log, cancelled_prompts, "process_exit");
+    push_cancelled_prompts(&worker.log, cancelled_prompts, "process_exit");
 
     let already_terminal = {
         let log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
@@ -2492,16 +2381,16 @@ fn record_turn_started_wire_ordered(
     status: Option<&str>,
 ) {
     let push_started = {
-        let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
-        if ts.completed_turns.contains(turn_id) {
+        let mut core = worker.lock_core();
+        if core.turn_state.completed_turns.contains(turn_id) {
             return;
         }
         let terminal = status.is_some_and(|s| matches!(s, "completed" | "failed" | "interrupted"));
         if !terminal {
-            ts.in_flight = true;
-            ts.active_turn_id = Some(turn_id.to_owned());
+            core.turn_state.in_flight = true;
+            core.turn_state.active_turn_id = Some(turn_id.to_owned());
         }
-        ts.started_turns.insert(turn_id.to_owned())
+        core.turn_state.started_turns.insert(turn_id.to_owned())
     };
     if push_started {
         worker
@@ -2523,12 +2412,12 @@ fn handle_codex_message(
     // Response to a client->server JSON-RPC request.
     if has_id && !has_method {
         if let Some(id_num) = val.get("id").and_then(|v| v.as_u64()) {
-            let was_turn_start = worker
-                .turn_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .turn_start_rpc_ids
-                .remove(&id_num);
+            let (was_turn_start, pending_tx) = {
+                let mut core = worker.lock_core();
+                let was = core.turn_state.turn_start_rpc_ids.remove(&id_num);
+                let tx = core.pending_rpc.remove(&id_num);
+                (was, tx)
+            };
 
             if was_turn_start
                 && val.get("error").is_none_or(Value::is_null)
@@ -2547,12 +2436,7 @@ fn handle_codex_message(
                 record_turn_started_wire_ordered(worker, turn_id, status);
             }
 
-            if let Some(tx) = worker
-                .pending_rpc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id_num)
-            {
+            if let Some(tx) = pending_tx {
                 if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err
                         .get("message")
@@ -2589,12 +2473,9 @@ fn handle_codex_message(
                 _ => None,
             };
             let publish_now = {
-                let mut approvals = worker
-                    .pending_approvals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let was_empty = approvals.is_empty();
-                approvals.push_back(PendingCodexApproval {
+                let mut core = worker.lock_core();
+                let was_empty = core.pending_approvals.is_empty();
+                core.pending_approvals.push_back(PendingCodexApproval {
                     interaction: interaction.clone(),
                     rpc_id,
                     method: method.to_owned(),
@@ -2612,12 +2493,7 @@ fn handle_codex_message(
             if publish_now {
                 worker.emit_activity(Activity::Blocked { interaction }, false);
             }
-        } else if let Some(tx) = worker
-            .stdin_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+        } else if let Some(tx) = worker.lock_core().stdin_tx.clone() {
             let err_payload = json!({
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -2640,13 +2516,17 @@ fn handle_codex_message(
                 return;
             };
             let next_state = {
-                let mut approvals = worker
+                let mut core = worker.lock_core();
+                let was_front = core
                     .pending_approvals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let was_front = approvals.front().is_some_and(|p| &p.rpc_id == req_id);
-                approvals.retain(|p| &p.rpc_id != req_id);
-                was_front.then(|| approvals.front().map(|p| p.interaction.clone()))
+                    .front()
+                    .is_some_and(|p| &p.rpc_id == req_id);
+                core.pending_approvals.retain(|p| &p.rpc_id != req_id);
+                was_front.then(|| {
+                    core.pending_approvals
+                        .front()
+                        .map(|p| p.interaction.clone())
+                })
             };
             if let Some(maybe_next) = next_state {
                 match maybe_next {
@@ -2702,11 +2582,7 @@ fn handle_codex_message(
                 && !delta.is_empty()
             {
                 if let Some(item_id) = params.get("itemId").and_then(|v| v.as_str()) {
-                    worker
-                        .streamed_items
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(item_id.to_owned());
+                    worker.lock_core().streamed_items.insert(item_id.to_owned());
                 }
                 worker
                     .log
@@ -2720,13 +2596,8 @@ fn handle_codex_message(
         "item/completed" => {
             if let Some(item) = params.get("item") {
                 let item_id = item.get("id").and_then(|v| v.as_str());
-                let already_streamed = item_id.is_some_and(|id| {
-                    worker
-                        .streamed_items
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(id)
-                });
+                let already_streamed =
+                    item_id.is_some_and(|id| worker.lock_core().streamed_items.remove(id));
                 if let Some(ev_kind) = normalize_codex_item_completed(item, already_streamed) {
                     worker
                         .log
@@ -2749,7 +2620,7 @@ fn handle_codex_message(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !will_retry && let Some(err) = params.get("error").filter(|v| !v.is_null()) {
-                *worker.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.clone());
+                worker.lock_core().last_error = Some(err.clone());
                 let msg = err
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -2764,12 +2635,6 @@ fn handle_codex_message(
             }
         }
         "turn/completed" => {
-            worker
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-
             let completed_tid = params
                 .get("turn")
                 .and_then(|t| t.get("id"))
@@ -2778,11 +2643,11 @@ fn handle_codex_message(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
 
-            let prior_err = worker
-                .last_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let prior_err = {
+                let mut core = worker.lock_core();
+                core.pending_approvals.clear();
+                core.last_error.take()
+            };
             {
                 let mut log = worker.log.lock().unwrap_or_else(|e| e.into_inner());
                 log.pending = None;
@@ -2790,30 +2655,30 @@ fn handle_codex_message(
             }
             let activity = classify_codex_turn(params, prior_err.as_ref());
 
-            let (next_queued, cancelled_prompts) = {
-                let mut ts = worker.turn_state.lock().unwrap_or_else(|e| e.into_inner());
+            let (next_queued, codex_tid, cancelled_prompts) = {
+                let mut core = worker.lock_core();
                 if let Some(ref tid) = completed_tid {
-                    ts.completed_turns.insert(tid.clone());
-                    if ts.active_turn_id.as_deref() == Some(tid.as_str()) {
-                        ts.active_turn_id = None;
+                    core.turn_state.completed_turns.insert(tid.clone());
+                    if core.turn_state.active_turn_id.as_deref() == Some(tid.as_str()) {
+                        core.turn_state.active_turn_id = None;
                     }
                 } else {
-                    ts.active_turn_id = None;
+                    core.turn_state.active_turn_id = None;
                 }
-                if !worker.retiring.load(Ordering::Acquire)
+                if !core.lifecycle.is_retiring_or_retired()
                     && matches!(activity, Activity::Idle)
-                    && let Some(next) = ts.queued_turns.pop_front()
+                    && let Some(next) = core.turn_state.queued_turns.pop_front()
                 {
-                    ts.in_flight = true;
-                    (Some(next), Vec::new())
+                    core.turn_state.in_flight = true;
+                    (Some(next), core.codex_thread_id.clone(), Vec::new())
                 } else {
-                    ts.in_flight = false;
+                    core.turn_state.in_flight = false;
                     let drained = if !matches!(activity, Activity::Idle) {
-                        ts.queued_turns.drain(..).collect::<Vec<_>>()
+                        core.turn_state.queued_turns.drain(..).collect::<Vec<_>>()
                     } else {
                         Vec::new()
                     };
-                    (None, drained)
+                    (None, None, drained)
                 }
             };
 
@@ -2823,21 +2688,16 @@ fn handle_codex_message(
                     Activity::Errored { .. } => "turn_errored",
                     _ => "turn_ended",
                 };
-                push_cancelled_codex_prompts(&worker.log, cancelled_prompts, why);
+                push_cancelled_prompts(&worker.log, cancelled_prompts, why);
             }
 
-            if let Some(next_prompt) = next_queued
+            if let (Some(next_prompt), Some(codex_tid)) = (next_queued, codex_tid)
                 && let Some(bridge) = weak_bridge.upgrade()
-                && let Some(codex_tid) = worker
-                    .codex_thread_id
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
             {
                 let w = worker.clone();
                 tokio::spawn(async move {
                     let _guard = w.turn_lock.lock().await;
-                    if !w.retiring.load(Ordering::Acquire) && !w.retired.load(Ordering::Acquire) {
+                    if !w.lock_core().lifecycle.is_retiring_or_retired() {
                         let _ = bridge
                             .start_codex_turn_now(&w, codex_tid, &next_prompt)
                             .await;

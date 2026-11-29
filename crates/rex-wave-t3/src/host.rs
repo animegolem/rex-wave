@@ -29,14 +29,14 @@ use crate::worker_tokens::{WorkerTokenMinter, provision_worker_token, remove_wor
 use rex_wave_api::read::{Read, ThreadPageView};
 use rex_wave_api::room::{Body, RoomEnsure, RoomEvent, RoomJoin, RoomOrigin, RoomPost, RoomRef};
 use rex_wave_api::wave::{
-    Activity, InteractionResolution, Observation, PendingInteraction, SteerDeliveryMode, WaveEvent,
-    WaveObserve, WaveView, WorkerPhase,
+    Activity, InteractionResolution, Observation, PendingInteraction, SteerDeliveryMode,
+    SuppressionKey, WaveEvent, WaveObserve, WaveView, WorkerPhase,
 };
 use rex_wave_api::*;
 use rex_wave_host_common::{BoundedPinStore, ErasedBackend};
 pub use rex_wave_runtime::BridgeBackend;
-use rex_wave_runtime::{AgentFeed, BoxFut, LocalClient, Reactor, Router, spawn_reactor};
-use rex_wave_waves::{AgentHost, HostError, SpawnRequest};
+use rex_wave_runtime::{AgentFeed, BoxFut, EntryMeta, LocalClient, Reactor, Router, spawn_reactor};
+use rex_wave_waves::{AgentHost, HostError, SpawnRequest, WaveState};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +44,23 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const MAX_SHELL_ACTION_RETRIES: u32 = 30;
+
+fn t3_to_suppression_key(raw: String) -> SuppressionKey {
+    if raw.starts_with(FAILURE_TICKET_PREFIX) {
+        SuppressionKey::FailureTicket { key: raw }
+    } else {
+        SuppressionKey::Host { key: raw }
+    }
+}
+
+fn suppression_key_to_t3(key: &SuppressionKey) -> Option<&str> {
+    match key {
+        SuppressionKey::FailureTicket { key } | SuppressionKey::Host { key } if !key.is_empty() => {
+            Some(key.as_str())
+        }
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct PreSpawnT3Suppressions {
@@ -709,19 +726,19 @@ impl StateOwner {
                     {
                         if rec.thread.as_ref() == Some(&thread) {
                             for k in keys {
-                                if !k.is_empty() {
-                                    rec.unsaved_suppressed_keys.remove(&k);
-                                    rec.suppressed_turn_keys.insert(k.clone());
-                                    rec.settled_turn_keys.insert(k);
+                                if let Some(raw) = suppression_key_to_t3(&k) {
+                                    rec.unsaved_suppressed_keys.remove(raw);
+                                    rec.suppressed_turn_keys.insert(raw.to_owned());
+                                    rec.settled_turn_keys.insert(raw.to_owned());
                                 }
                             }
                         } else if rec.thread.is_none() {
                             let pre = rec.pre_spawn_by_thread.entry(thread).or_default();
                             for k in keys {
-                                if !k.is_empty() {
-                                    pre.unsaved_suppressed_keys.remove(&k);
-                                    pre.suppressed_turn_keys.insert(k.clone());
-                                    pre.settled_turn_keys.insert(k);
+                                if let Some(raw) = suppression_key_to_t3(&k) {
+                                    pre.unsaved_suppressed_keys.remove(raw);
+                                    pre.suppressed_turn_keys.insert(raw.to_owned());
+                                    pre.settled_turn_keys.insert(raw.to_owned());
                                 }
                             }
                         }
@@ -2069,7 +2086,10 @@ impl T3Bridge {
             .try_wave_observe(
                 wave.clone(),
                 role.clone(),
-                Observation::turns_suppressed(thread.clone(), keys.clone()),
+                Observation::turns_suppressed(
+                    thread.clone(),
+                    keys.iter().cloned().map(t3_to_suppression_key).collect(),
+                ),
             )
             .await
         {
@@ -2467,9 +2487,7 @@ impl T3Bridge {
         };
         let sys = self.cfg.system_principal.clone();
         let mut cursor = Seq::ORIGIN;
-        let mut spawned_thread: Option<BbThreadId> = None;
-        let mut pre_spawn_keys: BTreeMap<BbThreadId, Vec<String>> = BTreeMap::new();
-        let mut bound_keys: Vec<String> = Vec::new();
+        let mut wave_state = WaveState::default();
         let mut reached_end = false;
         loop {
             let Ok(WireReply::Read(page)) = backend
@@ -2493,58 +2511,12 @@ impl T3Bridge {
             let count = page.entries.len();
             for env in &page.entries {
                 if let Event::Wave(ev) = &env.event {
-                    match ev {
-                        WaveEvent::WorkerRequested { role: r, .. } if r == role => {
-                            spawned_thread = None;
-                            pre_spawn_keys.clear();
-                            bound_keys.clear();
-                        }
-                        WaveEvent::WorkerObserved {
-                            role: r,
-                            observation: Observation::Spawned { thread: th, .. },
-                        } if r == role => {
-                            if spawned_thread.as_ref() != Some(th) {
-                                bound_keys = if spawned_thread.is_none() {
-                                    pre_spawn_keys.remove(th).unwrap_or_default()
-                                } else {
-                                    Vec::new()
-                                };
-                                pre_spawn_keys.clear();
-                                spawned_thread = Some(th.clone());
-                            }
-                        }
-                        WaveEvent::WorkerObserved {
-                            role: r,
-                            observation:
-                                Observation::TurnsSuppressed {
-                                    thread: th,
-                                    keys: ks,
-                                    ..
-                                },
-                        } if r == role => {
-                            if !is_t3_thread_id(th) {
-                                continue;
-                            }
-                            if let Some(ref sp) = spawned_thread {
-                                if sp != th {
-                                    continue;
-                                }
-                                for k in ks {
-                                    if !k.is_empty() {
-                                        bound_keys.push(k.clone());
-                                    }
-                                }
-                            } else {
-                                let entry = pre_spawn_keys.entry(th.clone()).or_default();
-                                for k in ks {
-                                    if !k.is_empty() {
-                                        entry.push(k.clone());
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    let meta = EntryMeta {
+                        seq: env.seq,
+                        at: env.at,
+                        by: env.by.clone(),
+                    };
+                    wave_state.apply_event(ev, &meta);
                 }
             }
             if count < 500 {
@@ -2553,10 +2525,18 @@ impl T3Bridge {
             }
         }
         if reached_end {
-            let matching = if let Some(ref sp) = spawned_thread {
-                if sp == thread { bound_keys } else { Vec::new() }
+            let matching = if is_t3_thread_id(thread) {
+                wave_state
+                    .worker_suppressed_keys_for_thread(role, thread)
+                    .map(|set| {
+                        set.iter()
+                            .filter_map(suppression_key_to_t3)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
             } else {
-                pre_spawn_keys.remove(thread).unwrap_or_default()
+                Vec::new()
             };
             let _ = self.state.send(StateMsg::ApplyHydratedSuppressions {
                 wave: wave.clone(),
@@ -2716,23 +2696,12 @@ impl T3Bridge {
                         if let Ok(k) = mirror_idem_key(wave, role, thread, a) {
                             exact_keys.push(k);
                         }
-                        if let Some(lk) =
-                            rex_wave_waves::legacy_truncated_mirror_idem_key(wave, role, thread, a)
-                        {
-                            legacy_keys.push(lk);
-                        }
                     }
                     for lba in &c.legacy_body_anchors {
                         if let Ok(k) = mirror_idem_key(wave, role, thread, lba)
                             && !legacy_keys.contains(&k)
                         {
                             legacy_keys.push(k);
-                        }
-                        if let Some(lk) = rex_wave_waves::legacy_truncated_mirror_idem_key(
-                            wave, role, thread, lba,
-                        ) && !legacy_keys.contains(&lk)
-                        {
-                            legacy_keys.push(lk);
                         }
                     }
                     let trimmed = truncate_with_notice(&c.text, 64 * 1024);
@@ -3202,7 +3171,14 @@ impl T3Bridge {
                             .try_wave_observe(
                                 wave.clone(),
                                 role.clone(),
-                                Observation::turns_suppressed(thread.clone(), turn_keys.clone()),
+                                Observation::turns_suppressed(
+                                    thread.clone(),
+                                    turn_keys
+                                        .iter()
+                                        .cloned()
+                                        .map(t3_to_suppression_key)
+                                        .collect(),
+                                ),
                             )
                             .await
                     {
@@ -3288,25 +3264,11 @@ impl T3Bridge {
 
             let mut exact_idem_keys = vec![idem_key.clone()];
             let mut legacy_trunc_keys = Vec::new();
-            if let Some(lk) = rex_wave_waves::legacy_truncated_mirror_idem_key(
-                wave,
-                role,
-                thread,
-                &completed.anchor,
-            ) {
-                legacy_trunc_keys.push(lk);
-            }
             for alt in &completed.alt_anchors {
                 if let Ok(ak) = mirror_idem_key(wave, role, thread, alt)
                     && !exact_idem_keys.contains(&ak)
                 {
                     exact_idem_keys.push(ak);
-                }
-                if let Some(lk) =
-                    rex_wave_waves::legacy_truncated_mirror_idem_key(wave, role, thread, alt)
-                    && !legacy_trunc_keys.contains(&lk)
-                {
-                    legacy_trunc_keys.push(lk);
                 }
             }
             for lba in &completed.legacy_body_anchors {
@@ -3314,12 +3276,6 @@ impl T3Bridge {
                     && !legacy_trunc_keys.contains(&bk)
                 {
                     legacy_trunc_keys.push(bk);
-                }
-                if let Some(lk) =
-                    rex_wave_waves::legacy_truncated_mirror_idem_key(wave, role, thread, lba)
-                    && !legacy_trunc_keys.contains(&lk)
-                {
-                    legacy_trunc_keys.push(lk);
                 }
             }
 

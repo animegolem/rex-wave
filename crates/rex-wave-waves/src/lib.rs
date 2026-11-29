@@ -66,64 +66,24 @@ pub fn mirror_idem_key(
     IdemKey::parse(format!("wave:{wave}:turn:{role}:h{hex}"))
 }
 
-/// Pre-PR-27 BB turn-mirror idempotency key for inputs exceeding 256 bytes,
-/// preserved solely to recognize already-journaled rows across upgrades.
-pub fn legacy_truncated_mirror_idem_key(
-    wave: &WaveSlug,
-    role: &RoleName,
-    thread: &HostThreadId,
-    anchor: &str,
-) -> Option<IdemKey> {
-    let raw = format!("wave:{wave}:turn:{role}:{thread}:{anchor}");
-    if raw.len() <= 256 {
-        return None;
-    }
-    let mut end = 256usize;
-    while !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    IdemKey::parse(&raw[..end]).ok()
-}
-
 pub fn is_legacy_mirror_idem_key(idem: &IdemKey) -> bool {
     idem.as_str().starts_with("wave:") && idem.as_str().contains(":turn:")
 }
 
-/// Classifies whether `idem` matches an existing pre-upgrade BB turn-mirror row for
-/// `(wave, role, thread)`. Returns `Some(true)` for an exact full start-anchor match
-/// (`s<turn_start_seq>`), `Some(false)` for a 256-byte-truncated start or end key that
-/// requires chronological turn-to-post reconciliation, or `None` when `idem` cannot
-/// belong to this completed turn. Start-anchored keys (`s<N>`) never match without a
-/// recovered `turn_start_seq`.
-pub fn classify_legacy_bb_mirror_idem(
+/// Returns `true` when `idem` is an exact start-anchored (`s<turn_start_seq>`)
+/// turn-mirror idempotency key for `(wave, role, thread)`.
+pub fn matches_bb_start_anchor_mirror_idem(
     idem: &IdemKey,
     wave: &WaveSlug,
     role: &RoleName,
     thread: &HostThreadId,
-    turn_start_seq: Option<u64>,
-    turn_end_seq: u64,
-) -> Option<bool> {
-    if let Some(s) = turn_start_seq {
-        let start_anchor = format!("s{s}");
-        if mirror_idem_key(wave, role, thread, &start_anchor)
-            .ok()
-            .as_ref()
-            == Some(idem)
-        {
-            return Some(true);
-        }
-        if legacy_truncated_mirror_idem_key(wave, role, thread, &start_anchor).as_ref()
-            == Some(idem)
-        {
-            return Some(false);
-        }
-    }
-
-    let end_anchor = format!("e{turn_end_seq}");
-    if legacy_truncated_mirror_idem_key(wave, role, thread, &end_anchor).as_ref() == Some(idem) {
-        return Some(false);
-    }
-    None
+    turn_start_seq: u64,
+) -> bool {
+    let start_anchor = format!("s{turn_start_seq}");
+    mirror_idem_key(wave, role, thread, &start_anchor)
+        .ok()
+        .as_ref()
+        == Some(idem)
 }
 
 pub fn worker_step(phase: &WorkerPhase, obs: &Observation) -> Result<WorkerPhase, String> {
@@ -350,10 +310,31 @@ struct WorkerRecord {
     meta: WorkerRuntimeMeta,
     pending_meta_by_thread: BTreeMap<BbThreadId, (Option<ModelId>, Option<String>)>,
     pending_host_seq_by_thread: BTreeMap<BbThreadId, u64>,
-    suppressed_by_thread: BTreeMap<BbThreadId, BTreeSet<String>>,
+    suppressed_by_thread: BTreeMap<BbThreadId, BTreeSet<SuppressionKey>>,
     settled_seq_by_thread: BTreeMap<BbThreadId, u64>,
     last_activity_host_seq: u64,
     unsettled_failure: UnsettledFailure,
+}
+
+fn filter_new_suppression_keys(
+    keys: &[SuppressionKey],
+    recorded: Option<&BTreeSet<SuppressionKey>>,
+    disallow_failure_markers: bool,
+) -> Vec<SuppressionKey> {
+    let mut clean: Vec<SuppressionKey> = Vec::new();
+    for key in keys {
+        let Some(norm) = key.normalized() else {
+            continue;
+        };
+        if disallow_failure_markers && norm.is_failure_marker() {
+            continue;
+        }
+        if recorded.is_some_and(|set| set.contains(&norm)) || clean.contains(&norm) {
+            continue;
+        }
+        clean.push(norm);
+    }
+    clean
 }
 
 fn is_foreign_runner_thread(provider: &ProviderId, obs_th: &BbThreadId) -> bool {
@@ -385,6 +366,39 @@ pub struct WaveState {
 }
 
 impl WaveState {
+    /// Folds a committed [`WaveEvent`] into `self` using the authoritative
+    /// [`Waves::evolve`] transition logic so host bridges share one state fold.
+    pub fn apply_event(&mut self, event: &WaveEvent, meta: &EntryMeta) {
+        <Waves as Decider>::evolve(self, event, meta);
+    }
+
+    /// Returns the durable suppression keys recorded for `(role, thread)` when
+    /// `thread` matches the worker's currently bound thread (or while the worker
+    /// is still unbound / pre-spawn).
+    pub fn worker_suppressed_keys_for_thread(
+        &self,
+        role: &RoleName,
+        thread: &BbThreadId,
+    ) -> Option<&BTreeSet<SuppressionKey>> {
+        let rec = self.workers.get(role)?;
+        let matches_thread = match &rec.phase {
+            WorkerPhase::Live { thread: t, .. }
+            | WorkerPhase::Retiring { thread: t, .. }
+            | WorkerPhase::Retired {
+                thread: Some(t), ..
+            } => t == thread,
+            WorkerPhase::Requested { .. } | WorkerPhase::Retired { thread: None, .. } => true,
+            WorkerPhase::Failed { .. } => false,
+        };
+        matches_thread
+            .then(|| rec.suppressed_by_thread.get(thread))
+            .flatten()
+    }
+
+    pub fn worker_phase(&self, role: &RoleName) -> Option<&WorkerPhase> {
+        self.workers.get(role).map(|r| &r.phase)
+    }
+
     fn require_started<'a>(&'a self, wave: &WaveSlug) -> Result<&'a WaveSpec, ApiError> {
         self.spec.as_ref().ok_or_else(|| ApiError::NotFound {
             what: format!("wave {wave}"),
@@ -823,27 +837,11 @@ impl Decider for Waves {
                                 WorkerPhase::Requested { .. }
                                     | WorkerPhase::Retired { thread: None, .. }
                             );
-                    let recorded_for_thread = rec.suppressed_by_thread.get(thread);
-                    let mut clean: Vec<String> = Vec::new();
-                    for key in keys {
-                        let trimmed = key.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if disallow_new_unbound_failure
-                            && (trimmed.starts_with("fp:")
-                                || trimmed.starts_with("fe:")
-                                || trimmed.starts_with("ft:")
-                                || trimmed.starts_with("fail_ticket:"))
-                        {
-                            continue;
-                        }
-                        let already_recorded =
-                            recorded_for_thread.is_some_and(|set| set.contains(trimmed));
-                        if !already_recorded && !clean.iter().any(|existing| existing == trimmed) {
-                            clean.push(trimmed.to_owned());
-                        }
-                    }
+                    let clean = filter_new_suppression_keys(
+                        keys,
+                        rec.suppressed_by_thread.get(thread),
+                        disallow_new_unbound_failure,
+                    );
                     if clean.is_empty() {
                         return Ok(vec![]);
                     }
@@ -890,32 +888,16 @@ impl Decider for Waves {
                     if clean_host_seq.is_some_and(|s| s <= rec.last_activity_host_seq) {
                         return Ok(vec![]);
                     }
-                    let effective_activity = match (
-                        effective_activity,
-                        rec.unsettled_failure.activity_for(live_thread),
-                    ) {
-                        (Activity::Errored { .. }, Some(Activity::Refused { reason })) => {
-                            Activity::Refused {
-                                reason: reason.clone(),
-                            }
-                        }
-                        (act, _) => act.clone(),
-                    };
-                    let recorded_for_thread = rec.suppressed_by_thread.get(live_thread);
-                    let mut clean_keys: Vec<String> = Vec::new();
-                    for key in suppress_keys {
-                        let trimmed = key.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let already_recorded =
-                            recorded_for_thread.is_some_and(|set| set.contains(trimmed));
-                        if !already_recorded
-                            && !clean_keys.iter().any(|existing| existing == trimmed)
-                        {
-                            clean_keys.push(trimmed.to_owned());
-                        }
-                    }
+                    let effective_activity =
+                        rec.unsettled_failure.activity_for(live_thread).map_or_else(
+                            || effective_activity.clone(),
+                            |prev| prev.merge_precedence(effective_activity.clone()),
+                        );
+                    let clean_keys = filter_new_suppression_keys(
+                        suppress_keys,
+                        rec.suppressed_by_thread.get(live_thread),
+                        false,
+                    );
                     let clean_settled = settled_seq.filter(|&s| s > 0);
                     let prev_settled = rec
                         .settled_seq_by_thread

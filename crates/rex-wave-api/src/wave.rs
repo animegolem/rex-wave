@@ -167,18 +167,10 @@ impl WorkerPhase {
                     thread: obs_thread,
                     ..
                 },
-            ) if obs_thread.as_ref().is_none_or(|t| t == thread) => {
-                let next_activity = match (cur_activity, activity) {
-                    (Activity::Refused { reason }, Activity::Errored { .. }) => Activity::Refused {
-                        reason: reason.clone(),
-                    },
-                    (_, act) => act.clone(),
-                };
-                WorkerPhase::Live {
-                    thread: thread.clone(),
-                    activity: next_activity,
-                }
-            }
+            ) if obs_thread.as_ref().is_none_or(|t| t == thread) => WorkerPhase::Live {
+                thread: thread.clone(),
+                activity: cur_activity.merge_precedence(activity.clone()),
+            },
             (
                 WorkerPhase::Live {
                     thread: live_thread,
@@ -187,17 +179,9 @@ impl WorkerPhase {
                 Observation::TurnsSuppressed { thread, keys, .. },
             ) if live_thread == thread => {
                 if let Some(outcome) = failure_activity_from_suppression_keys(keys) {
-                    let next_activity = match (cur_activity, outcome) {
-                        (Activity::Refused { reason }, Activity::Errored { .. }) => {
-                            Activity::Refused {
-                                reason: reason.clone(),
-                            }
-                        }
-                        (_, act) => act,
-                    };
                     WorkerPhase::Live {
                         thread: live_thread.clone(),
-                        activity: next_activity,
+                        activity: cur_activity.merge_precedence(outcome),
                     }
                 } else {
                     self.clone()
@@ -363,27 +347,172 @@ impl Activity {
             _ => None,
         }
     }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Activity::Refused { .. })
+    }
+
+    pub fn is_errored(&self) -> bool {
+        matches!(self, Activity::Errored { .. })
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Activity::Refused { .. } | Activity::Errored { .. })
+    }
+
+    /// True when `self` is a safety refusal and `incoming` is a generic error
+    /// that must not downgrade it.
+    pub fn blocks_downgrade_by(&self, incoming: &Activity) -> bool {
+        self.is_refused() && incoming.is_errored()
+    }
+
+    /// Merges `incoming` over `self`, preserving a safety refusal over a generic error.
+    pub fn merge_precedence(&self, incoming: Activity) -> Activity {
+        if self.blocks_downgrade_by(&incoming) {
+            self.clone()
+        } else {
+            incoming
+        }
+    }
+}
+
+/// A durable turn-suppression or terminal-failure marker recorded by a host
+/// bridge (`rex-wave-bb`, `rex-wave-t3`) on `WaveEvent::WorkerObserved`.
+///
+/// Semantic variants (`Refused`, `Errored`, `FailureTicket`) are interpreted
+/// directly by [`WorkerPhase`], [`UnsettledFailure`], and `Waves` without parsing
+/// host-specific string prefixes; host-private deduplication/anchor tokens travel
+/// in [`SuppressionKey::Host`].
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SuppressionKey {
+    /// Safety/policy refusal recorded on a suppressed turn (`tag` disambiguates distinct turns).
+    Refused { tag: String, reason: String },
+    /// Terminal error recorded on a suppressed turn (`tag` disambiguates distinct turns).
+    Errored { tag: String, error: String },
+    /// Open failure ticket recorded before/without full failure text (blocks clean completion).
+    FailureTicket { key: String },
+    /// Host-private opaque suppression/deduplication marker (e.g. turn seq, run id, resolved ticket).
+    Host { key: String },
+}
+
+impl SuppressionKey {
+    pub fn refused(tag: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Refused {
+            tag: tag.into(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn errored(tag: impl Into<String>, error: impl Into<String>) -> Self {
+        Self::Errored {
+            tag: tag.into(),
+            error: error.into(),
+        }
+    }
+
+    pub fn failure_ticket(key: impl Into<String>) -> Self {
+        Self::FailureTicket { key: key.into() }
+    }
+
+    pub fn host(key: impl Into<String>) -> Self {
+        Self::Host { key: key.into() }
+    }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
+    pub fn is_failure_marker(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { .. } | Self::Errored { .. } | Self::FailureTicket { .. }
+        )
+    }
+
+    pub fn failure_activity(&self) -> Option<Activity> {
+        match self {
+            Self::Refused { reason, .. } => Some(Activity::Refused {
+                reason: reason.clone(),
+            }),
+            Self::Errored { error, .. } => Some(Activity::Errored {
+                error: error.clone(),
+            }),
+            Self::FailureTicket { .. } | Self::Host { .. } => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Refused { tag, .. } | Self::Errored { tag, .. } => tag.trim().is_empty(),
+            Self::FailureTicket { key } | Self::Host { key } => key.trim().is_empty(),
+        }
+    }
+
+    pub fn normalized(&self) -> Option<Self> {
+        match self {
+            Self::Refused { tag, reason } => {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    None
+                } else {
+                    Some(Self::Refused {
+                        tag: tag.to_owned(),
+                        reason: reason.trim().to_owned(),
+                    })
+                }
+            }
+            Self::Errored { tag, error } => {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    None
+                } else {
+                    Some(Self::Errored {
+                        tag: tag.to_owned(),
+                        error: error.trim().to_owned(),
+                    })
+                }
+            }
+            Self::FailureTicket { key } => {
+                let key = key.trim();
+                (!key.is_empty()).then(|| Self::FailureTicket {
+                    key: key.to_owned(),
+                })
+            }
+            Self::Host { key } => {
+                let key = key.trim();
+                (!key.is_empty()).then(|| Self::Host {
+                    key: key.to_owned(),
+                })
+            }
+        }
+    }
 }
 
 /// Extracts the highest-precedence terminal failure or refusal [`Activity`]
-/// encoded in `Observation::TurnsSuppressed` / `suppress_keys` (`fp:<tag>:<reason>`
-/// or `fe:<tag>:<error>`), preserving safety refusals over generic errors.
-pub fn failure_activity_from_suppression_keys(keys: &[String]) -> Option<Activity> {
+/// encoded in `Observation::TurnsSuppressed` / `suppress_keys`, preserving
+/// safety refusals over generic errors.
+pub fn failure_activity_from_suppression_keys(keys: &[SuppressionKey]) -> Option<Activity> {
     let mut out: Option<Activity> = None;
     for key in keys {
-        if let Some(rest) = key.strip_prefix("fp:")
-            && let Some((_, reason)) = rest.split_once(':')
-        {
-            out = Some(Activity::Refused {
-                reason: reason.to_owned(),
-            });
-        } else if let Some(rest) = key.strip_prefix("fe:")
-            && let Some((_, error)) = rest.split_once(':')
-            && !matches!(out, Some(Activity::Refused { .. }))
-        {
-            out = Some(Activity::Errored {
-                error: error.to_owned(),
-            });
+        match key {
+            SuppressionKey::Refused { reason, .. } => {
+                out = Some(Activity::Refused {
+                    reason: reason.clone(),
+                });
+            }
+            SuppressionKey::Errored { error, .. }
+                if !matches!(out, Some(Activity::Refused { .. })) =>
+            {
+                out = Some(Activity::Errored {
+                    error: error.clone(),
+                });
+            }
+            SuppressionKey::Errored { .. }
+            | SuppressionKey::FailureTicket { .. }
+            | SuppressionKey::Host { .. } => {}
         }
     }
     out
@@ -612,45 +741,44 @@ impl UnsettledFailure {
     fn fold_keys_for_thread(
         &mut self,
         thread: &BbThreadId,
-        keys: &[String],
+        keys: &[SuppressionKey],
         clean_seq: Option<u64>,
     ) {
         let prev_fseq = self.failures.get(thread).map_or(0, |e| e.failure_seq);
         let stale_outcome_seq = clean_seq.is_some_and(|s| s <= prev_fseq);
         for key in keys {
-            if let Some(rest) = key.strip_prefix("fp:")
-                && let Some((_, reason)) = rest.split_once(':')
-            {
-                self.record_failure(
-                    thread,
-                    Activity::Refused {
-                        reason: reason.to_owned(),
-                    },
-                    clean_seq,
-                    stale_outcome_seq,
-                );
-            } else if let Some(rest) = key.strip_prefix("fe:")
-                && let Some((_, error)) = rest.split_once(':')
-            {
-                self.record_failure(
-                    thread,
-                    Activity::Errored {
-                        error: error.to_owned(),
-                    },
-                    clean_seq,
-                    stale_outcome_seq,
-                );
-            } else if (key.starts_with("ft:") || key.starts_with("fail_ticket:"))
-                && !self.failures.contains_key(thread)
-            {
-                self.record_failure(
-                    thread,
-                    Activity::Errored {
-                        error: "turn failed".into(),
-                    },
-                    clean_seq,
-                    false,
-                );
+            match key {
+                SuppressionKey::Refused { reason, .. } => {
+                    self.record_failure(
+                        thread,
+                        Activity::Refused {
+                            reason: reason.clone(),
+                        },
+                        clean_seq,
+                        stale_outcome_seq,
+                    );
+                }
+                SuppressionKey::Errored { error, .. } => {
+                    self.record_failure(
+                        thread,
+                        Activity::Errored {
+                            error: error.clone(),
+                        },
+                        clean_seq,
+                        stale_outcome_seq,
+                    );
+                }
+                SuppressionKey::FailureTicket { .. } if !self.failures.contains_key(thread) => {
+                    self.record_failure(
+                        thread,
+                        Activity::Errored {
+                            error: "turn failed".into(),
+                        },
+                        clean_seq,
+                        false,
+                    );
+                }
+                SuppressionKey::FailureTicket { .. } | SuppressionKey::Host { .. } => {}
             }
         }
     }
@@ -1047,7 +1175,7 @@ pub enum Observation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settled_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     },
     RuntimeMeta {
         #[serde(default)]
@@ -1064,7 +1192,7 @@ pub enum Observation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_seq: Option<u64>,
         #[serde(default)]
-        keys: Vec<String>,
+        keys: Vec<SuppressionKey>,
     },
     Archived {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1103,7 +1231,7 @@ impl Observation {
         activity: Activity,
         thread: BbThreadId,
         settled_seq: Option<u64>,
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     ) -> Self {
         Self::activity_with_seq_and_bounds(activity, thread, None, settled_seq, suppress_keys)
     }
@@ -1113,7 +1241,7 @@ impl Observation {
         thread: BbThreadId,
         host_seq: Option<u64>,
         settled_seq: Option<u64>,
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     ) -> Self {
         Observation::Activity {
             activity,
@@ -1138,14 +1266,14 @@ impl Observation {
         }
     }
 
-    pub fn turns_suppressed(thread: BbThreadId, keys: Vec<String>) -> Self {
+    pub fn turns_suppressed(thread: BbThreadId, keys: Vec<SuppressionKey>) -> Self {
         Self::turns_suppressed_with_seq(thread, None, keys)
     }
 
     pub fn turns_suppressed_with_seq(
         thread: BbThreadId,
         host_seq: Option<u64>,
-        keys: Vec<String>,
+        keys: Vec<SuppressionKey>,
     ) -> Self {
         Observation::TurnsSuppressed {
             thread,
@@ -1528,7 +1656,10 @@ mod tests {
             errored: Some("network timeout".into()),
             refused: None,
         };
-        let obs = Observation::turns_suppressed(thread.clone(), vec!["fp:t1:safety_policy".into()]);
+        let obs = Observation::turns_suppressed(
+            thread.clone(),
+            vec![SuppressionKey::refused("t1", "safety_policy")],
+        );
         let next = retiring_err.observe(&obs);
         assert_eq!(
             next,
