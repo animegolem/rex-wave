@@ -14,8 +14,8 @@ use rex_wave_notify::{
 };
 use rex_wave_rooms::Rooms;
 use rex_wave_runtime::{
-    DecideCtx, Decider, EntryMeta, Hub, LocalClient, NoAgentFeed, ReadSide, Registry, Router,
-    SidebarProjection, spawn_reactor,
+    DecideCtx, Decider, EntryMeta, Hub, LocalClient, NoAgentFeed, Reactor, ReadSide, Registry,
+    Router, SidebarProjection, spawn_reactor,
 };
 use rex_wave_store::Journal;
 use std::collections::BTreeMap;
@@ -2145,8 +2145,16 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
             part: SystemPart::Herald,
         },
     );
-    let (herald, handle) = Herald::with_handle();
-    let herald_task = spawn_reactor(herald, herald_sys.clone());
+    let mut herald = Herald::new();
+    herald
+        .react(
+            Frame::CaughtUp {
+                cursor: Cursor::default(),
+            },
+            &herald_sys,
+        )
+        .await
+        .unwrap();
 
     let mut presence_writer = journal.claim(StreamId::Presence).unwrap();
     let mut mail_writer = journal.claim(StreamId::Mail).unwrap();
@@ -2186,6 +2194,12 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         )
         .unwrap();
     hub.publish(init.envelopes());
+    for env in init.envelopes() {
+        herald
+            .react(Frame::Committed(env.clone()), &herald_sys)
+            .await
+            .unwrap();
+    }
 
     let banked = mail_writer
         .append(
@@ -2200,23 +2214,21 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         )
         .unwrap();
     hub.publish(banked.envelopes());
+    for env in banked.envelopes() {
+        herald
+            .react(Frame::Committed(env.clone()), &herald_sys)
+            .await
+            .unwrap();
+    }
 
-    // Wait until Herald observes the banked letter and registers the exact 15 s deadline.
-    let deadline = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(dl) = handle.next_grace_deadline(UnixMs(t0 + 2_000)) {
-                break dl;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("HeraldHandle exposes 15 s reconnect grace deadline after spawn_reactor");
+    let deadline = herald
+        .next_grace_deadline(UnixMs(t0 + 2_000))
+        .expect("Herald exposes exact 15 s reconnect grace deadline");
     assert_eq!(deadline, UnixMs(t0 + RECONNECT_GRACE_MS));
 
     // Flushing 1 ms early raises nothing; flushing at exactly +15 s raises the card
     // with ZERO subsequent journal entries.
-    handle
+    herald
         .flush_due_at(UnixMs(t0 + RECONNECT_GRACE_MS - 1), &herald_sys)
         .await
         .unwrap();
@@ -2235,7 +2247,7 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         "must not raise before 15 s deadline"
     );
 
-    handle
+    herald
         .flush_due_at(UnixMs(t0 + RECONNECT_GRACE_MS), &herald_sys)
         .await
         .unwrap();
@@ -2255,6 +2267,92 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         1,
         "flush_due_at raises MailUnrung after 15 s quiet period"
     );
+
+    // Also prove live `spawn_reactor` fires `Reactor::poll_delay` + `Reactor::poll`
+    // automatically for a short grace window with ZERO external timer handle.
+    let short_journal = Journal::in_memory().unwrap();
+    let short_hub = Hub::new(64);
+    let short_sidebar = SidebarProjection::spawn(short_journal.clone(), short_hub.clone());
+    let short_router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(short_journal.clone(), short_hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal: short_journal.clone(),
+            hub: short_hub.clone(),
+            sidebar: short_sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let short_owner = LocalClient::new(short_router.clone(), owner.me().clone());
+    let short_herald_sys = LocalClient::new(
+        short_router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    let herald_task = spawn_reactor(
+        Herald::with_grace(Duration::from_millis(60)),
+        short_herald_sys,
+    );
+    let mut sp_writer = short_journal.claim(StreamId::Presence).unwrap();
+    let mut sm_writer = short_journal.claim(StreamId::Mail).unwrap();
+    let now_live = rex_wave_runtime::now();
+    let p_app = sp_writer
+        .append(
+            short_owner.me(),
+            now_live,
+            None,
+            vec![
+                Event::Presence(PresenceEvent::SeatClaimed {
+                    record: sample_seat_record("eve", SeatStatus::Active, now_live),
+                }),
+                Event::Presence(PresenceEvent::Bound {
+                    binding: sample_uds_binding("eve", "inc-eve-live", now_live),
+                    superseded: Vec::new(),
+                }),
+                Event::Presence(PresenceEvent::Unbound {
+                    seat: eve.clone(),
+                    incarnation_id: IncarnationId::parse("inc-eve-live").unwrap(),
+                    status: BindingStatus::Unbound,
+                    reason: Some("socket EOF".into()),
+                }),
+            ],
+        )
+        .unwrap();
+    short_hub.publish(p_app.envelopes());
+    let m_app = sm_writer
+        .append(
+            &carol,
+            UnixMs(now_live.0 + 10),
+            None,
+            vec![Event::Mail(MailEvent::Banked {
+                from_room: room.clone(),
+                range: (Seq(1), Seq(1)),
+                letter: letter_ref_for("eve", "live-poll-grace-r1.md", 'a'),
+            })],
+        )
+        .unwrap();
+    short_hub.publish(m_app.envelopes());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = short_owner
+                .call(InboxList {
+                    include_done: false,
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            if page
+                .items
+                .iter()
+                .any(|n| n.draft.dedupe == "mail-unrung:eve")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_reactor native poll_delay/poll raises MailUnrung after grace window");
 
     // S4 + S5 + S6 + S7 pure invariants:
     // 1. Unrelated room event does NOT re-emit an unchanged MailUnrung draft (S6).
@@ -3910,5 +4008,231 @@ fn herald_same_incarnation_epoch_refresh_does_not_rearm_escalated_failed_mail() 
             }
         ),
         "genuinely new session epoch re-arms unacked mail if it later drops unacked"
+    );
+}
+
+#[tokio::test]
+async fn inbox_raise_respects_existing_read_cursor_and_commutes_with_mark_read() {
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal,
+            hub,
+            sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let alice_p = Principal::Seat {
+        seat: SeatName::parse("alice").unwrap(),
+    };
+    let alice = LocalClient::new(router.clone(), alice_p.clone());
+    let herald = LocalClient::new(
+        router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    let room = RoomId::Channel {
+        scope: RoomScope::Global,
+        name: ChannelName::parse("general").unwrap(),
+    };
+
+    // Alice advances read cursor past seq 10 BEFORE Herald delivers seq 8.
+    alice
+        .call(InboxMarkRead {
+            room: room.clone(),
+            upto: Seq(10),
+        })
+        .await
+        .unwrap();
+
+    herald
+        .call(InboxRaise {
+            to: alice_p.clone(),
+            draft: NotificationDraft {
+                kind: NotifyKind::Mention {
+                    room: room.clone(),
+                    seq: Seq(8),
+                },
+                title: "Late mention".into(),
+                preview: "@alice hello".into(),
+                actions: vec![],
+                dedupe: "mention:global:general:8".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    // Newer mention at seq 11 still lands Unread.
+    herald
+        .call(InboxRaise {
+            to: alice_p,
+            draft: NotificationDraft {
+                kind: NotifyKind::Mention { room, seq: Seq(11) },
+                title: "Fresh mention".into(),
+                preview: "@alice fresh".into(),
+                actions: vec![],
+                dedupe: "mention:global:general:11".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let page = alice
+        .call(InboxList {
+            include_done: true,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.unread, 1);
+    let late = page
+        .items
+        .iter()
+        .find(|n| n.draft.dedupe == "mention:global:general:8")
+        .unwrap();
+    let fresh = page
+        .items
+        .iter()
+        .find(|n| n.draft.dedupe == "mention:global:general:11")
+        .unwrap();
+    assert_eq!(late.state, NotifyState::Seen);
+    assert_eq!(fresh.state, NotifyState::Unread);
+}
+
+#[tokio::test]
+async fn herald_rolls_back_failed_mail_unrung_resolution_for_retry() {
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal: journal.clone(),
+            hub: hub.clone(),
+            sidebar: sidebar.clone(),
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let owner_p = Principal::Operator {
+        seat: SeatName::parse("owner").unwrap(),
+    };
+    let owner = LocalClient::new(router.clone(), owner_p.clone());
+    let herald_sys = LocalClient::new(
+        router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    // An unavailable router simulates a transient Inbox RPC failure during resolution.
+    let broken_router = Arc::new(Router::unavailable_with(Arc::new(ReadSide {
+        journal: Journal::in_memory().unwrap(),
+        hub: Hub::new(8),
+        sidebar: SidebarProjection::spawn(Journal::in_memory().unwrap(), Hub::new(8)),
+        agents: Arc::new(NoAgentFeed),
+    })));
+    let broken_herald_sys = LocalClient::new(
+        broken_router,
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+
+    let mut herald = Herald::new();
+    herald
+        .react(
+            Frame::CaughtUp {
+                cursor: Cursor::default(),
+            },
+            &herald_sys,
+        )
+        .await
+        .unwrap();
+
+    let bob = SeatName::parse("bob").unwrap();
+    let carol_p = Principal::Seat {
+        seat: SeatName::parse("carol").unwrap(),
+    };
+    let room = RoomId::Channel {
+        scope: RoomScope::Global,
+        name: ChannelName::parse("general").unwrap(),
+    };
+    let letter = letter_ref_for("bob", "rollback-r1.md", 'b');
+
+    // 1. Bank a letter to unbound `bob` -> raises MailUnrung card.
+    herald
+        .react(
+            Frame::Committed(Envelope {
+                stream: StreamId::Mail,
+                seq: Seq(1),
+                at: UnixMs(1_000),
+                by: carol_p,
+                event: Event::Mail(MailEvent::Banked {
+                    from_room: room,
+                    range: (Seq(1), Seq(1)),
+                    letter: letter.clone(),
+                }),
+            }),
+            &herald_sys,
+        )
+        .await
+        .unwrap();
+    let raised = owner
+        .call(InboxList {
+            include_done: false,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        raised
+            .items
+            .iter()
+            .filter(|n| n.draft.dedupe == "mail-unrung:bob")
+            .count(),
+        1
+    );
+
+    // 2. ACK arrives while Inbox RPC fails -> Herald returns Err AND rolls back raised_mail_unrung!
+    let ack_env = Envelope {
+        stream: StreamId::Mail,
+        seq: Seq(2),
+        at: UnixMs(2_000),
+        by: Principal::Seat { seat: bob.clone() },
+        event: Event::Mail(MailEvent::Acked {
+            path: letter.path.clone(),
+            sha256: letter.sha256.clone(),
+            seat: Some(bob.clone()),
+            note: None,
+        }),
+    };
+    assert!(
+        herald
+            .react(Frame::Committed(ack_env), &broken_herald_sys)
+            .await
+            .is_err()
+    );
+
+    // 3. On next poll/retry against healthy Inbox, resolution MUST still flush and mark card Done!
+    herald
+        .flush_due_at(UnixMs(2_000), &herald_sys)
+        .await
+        .unwrap();
+    let after_retry = owner
+        .call(InboxList {
+            include_done: false,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !after_retry
+            .items
+            .iter()
+            .any(|n| n.draft.dedupe == "mail-unrung:bob"),
+        "rolled-back MailUnrung resolution must succeed on retry"
     );
 }

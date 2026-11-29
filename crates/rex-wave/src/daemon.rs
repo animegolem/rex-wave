@@ -24,7 +24,7 @@ use rex_wave_native::{
     ClaudeBridge, ClaudeFeed, ClaudeHost, ClaudeRunnerConfig, CodexBridge, CodexFeed, CodexHost,
     CodexRunnerConfig,
 };
-use rex_wave_notify::{Herald, HeraldHandle, Inbox};
+use rex_wave_notify::{Herald, Inbox};
 use rex_wave_rooms::Rooms;
 use rex_wave_runtime::{
     AgentFeed, ConfigService, FeedRouter, Hub, LocalClient, ReadSide, Registry, Router,
@@ -369,50 +369,6 @@ pub fn mint_worker_token(
         },
         thread_id,
     )
-}
-
-fn spawn_herald_grace_timer(
-    handle: HeraldHandle,
-    client: LocalClient,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        const BASE_BACKOFF_MS: u64 = 250;
-        const MAX_BACKOFF_MS: u64 = 5_000;
-        let mut err_streak: u32 = 0;
-        loop {
-            let now = rex_wave_runtime::now();
-            match handle.flush_due_at(now, &client).await {
-                Ok(()) => err_streak = 0,
-                Err(err) => {
-                    if err_streak == 0 {
-                        eprintln!("rex-wave daemon: herald grace flush failed: {err}");
-                    }
-                    err_streak = err_streak.saturating_add(1);
-                    let shift = err_streak.saturating_sub(1).min(5);
-                    let backoff_ms = BASE_BACKOFF_MS
-                        .saturating_mul(1u64 << shift)
-                        .min(MAX_BACKOFF_MS);
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        () = handle.notified() => {}
-                    }
-                    continue;
-                }
-            }
-            match handle.next_grace_deadline(now) {
-                Some(deadline) => {
-                    let rem_ms = deadline.0.saturating_sub(now.0).saturating_add(5);
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(rem_ms)) => {}
-                        () = handle.notified() => {}
-                    }
-                }
-                None => {
-                    handle.notified().await;
-                }
-            }
-        }
-    })
 }
 
 enum UdsUnbindScope<'a> {
@@ -880,10 +836,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         .unwrap_or(reconciled_cfg.mail.reconnect_grace_ms);
     let herald = Herald::with_grace(Duration::from_millis(effective_herald_grace_ms))
         .with_operator_surface_seat(presence.house().operator_seat.clone());
-    let herald_handle = herald.handle();
-    let herald_client = system(SystemPart::Herald);
-    let herald_task = spawn_reactor(herald, herald_client.clone());
-    let herald_grace_task = spawn_herald_grace_timer(herald_handle, herald_client);
+    let herald_task = spawn_reactor(herald, system(SystemPart::Herald));
     let bell_task = spawn_reactor(BellCourier::new(sandbox), system(SystemPart::WakeBell));
     let default_couriers_dir = crate::config_file::default_config_file_path(None)
         .and_then(|p| p.parent().map(|dir| dir.join("couriers.d")));
@@ -1006,7 +959,6 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
 
     conductor_task.abort();
     herald_task.abort();
-    herald_grace_task.abort();
     bell_task.abort();
     courier_hub_task.abort();
     courier_sweep_task.abort();

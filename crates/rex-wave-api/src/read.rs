@@ -13,7 +13,7 @@ use crate::wave::{Activity, PendingInteraction, WaveOutcome, WorkerPhase};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Read {
     pub stream: StreamId,
     /// Optional room reference (`#channel`, `@seat`); resolved server-side.
@@ -69,7 +69,7 @@ impl Read {
 /// `channel_wait`. Returns as soon as `interest` matches anything after
 /// `after`, with the *whole* catch-up slice (never just the trigger), or an
 /// empty page at `timeout_ms`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Wait {
     pub interest: Interest,
     pub after: Cursor,
@@ -233,16 +233,16 @@ pub enum ArchiveTarget {
     Room { room: RoomId },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetArchived {
     pub target: ArchiveTarget,
     pub archived: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Sidebar {}
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ThreadPage {
     pub wave: WaveSlug,
     pub role: RoleName,

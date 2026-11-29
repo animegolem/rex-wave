@@ -1,8 +1,8 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
@@ -540,7 +540,7 @@ pub struct Card {
     pub needs: Vec<OrgId>,
 }
 
-/// Full Org-backed task representation preserving body notes and unknown `:PROPERTIES:` keys.
+/// Full Org-backed task representation preserving planning lines, body notes, and unknown `:PROPERTIES:` keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -557,6 +557,10 @@ pub struct TaskCard {
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<OrgId>,
+    /// GNU Emacs Org planning lines (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`)
+    /// sitting between the `*` heading and `:PROPERTIES:`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planning: Vec<String>,
     pub properties: Vec<(String, String)>,
     pub body: String,
 }
@@ -576,6 +580,7 @@ impl TaskCard {
             due_ms: None,
             links: Vec::new(),
             needs: Vec::new(),
+            planning: Vec::new(),
             properties: Vec::new(),
             body: String::new(),
         }
@@ -625,13 +630,14 @@ impl From<&Card> for TaskCard {
             due_ms: card.due_ms,
             links: card.links.clone(),
             needs: card.needs.clone(),
+            planning: Vec::new(),
             properties: Vec::new(),
             body: String::new(),
         }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoardEnsure {
     pub board: BoardId,
     /// Only used on first creation; default `todo, doing, review, done`.
@@ -640,7 +646,7 @@ pub struct BoardEnsure {
 }
 
 /// Create a card (`card: None`, `patch.title` required) or patch one.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CardUpsert {
     pub board: BoardId,
     #[serde(default)]
@@ -652,7 +658,7 @@ pub struct CardUpsert {
     pub idem: Option<IdemKey>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CardArchive {
     pub board: BoardId,
     pub card: CardNo,
@@ -660,14 +666,14 @@ pub struct CardArchive {
     pub expected: Option<CardRevision>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoardView {
     pub board: BoardId,
     #[serde(default)]
     pub filter: Option<BoardFilter>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoardFilter {
     #[serde(default)]
     pub assignee: Option<Assignee>,
@@ -765,7 +771,7 @@ pub struct BoardState {
     pub cards: BTreeMap<CardNo, Card>,
     /// Display order of live cards per lane.
     pub order: BTreeMap<LaneName, Vec<CardNo>>,
-    pub archived: Vec<CardNo>,
+    pub archived: BTreeSet<CardNo>,
 }
 
 impl BoardState {
@@ -1071,9 +1077,7 @@ impl BoardState {
                 {
                     list.retain(|&c| c != *no);
                 }
-                if !self.archived.contains(no) {
-                    self.archived.push(*no);
-                }
+                self.archived.insert(*no);
             }
         }
     }
@@ -1119,7 +1123,7 @@ impl BoardState {
 
     fn max_card_no(&self) -> u32 {
         let live_max = self.cards.keys().next_back().map_or(0, |c| c.0);
-        let arch_max = self.archived.iter().map(|c| c.0).max().unwrap_or(0);
+        let arch_max = self.archived.last().map_or(0, |c| c.0);
         live_max.max(arch_max)
     }
 }
@@ -1165,8 +1169,14 @@ impl KanbanEngine {
         if cmd.card.is_some() && !self.boards.contains_key(&cmd.board) {
             return Err(KanbanError::NoSuchBoard(cmd.board));
         }
+        // Decide before creating a `ManagedBoard` entry so failed creations
+        // (e.g. MissingTitle or NoSuchLane) never leak a ghost unopened board.
+        let events = if let Some(entry) = self.boards.get(&cmd.board) {
+            entry.state.decide_upsert(&cmd)?
+        } else {
+            BoardState::default().decide_upsert(&cmd)?
+        };
         let entry = self.boards.entry(cmd.board.clone()).or_default();
-        let events = entry.state.decide_upsert(&cmd)?;
         let receipt = receipt_from_events_or_state(&cmd, &events, &entry.state);
         entry.apply(events);
         let receipt = receipt.unwrap_or_else(|| {

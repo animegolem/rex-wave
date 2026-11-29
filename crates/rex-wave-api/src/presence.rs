@@ -479,7 +479,7 @@ impl SeatBinding {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceClaim {
     pub seat: SeatName,
     #[serde(default)]
@@ -514,7 +514,7 @@ pub struct PresenceClaim {
     pub idem: Option<IdemKey>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceSetStatus {
     pub seat: SeatName,
     pub status: SeatStatus,
@@ -524,7 +524,7 @@ pub struct PresenceSetStatus {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceBind {
     pub seat: SeatName,
     #[serde(default)]
@@ -556,14 +556,14 @@ pub struct PresenceBind {
 
 /// Confirm a pending canary token from inside the claimed session to promote a
 /// [`BindingStatus::PendingCanary`] binding to [`BindingStatus::Live`].
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceConfirmCanary {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
     pub token: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceHeartbeat {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -571,7 +571,7 @@ pub struct PresenceHeartbeat {
     pub ttl_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceUnbind {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -581,7 +581,7 @@ pub struct PresenceUnbind {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceExpire {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -594,7 +594,7 @@ pub struct PresenceExpire {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceTransportHealth {
     pub transport: TransportKind,
     pub down: bool,
@@ -602,7 +602,7 @@ pub struct PresenceTransportHealth {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceList {
     #[serde(default)]
     pub project: Option<String>,
@@ -627,7 +627,7 @@ pub struct PresenceSnapshot {
     pub down_transports: Vec<TransportKind>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceResolve {
     pub query: String,
     #[serde(default)]

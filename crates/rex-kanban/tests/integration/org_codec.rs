@@ -388,3 +388,83 @@ fn malformed_headings_and_properties_report_accurate_line_errors() {
         Err(OrgError::Property { line: 3, .. })
     ));
 }
+
+#[test]
+fn emacs_planning_lines_column_alignment_exact_error_lines_empty_tags_and_no_ghost_board() {
+    let with_planning = "\
+#+TITLE: #sprint
+
+* TODO Planning line card :alpha:
+  SCHEDULED: <2026-11-30 Mon>
+  DEADLINE: <2026-12-01 Tue>
+:PROPERTIES:
+:ID:       emacs-aligned-1
+:REX_REV:  4
+:REX_SEQ:  12
+:END:
+Notes preserved.
+";
+    let doc = parse_document(with_planning).expect("planning lines + alignment parse");
+    assert_eq!(doc.tasks.len(), 1);
+    assert_eq!(
+        doc.tasks[0].planning,
+        vec![
+            "  SCHEDULED: <2026-11-30 Mon>",
+            "  DEADLINE: <2026-12-01 Tue>",
+        ]
+    );
+    assert_eq!(
+        doc.tasks[0].org_id.as_ref().map(OrgId::as_str),
+        Some("emacs-aligned-1")
+    );
+    assert_eq!(doc.tasks[0].revision, Some(CardRevision(4)));
+    assert_eq!(
+        doc.tasks[0].properties,
+        vec![("REX_SEQ".to_owned(), "12".to_owned())]
+    );
+    let rendered = render_document(&doc);
+    let reparsed = parse_document(&rendered).expect("reparse planning lines");
+    assert_eq!(reparsed, doc);
+
+    // Line numbers must stay exact even after planning lines (line 5 is :REV: nope).
+    let bad_after_planning = "\
+* TODO Card
+SCHEDULED: <2026-11-30 Mon>
+:PROPERTIES:
+:ID: valid-1
+:REV: nope
+:END:
+";
+    assert!(matches!(
+        parse_document(bad_after_planning),
+        Err(OrgError::Property { line: 5, .. })
+    ));
+
+    // Empty tags must not render corrupt `::` blocks that fail re-parse.
+    let mut card = TaskCard::new(Lane::Todo, Title::parse("Empty tag card").unwrap());
+    card.tags = vec![String::new(), "ok".into()];
+    let tag_doc = OrgDocument {
+        title: None,
+        preamble: vec![],
+        tasks: vec![card],
+    };
+    let tag_org = render_document(&tag_doc);
+    assert!(!tag_org.contains("::"));
+    assert_eq!(parse_document(&tag_org).unwrap().tasks[0].tags, vec!["ok"]);
+
+    // KanbanEngine::upsert_card validation failure must not leak a ghost board.
+    let mut engine = KanbanEngine::new();
+    let ghost_board = BoardId::parse("project:ghost").unwrap();
+    let err = engine.upsert_card(CardUpsert {
+        board: ghost_board.clone(),
+        card: None,
+        expected: None,
+        patch: CardPatch::default(),
+        idem: None,
+    });
+    assert!(matches!(err, Err(KanbanError::MissingTitle)));
+    assert!(
+        engine.events(&ghost_board).is_none(),
+        "failed upsert_card must not insert a ghost board entry"
+    );
+}

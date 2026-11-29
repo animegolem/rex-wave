@@ -1265,3 +1265,191 @@ async fn symlinked_org_file_imports_and_writes_back_without_breaking_symlink() {
     assert!(updated_real.contains(":REX_REV: 1"));
     assert!(updated_real.contains(":REX_SEQ: 1"));
 }
+
+#[tokio::test]
+async fn non_operator_holder_transitions_claimed_task_reordered_needs_and_empty_conflict_draft() {
+    use rex_wave_rooms::Rooms;
+    use rex_wave_runtime::{
+        Hub, LocalClient, NoAgentFeed, ReadSide, Registry, Router, SidebarProjection,
+    };
+    use rex_wave_store::Journal;
+    use std::sync::Arc;
+
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal,
+            hub,
+            sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+
+    let alice_p = Principal::Seat {
+        seat: SeatName::parse("alice").unwrap(),
+    };
+    let alice = LocalClient::new(router.clone(), alice_p);
+    let room = tasks_room();
+
+    let dir = tempfile::tempdir().unwrap();
+    let org_path = dir.path().join("tasks.org");
+    fs::write(
+        &org_path,
+        "\
+#+TITLE: #sprint
+
+* TODO Dep A
+:PROPERTIES:
+:ID: dep-a
+:END:
+
+* TODO Dep B
+:PROPERTIES:
+:ID: dep-b
+:END:
+
+* STRT Own claimed task
+:PROPERTIES:
+:ID: own-task
+:REX_NEEDS: dep-a dep-b
+:END:
+",
+    )
+    .unwrap();
+
+    let mut state = OrgSyncState::default();
+    let first = sync_org_to_room(
+        &alice,
+        &room,
+        &org_path,
+        &mut state,
+        &OrgSyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Claim fails unmet needs if dep-a/dep-b aren't Done yet; let's transition deps Done first
+    // and claim own-task directly as alice, then verify non-operator org transition to DONE succeeds!
+    assert!(matches!(first, OrgToRoomOutcome::Conflict { .. }));
+
+    // Transition dep-a and dep-b to DONE, claim own-task as alice, export back to org.
+    let list = alice
+        .call(RoomTasks {
+            room: room.clone(),
+            filter: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    for dep_id in ["dep-a", "dep-b"] {
+        let t = list
+            .tasks
+            .iter()
+            .find(|t| t.org_id.as_str() == dep_id)
+            .unwrap();
+        alice
+            .call(TaskTransition {
+                room: room.clone(),
+                task: t.seq,
+                status: TaskStatus::Done,
+                epoch: None,
+                expected_rev: Some(t.rev),
+                note: None,
+                idem: None,
+            })
+            .await
+            .unwrap();
+    }
+    let own = list
+        .tasks
+        .iter()
+        .find(|t| t.org_id.as_str() == "own-task")
+        .unwrap();
+    alice
+        .call(TaskClaim {
+            room: room.clone(),
+            task: own.seq,
+            ttl_ms: Some(60_000),
+            expected_rev: Some(own.rev),
+            force: false,
+            idem: None,
+        })
+        .await
+        .unwrap();
+
+    let mut export_state = OrgSyncState::default();
+    let export_path = dir.path().join("exported.org");
+    let exported = sync_room_to_org(&alice, &room, &export_path, &mut export_state)
+        .await
+        .unwrap();
+    assert!(matches!(
+        exported,
+        RoomToOrgOutcome::Written { tasks_synced: 3 }
+    ));
+
+    // 1. Reordering :REX_NEEDS: alone must be a no-op (order-insensitive diffing).
+    let content = fs::read_to_string(&export_path).unwrap();
+    let reordered = content.replace(":REX_NEEDS: dep-a dep-b", ":REX_NEEDS: dep-b dep-a");
+    assert_ne!(content, reordered);
+    fs::write(&export_path, &reordered).unwrap();
+    let noop = sync_org_to_room(
+        &alice,
+        &room,
+        &export_path,
+        &mut export_state,
+        &OrgSyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            noop,
+            OrgToRoomOutcome::Synced {
+                ref updated,
+                ref transitioned,
+                ..
+            } if updated.is_empty() && transitioned.is_empty()
+        ),
+        "reordered :REX_NEEDS: must not trigger update or conflict: {noop:?}"
+    );
+
+    // 2. Non-operator lease holder transitions her own STRT task -> DONE via .org sync!
+    let current = fs::read_to_string(&export_path).unwrap();
+    let done_text = current.replace("* STRT Own claimed task", "* DONE Own claimed task");
+    fs::write(&export_path, &done_text).unwrap();
+    let transitioned = sync_org_to_room(
+        &alice,
+        &room,
+        &export_path,
+        &mut export_state,
+        &OrgSyncOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            transitioned,
+            OrgToRoomOutcome::Synced {
+                ref transitioned,
+                ..
+            } if transitioned.len() == 1 && transitioned[0].as_str() == "own-task"
+        ),
+        "non-operator lease holder must be able to transition own claimed task via .org sync: {transitioned:?}"
+    );
+
+    // 3. OrgSyncConflict::to_notification_draft with empty detail must emit non-empty detail.
+    let empty_conflict = OrgSyncConflict {
+        path: export_path,
+        org_id: OrgId::parse("own-task").unwrap(),
+        seq: Some(Seq(1)),
+        kind: OrgConflictKind::Other,
+        detail: "   ".into(),
+    };
+    let draft = empty_conflict.to_notification_draft();
+    assert!(matches!(
+        draft.kind,
+        rex_wave_api::notify::NotifyKind::OrgConflict { ref detail, .. } if !detail.is_empty()
+    ));
+}

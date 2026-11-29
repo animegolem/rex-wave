@@ -1345,7 +1345,7 @@ fn detect_json_omissions(agent_val: Option<&serde_json::Value>) -> (bool, bool) 
     )
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WaveStart {
     pub spec: WaveSpec,
     #[serde(default)]
@@ -1406,7 +1406,7 @@ impl<'de> Deserialize<'de> for WaveStart {
     }
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WaveAddWorker {
     pub wave: WaveSlug,
     pub worker: WorkerSpec,
@@ -1449,7 +1449,7 @@ impl<'de> Deserialize<'de> for WaveAddWorker {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveRetireWorker {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1457,7 +1457,7 @@ pub struct WaveRetireWorker {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveTell {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1465,7 +1465,7 @@ pub struct WaveTell {
     pub mode: SteerDeliveryMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveResolve {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1473,7 +1473,7 @@ pub struct WaveResolve {
     pub resolution: InteractionResolution,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveFinish {
     pub wave: WaveSlug,
     pub outcome: WaveOutcome,
@@ -1482,14 +1482,14 @@ pub struct WaveFinish {
     pub allow_incomplete: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveObserve {
     pub wave: WaveSlug,
     pub role: RoleName,
     pub observation: Observation,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveView {
     pub wave: WaveSlug,
 }

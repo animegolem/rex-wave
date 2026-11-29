@@ -101,15 +101,26 @@ pub fn render_document(doc: &OrgDocument) -> String {
         }
         out.push(' ');
         out.push_str(task.title.as_str());
-        if !task.tags.is_empty() {
+        let non_empty_tags: Vec<&str> = task
+            .tags
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !non_empty_tags.is_empty() {
             out.push(' ');
             out.push(':');
-            for tag in &task.tags {
+            for tag in non_empty_tags {
                 out.push_str(&encode_tag(tag));
                 out.push(':');
             }
         }
         out.push('\n');
+
+        for planning_line in &task.planning {
+            out.push_str(planning_line);
+            out.push('\n');
+        }
 
         let effective_org_id = match (&task.org_id, task.id) {
             (Some(oid), _) => Some(oid.clone()),
@@ -232,6 +243,12 @@ pub fn parse_document(text: &str) -> Result<OrgDocument, OrgError> {
         let (lane, priority, heading_title, tags) = parse_heading(raw_lines[idx], heading_line_no)?;
         idx += 1;
 
+        let mut planning: Vec<String> = Vec::new();
+        while idx < raw_lines.len() && is_planning_line(raw_lines[idx]) {
+            planning.push(raw_lines[idx].to_owned());
+            idx += 1;
+        }
+
         let mut raw_id: Option<(usize, String)> = None;
         let mut org_id: Option<OrgId> = None;
         let mut id: Option<CardNo> = None;
@@ -263,7 +280,12 @@ pub fn parse_document(text: &str) -> Result<OrgDocument, OrgError> {
                     idx += 1;
                     break;
                 }
-                let (key, val) = parse_property_line(trimmed, prop_line_no)?;
+                let (key, raw_val) = parse_property_line(trimmed, prop_line_no)?;
+                let val = if is_known_property_key(key) {
+                    raw_val.trim()
+                } else {
+                    raw_val
+                };
                 match key {
                     "ID" => {
                         if raw_id.is_some() {
@@ -405,6 +427,7 @@ pub fn parse_document(text: &str) -> Result<OrgDocument, OrgError> {
             due_ms,
             links,
             needs,
+            planning,
             properties,
             body,
         });
@@ -415,6 +438,32 @@ pub fn parse_document(text: &str) -> Result<OrgDocument, OrgError> {
         preamble,
         tasks,
     })
+}
+
+fn is_planning_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("SCHEDULED:")
+        || trimmed.starts_with("DEADLINE:")
+        || trimmed.starts_with("CLOSED:")
+}
+
+fn is_known_property_key(key: &str) -> bool {
+    matches!(
+        key,
+        "ID" | "REX_CARD"
+            | "CARD"
+            | "REX_REV"
+            | "REV"
+            | "REVISION"
+            | "REX_NEEDS"
+            | "REX_SEQ"
+            | "REX_EPOCH"
+            | "REX_LEASE"
+            | "ASSIGNEE"
+            | "DUE_MS"
+            | "PRIORITY"
+            | "LINKS"
+    )
 }
 
 fn split_lines(text: &str) -> Vec<&str> {

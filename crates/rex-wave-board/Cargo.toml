@@ -12,6 +12,7 @@ rex-wave-fs.workspace = true
 rex-kanban.workspace = true
 rex-wave-api.workspace = true
 rex-wave-runtime.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

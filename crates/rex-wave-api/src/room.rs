@@ -353,7 +353,7 @@ pub struct RoomMessageSummary {
     pub labels: Vec<Label>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomEnsure {
     pub room: RoomRef,
     #[serde(default)]
@@ -393,7 +393,7 @@ impl PostOrigin {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomPost {
     pub room: RoomRef,
     pub body: Body,
@@ -435,7 +435,7 @@ impl RoomPost {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomLabel {
     pub room: RoomRef,
     pub seq: Seq,
@@ -455,7 +455,7 @@ pub struct Labeled {
     pub labels: Vec<Label>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskClaim {
     pub room: RoomRef,
     pub task: Seq,
@@ -469,7 +469,7 @@ pub struct TaskClaim {
     pub idem: Option<IdemKey>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskHeartbeat {
     pub room: RoomRef,
     pub task: Seq,
@@ -478,7 +478,7 @@ pub struct TaskHeartbeat {
     pub ttl_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskTransition {
     pub room: RoomRef,
     pub task: Seq,
@@ -493,7 +493,7 @@ pub struct TaskTransition {
     pub idem: Option<IdemKey>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskUpdate {
     pub room: RoomRef,
     pub task: Seq,
@@ -527,7 +527,7 @@ pub struct TaskFilter {
     pub label: Option<Label>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomTasks {
     pub room: RoomRef,
     #[serde(default)]
@@ -581,7 +581,7 @@ pub struct TaskListView {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomJoin {
     pub room: RoomRef,
     /// `None` = join yourself.
@@ -592,7 +592,7 @@ pub struct RoomJoin {
     pub handle: Option<Handle>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RoomLeave {
     pub room: RoomRef,
 }

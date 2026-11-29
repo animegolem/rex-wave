@@ -1,11 +1,12 @@
 //! Two-way reconciler between room task-threads and Emacs `.org` files.
 //!
 //! Honors `ABI-0.md` Clause B-4 (ignoring `.#*` lock symlinks and `#*#`
-//! autosaves, deferring writes while `.#<filename>` exists), handles real Emacs
-//! Org planning lines (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`) and column-aligned
-//! `:PROPERTIES:` drawers, preserves Emacs-supplied `:ID:` strings, unknown
-//! drawers, preamble lines, `**` subheadings, and body prose losslessly, and
-//! refuses to overwrite stale `.org` edits on `RevisionConflict`.
+//! autosaves, deferring writes while `.#<filename>` exists), delegates native
+//! Emacs Org planning lines (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`) and
+//! column-aligned `:PROPERTIES:` drawers directly to `rex_kanban::org`,
+//! preserves Emacs-supplied `:ID:` strings, unknown drawers, preamble lines,
+//! `**` subheadings, and body prose losslessly, and refuses to overwrite stale
+//! `.org` edits on `RevisionConflict`.
 
 use rex_kanban::org::{OrgDocument, OrgError, parse_document, render_document};
 use rex_kanban::{CardRevision, Lane, LaneName, OrgId, OrgPriority, Priority, TaskCard, Title};
@@ -17,7 +18,6 @@ use rex_wave_api::room::{
 use rex_wave_api::{
     ApiError, Client, ConflictData, IdemKey, Label, LeaseEpoch, Principal, Seq, UnixMs,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,64 +33,26 @@ const ORG_FILE_MODE: u32 = 0o644;
 /// The largest org file synced; a task board is far smaller.
 const MAX_ORG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum OrgSyncError {
-    Parse(OrgError),
-    UnsupportedStatus {
-        keyword: String,
-        title: String,
-    },
+    #[error("org parse error: {0}")]
+    Parse(#[from] OrgError),
+    #[error("invalid heading status `{keyword}` for `{title}`")]
+    UnsupportedStatus { keyword: String, title: String },
+    #[error("io error on {}: {source}", path.display())]
     Io {
         path: PathBuf,
+        #[source]
         source: std::io::Error,
     },
+    #[error("file {} is not valid UTF-8: {source}", path.display())]
     Utf8 {
         path: PathBuf,
+        #[source]
         source: std::string::FromUtf8Error,
     },
-    Api(ApiError),
-}
-
-impl std::fmt::Display for OrgSyncError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OrgSyncError::Parse(err) => write!(f, "org parse error: {err}"),
-            OrgSyncError::UnsupportedStatus { keyword, title } => {
-                write!(f, "invalid heading status `{keyword}` for `{title}`")
-            }
-            OrgSyncError::Io { path, source } => {
-                write!(f, "io error on {}: {source}", path.display())
-            }
-            OrgSyncError::Utf8 { path, source } => {
-                write!(f, "file {} is not valid UTF-8: {source}", path.display())
-            }
-            OrgSyncError::Api(err) => write!(f, "daemon api error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for OrgSyncError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            OrgSyncError::Parse(err) => Some(err),
-            OrgSyncError::Io { source, .. } => Some(source),
-            OrgSyncError::Utf8 { source, .. } => Some(source),
-            OrgSyncError::Api(err) => Some(err),
-            OrgSyncError::UnsupportedStatus { .. } => None,
-        }
-    }
-}
-
-impl From<OrgError> for OrgSyncError {
-    fn from(err: OrgError) -> Self {
-        OrgSyncError::Parse(err)
-    }
-}
-
-impl From<ApiError> for OrgSyncError {
-    fn from(err: ApiError) -> Self {
-        OrgSyncError::Api(err)
-    }
+    #[error("daemon api error: {0}")]
+    Api(#[from] ApiError),
 }
 
 /// Snapshot of one task's synced state from the previous reconciliation cycle.
@@ -162,17 +124,37 @@ pub struct OrgSyncConflict {
     pub detail: String,
 }
 
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    let single_line = |ch: char| if ch == '\n' || ch == '\r' { ' ' } else { ch };
+    if total <= max_chars {
+        return s.chars().map(single_line).collect();
+    }
+    let mut out: String = s.chars().take(max_chars).map(single_line).collect();
+    let _ = write!(out, "… [{max_chars} of {total} chars shown]");
+    out
+}
+
 impl OrgSyncConflict {
     pub fn to_notification_draft(&self) -> NotificationDraft {
         let path_str = self.path.to_string_lossy().into_owned();
+        let trimmed = self.detail.trim();
+        let effective_detail = if trimmed.is_empty() {
+            "stale :REX_REV: revision during two-way .org sync".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
         NotificationDraft {
             kind: NotifyKind::OrgConflict {
                 path: path_str.clone(),
                 org_id: self.org_id.clone(),
-                detail: self.detail.clone(),
+                detail: effective_detail.clone(),
             },
-            title: format!("Org sync conflict on {}", self.org_id),
-            preview: format!("{path_str}: {}", self.detail),
+            title: format!("Org revision conflict on {}", self.org_id),
+            preview: format!(
+                "Status notice: write-back deferred for {path_str} ({}).",
+                truncate_snippet(&effective_detail, 120)
+            ),
             actions: Vec::new(),
             dedupe: format!("org-conflict:{path_str}:{}", self.org_id),
         }
@@ -208,28 +190,23 @@ pub enum RoomToOrgOutcome {
     Written { tasks_synced: usize },
 }
 
-/// True when `path` is an Emacs lock symlink (`.#*`) or autosave file (`#*#`).
+/// True when `path` is an Emacs lock symlink (`.#*`), autosave file (`#*#`),
+/// or backup file (`*~`).
 pub fn is_emacs_lock_or_autosave(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    name.starts_with(".#") || (name.len() >= 2 && name.starts_with('#') && name.ends_with('#'))
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(rex_wave_fs::is_emacs_lock_or_autosave)
 }
 
 /// Path of the Emacs Clause B-4 lock symlink `.#<filename>` for `target`.
 pub fn emacs_lock_path(target: &Path) -> Option<PathBuf> {
-    let name = target.file_name()?.to_str()?;
-    let lock_name = format!(".#{name}");
-    Some(match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(lock_name),
-        _ => PathBuf::from(lock_name),
-    })
+    rex_wave_fs::emacs_lock_path(target)
 }
 
 /// True when an Emacs `.#<filename>` lock exists for `target`.
 /// Judged without following links, because Emacs lock files are dangling symlinks.
 pub fn has_emacs_lock(target: &Path) -> bool {
-    emacs_lock_path(target).is_some_and(|lock| rex_wave_fs::entry_exists(&lock))
+    rex_wave_fs::has_emacs_lock(target)
 }
 
 /// Path of the conflict sidecar `<filename>.rex-conflict` alongside `target`.
@@ -239,144 +216,24 @@ pub fn conflict_sidecar_path(target: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct EmacsOrgDocument {
-    doc: OrgDocument,
-    /// Org planning lines (`SCHEDULED:`, `DEADLINE:`, `CLOSED:`) per top-level heading,
-    /// sitting between the `*` heading and `:PROPERTIES:` in GNU Emacs Org output.
-    planning: Vec<Vec<String>>,
+enum OrgTargetGuard {
+    IgnoredEphemeral,
+    DeferredLock(PathBuf),
+    Ready(PathBuf),
 }
 
-fn is_top_heading(line: &str) -> bool {
-    line == "*" || line.starts_with("* ") || line.starts_with("*\t")
-}
-
-fn is_planning_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("SCHEDULED:")
-        || trimmed.starts_with("DEADLINE:")
-        || trimmed.starts_with("CLOSED:")
-}
-
-fn normalize_known_property_line(line: &str) -> Cow<'_, str> {
-    let trimmed = line.trim();
-    let Some(after_open) = trimmed.strip_prefix(':') else {
-        return Cow::Borrowed(line);
-    };
-    let Some((key, after_close)) = after_open.split_once(':') else {
-        return Cow::Borrowed(line);
-    };
-    let known = matches!(
-        key,
-        "ID" | "REX_CARD"
-            | "CARD"
-            | "REX_REV"
-            | "REV"
-            | "REVISION"
-            | "REX_NEEDS"
-            | "REX_SEQ"
-            | "REX_EPOCH"
-            | "REX_LEASE"
-            | "ASSIGNEE"
-            | "DUE_MS"
-            | "PRIORITY"
-            | "LINKS"
-    );
-    if !known {
-        return Cow::Borrowed(line);
+fn check_org_target_guard(path: &Path) -> Result<OrgTargetGuard, OrgSyncError> {
+    if is_emacs_lock_or_autosave(path) {
+        return Ok(OrgTargetGuard::IgnoredEphemeral);
     }
-    let val = after_close.trim();
-    if val.is_empty() {
-        Cow::Owned(format!(":{key}:"))
-    } else {
-        Cow::Owned(format!(":{key}: {val}"))
+    let resolved_target = resolve_org_target(path)?;
+    if is_emacs_lock_or_autosave(&resolved_target) {
+        return Ok(OrgTargetGuard::IgnoredEphemeral);
     }
-}
-
-/// Parse an Emacs `.org` document, preserving planning lines between a heading
-/// and its `:PROPERTIES:` drawer and normalizing Emacs column-aligned property
-/// whitespace (`:ID:       <uuid>`) before delegating to `rex_kanban::org`.
-fn parse_emacs_document(text: &str) -> Result<EmacsOrgDocument, OrgError> {
-    if text.is_empty() {
-        return Ok(EmacsOrgDocument::default());
+    if let Some(lock_path) = find_active_emacs_lock(path, &resolved_target) {
+        return Ok(OrgTargetGuard::DeferredLock(lock_path));
     }
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    let raw_lines: Vec<&str> = if trimmed.is_empty() && text == "\n" {
-        vec![""]
-    } else {
-        trimmed
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect()
-    };
-
-    let mut cleaned_lines: Vec<Cow<'_, str>> = Vec::with_capacity(raw_lines.len());
-    let mut planning: Vec<Vec<String>> = Vec::new();
-    let mut idx = 0;
-
-    while idx < raw_lines.len() {
-        let line = raw_lines[idx];
-        if is_top_heading(line) {
-            cleaned_lines.push(Cow::Borrowed(line));
-            idx += 1;
-
-            let mut task_planning = Vec::new();
-            while idx < raw_lines.len() && is_planning_line(raw_lines[idx]) {
-                task_planning.push(raw_lines[idx].to_owned());
-                idx += 1;
-            }
-            planning.push(task_planning);
-
-            if idx < raw_lines.len() && raw_lines[idx].trim() == ":PROPERTIES:" {
-                cleaned_lines.push(Cow::Borrowed(raw_lines[idx]));
-                idx += 1;
-                while idx < raw_lines.len() && !is_top_heading(raw_lines[idx]) {
-                    let prop_line = raw_lines[idx];
-                    if prop_line.trim() == ":END:" {
-                        cleaned_lines.push(Cow::Borrowed(prop_line));
-                        idx += 1;
-                        break;
-                    }
-                    cleaned_lines.push(normalize_known_property_line(prop_line));
-                    idx += 1;
-                }
-            }
-        } else {
-            cleaned_lines.push(Cow::Borrowed(line));
-            idx += 1;
-        }
-    }
-
-    let mut cleaned = String::with_capacity(text.len());
-    for line in &cleaned_lines {
-        cleaned.push_str(line);
-        cleaned.push('\n');
-    }
-    let doc = parse_document(&cleaned)?;
-    Ok(EmacsOrgDocument { doc, planning })
-}
-
-fn render_emacs_document(edoc: &EmacsOrgDocument) -> String {
-    let base = render_document(&edoc.doc);
-    if edoc.planning.iter().all(Vec::is_empty) {
-        return base;
-    }
-    let mut out = String::with_capacity(base.len() + 128);
-    let mut task_idx = 0usize;
-    for line in base.lines() {
-        out.push_str(line);
-        out.push('\n');
-        if is_top_heading(line) {
-            if let Some(lines) = edoc.planning.get(task_idx) {
-                for pl in lines {
-                    out.push_str(pl);
-                    out.push('\n');
-                }
-            }
-            task_idx += 1;
-        }
-    }
-    out
+    Ok(OrgTargetGuard::Ready(resolved_target))
 }
 
 fn task_status_to_lane(status: TaskStatus) -> LaneName {
@@ -566,6 +423,7 @@ fn card_from_task_view(task: &TaskView, seq_to_org_id: &BTreeMap<Seq, OrgId>) ->
         due_ms: task.due_ms.map(|u| u.0),
         links: Vec::new(),
         needs: Vec::new(),
+        planning: Vec::new(),
         properties: Vec::new(),
         body: String::new(),
     };
@@ -574,8 +432,9 @@ fn card_from_task_view(task: &TaskView, seq_to_org_id: &BTreeMap<Seq, OrgId>) ->
 }
 
 /// Surgically project room tasks into an existing `OrgDocument` (preserving
-/// preamble lines, unknown `:PROPERTIES:`, `**` subheadings, body prose, and
-/// non-label tags) or construct a fresh canonical document when `existing` is `None`.
+/// preamble lines, planning lines, unknown `:PROPERTIES:`, `**` subheadings,
+/// body prose, and non-label tags) or construct a fresh canonical document
+/// when `existing` is `None`.
 pub fn project_tasks_into_document(
     existing: Option<&OrgDocument>,
     room_label: &str,
@@ -611,17 +470,6 @@ pub fn project_tasks_into_document(
     }
 
     doc
-}
-
-fn project_tasks_into_emacs_document(
-    existing: Option<&EmacsOrgDocument>,
-    room_label: &str,
-    tasks: &[TaskView],
-) -> EmacsOrgDocument {
-    let doc = project_tasks_into_document(existing.map(|e| &e.doc), room_label, tasks);
-    let mut planning = existing.map(|e| e.planning.clone()).unwrap_or_default();
-    planning.resize_with(doc.tasks.len(), Vec::new);
-    EmacsOrgDocument { doc, planning }
 }
 
 fn baseline_entry_from_view(task: &TaskView, seq_to_org_id: &BTreeMap<Seq, OrgId>) -> BaselineTask {
@@ -777,6 +625,26 @@ async fn emit_conflict_notifications<C: Client>(
     }
 }
 
+async fn finish_with_conflicts<C: Client>(
+    client: &C,
+    path: &Path,
+    options: &OrgSyncOptions,
+    applied: Vec<OrgId>,
+    conflicts: Vec<OrgSyncConflict>,
+) -> Result<OrgToRoomOutcome, OrgSyncError> {
+    let sidecar_path = if options.write_conflict_sidecar {
+        Some(write_conflict_sidecar(path, &conflicts)?)
+    } else {
+        None
+    };
+    emit_conflict_notifications(client, options, &conflicts).await;
+    Ok(OrgToRoomOutcome::Conflict {
+        applied,
+        conflicts,
+        sidecar_path,
+    })
+}
+
 async fn fetch_room_tasks<C: Client>(
     client: &C,
     room: &RoomRef,
@@ -897,12 +765,18 @@ fn parse_cards_metadata(doc: &OrgDocument) -> Result<Vec<ParsedCardInfo>, OrgSyn
     Ok(infos)
 }
 
+fn needs_set_eq(a: &[OrgId], b: &[OrgId]) -> bool {
+    let sa: BTreeSet<&OrgId> = a.iter().collect();
+    let sb: BTreeSet<&OrgId> = b.iter().collect();
+    sa == sb
+}
+
 fn card_differs_from_baseline(card: &TaskCard, info: &ParsedCardInfo, base: &BaselineTask) -> bool {
     card.title != base.title
         || info.status != base.status
         || info.priority != base.priority
         || info.due_ms != base.due_ms
-        || card.needs != base.needs
+        || !needs_set_eq(&card.needs, &base.needs)
         || info.labels != base.labels
 }
 
@@ -924,7 +798,7 @@ fn card_differs_from_room(
         || info.status != room_task.status
         || info.priority != room_task.priority
         || info.due_ms != room_task.due_ms
-        || card.needs != room_needs
+        || !needs_set_eq(&card.needs, &room_needs)
         || info.labels != room_labels
 }
 
@@ -937,61 +811,34 @@ fn expected_rev_for_card(card: &TaskCard, oid: &OrgId, state: &OrgSyncState) -> 
         .unwrap_or(0)
 }
 
-/// Reconcile local Emacs `.org` edits into the room's task threads.
-///
-/// - Ignores `.#*` lockfiles and `#*#` autosaves, and defers when `.#<file>` exists.
-/// - Newly added headings mint room task-threads while preserving any Emacs-supplied `:ID:`.
-/// - Modified headings submit optimistic-CAS commands carrying the expected revision
-///   (tracked baseline rev when present, otherwise parsed `:REX_REV:` from the file).
-/// - On any conflict (`RevisionConflict`, `LeaseFenced`, `UnmetNeeds`, cycle, missing dep),
-///   leaves the `.org` file untouched and reports structured [`OrgSyncConflict`]s.
-pub async fn sync_org_to_room<C: Client>(
-    client: &C,
-    room: &RoomRef,
+/// Pure reconciliation plan produced from an `.org` document, sync baseline,
+/// and current room tasks before any RPC is issued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrgReconcilePlan {
+    pub ordered_new: Vec<usize>,
+    pub modified_indices: Vec<usize>,
+    pub unid_keys: BTreeMap<usize, (String, usize)>,
+}
+
+/// Pure phase-1 planner for `.org` -> room reconciliation: re-attaches pending
+/// un-ID'd headings, diffs against baseline and live room state, topologically
+/// orders new task creations, and preflights revision/dependency/cycle conflicts.
+fn plan_org_to_room(
     path: &Path,
+    doc: &mut OrgDocument,
+    infos: &[ParsedCardInfo],
+    room_tasks: &[TaskView],
+    room_by_org_id: &BTreeMap<OrgId, TaskView>,
+    seq_to_org_id: &BTreeMap<Seq, OrgId>,
     state: &mut OrgSyncState,
-    options: &OrgSyncOptions,
-) -> Result<OrgToRoomOutcome, OrgSyncError> {
-    if is_emacs_lock_or_autosave(path) {
-        return Ok(OrgToRoomOutcome::IgnoredEphemeral);
-    }
-    let resolved_target = resolve_org_target(path)?;
-    if is_emacs_lock_or_autosave(&resolved_target) {
-        return Ok(OrgToRoomOutcome::IgnoredEphemeral);
-    }
-    if let Some(lock_path) = find_active_emacs_lock(path, &resolved_target) {
-        return Ok(OrgToRoomOutcome::DeferredLock { lock_path });
-    }
-
-    let initial_bytes = rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES)
-        .map_err(|source| OrgSyncError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let text = String::from_utf8(initial_bytes.clone()).map_err(|source| OrgSyncError::Utf8 {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut edoc = parse_emacs_document(&text)?;
-    let infos = parse_cards_metadata(&edoc.doc)?;
-
-    let (resolved_room, room_tasks) = fetch_room_tasks(client, room).await?;
-    let mut seq_to_org_id: BTreeMap<Seq, OrgId> = room_tasks
-        .iter()
-        .map(|t| (t.seq, t.org_id.clone()))
-        .collect();
-    let room_by_org_id: BTreeMap<OrgId, TaskView> = room_tasks
-        .iter()
-        .map(|t| (t.org_id.clone(), t.clone()))
-        .collect();
-
+) -> Result<OrgReconcilePlan, Vec<OrgSyncConflict>> {
     // Re-attach minted OrgIds from prior creations whose write-back was skipped
     // (due to a conflict or lock race) so retries never post duplicate tasks.
     let mut unid_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut unid_keys: BTreeMap<usize, (String, usize)> = BTreeMap::new();
     let mut matched_pending_slots: BTreeSet<usize> = BTreeSet::new();
     let mut unmatched_unid: Vec<(usize, (String, usize))> = Vec::new();
-    for (idx, card) in edoc.doc.tasks.iter_mut().enumerate() {
+    for (idx, card) in doc.tasks.iter_mut().enumerate() {
         if card.org_id.is_none() {
             let title = card.title.as_str().to_owned();
             let occ = {
@@ -1033,7 +880,7 @@ pub async fn sync_org_to_room<C: Client>(
     for (idx, (new_title, new_occ)) in unmatched_unid {
         if let Some(slot) = leftover_iter.next() {
             let entry = &mut state.pending_created[slot];
-            edoc.doc.tasks[idx].org_id = Some(entry.org_id.clone());
+            doc.tasks[idx].org_id = Some(entry.org_id.clone());
             entry.ordinal = idx;
             entry.title = new_title;
             entry.occurrence = new_occ;
@@ -1047,12 +894,12 @@ pub async fn sync_org_to_room<C: Client>(
     let mut modified_indices = Vec::new();
     let mut conflicts = Vec::new();
 
-    for info in &infos {
-        let card = &edoc.doc.tasks[info.idx];
+    for info in infos {
+        let card = &doc.tasks[info.idx];
         match &card.org_id {
             Some(oid) if room_by_org_id.contains_key(oid) => {
                 let room_task = &room_by_org_id[oid];
-                let differs_room = card_differs_from_room(card, info, room_task, &seq_to_org_id);
+                let differs_room = card_differs_from_room(card, info, room_task, seq_to_org_id);
                 let edited = differs_room
                     && state
                         .tasks
@@ -1084,7 +931,7 @@ pub async fn sync_org_to_room<C: Client>(
     let mut in_degree: BTreeMap<usize, usize> = new_indices.iter().map(|&i| (i, 0)).collect();
     let mut dependents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &idx in &new_indices {
-        let card = &edoc.doc.tasks[idx];
+        let card = &doc.tasks[idx];
         let mut seen_new_deps = BTreeSet::new();
         for dep in &card.needs {
             if room_by_org_id.contains_key(dep) {
@@ -1143,7 +990,7 @@ pub async fn sync_org_to_room<C: Client>(
     if ordered_new.len() < new_indices.len() {
         for &idx in &new_indices {
             if !ordered_new.contains(&idx) {
-                let card = &edoc.doc.tasks[idx];
+                let card = &doc.tasks[idx];
                 conflicts.push(OrgSyncConflict {
                     path: path.to_path_buf(),
                     org_id: card
@@ -1162,7 +1009,7 @@ pub async fn sync_org_to_room<C: Client>(
     }
 
     for &idx in &modified_indices {
-        let card = &edoc.doc.tasks[idx];
+        let card = &doc.tasks[idx];
         let oid = card.org_id.as_ref().expect("modified task has org_id");
         let room_task = &room_by_org_id[oid];
         let expected_rev = expected_rev_for_card(card, oid, state);
@@ -1213,19 +1060,19 @@ pub async fn sync_org_to_room<C: Client>(
             })
             .collect();
         for &idx in &new_indices {
-            if let Some(oid) = &edoc.doc.tasks[idx].org_id {
-                combined_needs.insert(oid.clone(), edoc.doc.tasks[idx].needs.clone());
+            if let Some(oid) = &doc.tasks[idx].org_id {
+                combined_needs.insert(oid.clone(), doc.tasks[idx].needs.clone());
             }
         }
         for &idx in &modified_indices {
-            let oid = edoc.doc.tasks[idx]
+            let oid = doc.tasks[idx]
                 .org_id
                 .as_ref()
                 .expect("modified task has org_id");
-            combined_needs.insert(oid.clone(), edoc.doc.tasks[idx].needs.clone());
+            combined_needs.insert(oid.clone(), doc.tasks[idx].needs.clone());
         }
         for &idx in &modified_indices {
-            let oid = edoc.doc.tasks[idx]
+            let oid = doc.tasks[idx]
                 .org_id
                 .as_ref()
                 .expect("modified task has org_id");
@@ -1242,18 +1089,128 @@ pub async fn sync_org_to_room<C: Client>(
     }
 
     if !conflicts.is_empty() {
-        let sidecar_path = if options.write_conflict_sidecar {
-            Some(write_conflict_sidecar(path, &conflicts)?)
-        } else {
-            None
-        };
-        emit_conflict_notifications(client, options, &conflicts).await;
-        return Ok(OrgToRoomOutcome::Conflict {
-            applied: Vec::new(),
-            conflicts,
-            sidecar_path,
-        });
+        return Err(conflicts);
     }
+
+    Ok(OrgReconcilePlan {
+        ordered_new,
+        modified_indices,
+        unid_keys,
+    })
+}
+
+enum StatusTransitionOutcome {
+    Claimed { rev: u64 },
+    Transitioned(TaskView),
+}
+
+async fn apply_status_transition<C: Client>(
+    client: &C,
+    room: &RoomRef,
+    task_seq: Seq,
+    target_status: TaskStatus,
+    expected_rev: u64,
+    epoch: Option<LeaseEpoch>,
+) -> Result<StatusTransitionOutcome, ApiError> {
+    if target_status == TaskStatus::Claimed {
+        client
+            .call(TaskClaim {
+                room: room.clone(),
+                task: task_seq,
+                ttl_ms: None,
+                expected_rev: Some(expected_rev),
+                force: false,
+                idem: None,
+            })
+            .await
+            .map(|r| StatusTransitionOutcome::Claimed { rev: r.rev })
+    } else {
+        client
+            .call(TaskTransition {
+                room: room.clone(),
+                task: task_seq,
+                status: target_status,
+                epoch,
+                expected_rev: Some(expected_rev),
+                note: None,
+                idem: None,
+            })
+            .await
+            .map(StatusTransitionOutcome::Transitioned)
+    }
+}
+
+fn transition_epoch_for_card(card: &TaskCard, room_task: &TaskView) -> Option<LeaseEpoch> {
+    if room_task.status != TaskStatus::Claimed || room_task.lease_expired {
+        return None;
+    }
+    card.properties
+        .iter()
+        .find(|(k, _)| k == PROP_REX_EPOCH)
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(LeaseEpoch)
+        .or_else(|| room_task.lease.as_ref().map(|l| l.epoch))
+}
+
+/// Reconcile local Emacs `.org` edits into the room's task threads.
+///
+/// - Ignores `.#*` lockfiles and `#*#` autosaves, and defers when `.#<file>` exists.
+/// - Newly added headings mint room task-threads while preserving any Emacs-supplied `:ID:`.
+/// - Modified headings submit optimistic-CAS commands carrying the expected revision
+///   (tracked baseline rev when present, otherwise parsed `:REX_REV:` from the file).
+/// - On any conflict (`RevisionConflict`, `LeaseFenced`, `UnmetNeeds`, cycle, missing dep),
+///   leaves the `.org` file untouched and reports structured [`OrgSyncConflict`]s.
+pub async fn sync_org_to_room<C: Client>(
+    client: &C,
+    room: &RoomRef,
+    path: &Path,
+    state: &mut OrgSyncState,
+    options: &OrgSyncOptions,
+) -> Result<OrgToRoomOutcome, OrgSyncError> {
+    let resolved_target = match check_org_target_guard(path)? {
+        OrgTargetGuard::IgnoredEphemeral => return Ok(OrgToRoomOutcome::IgnoredEphemeral),
+        OrgTargetGuard::DeferredLock(lock_path) => {
+            return Ok(OrgToRoomOutcome::DeferredLock { lock_path });
+        }
+        OrgTargetGuard::Ready(target) => target,
+    };
+
+    let initial_bytes = rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES)
+        .map_err(|source| OrgSyncError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let text = String::from_utf8(initial_bytes.clone()).map_err(|source| OrgSyncError::Utf8 {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut doc = parse_document(&text)?;
+    let infos = parse_cards_metadata(&doc)?;
+
+    let (resolved_room, room_tasks) = fetch_room_tasks(client, room).await?;
+    let mut seq_to_org_id: BTreeMap<Seq, OrgId> = room_tasks
+        .iter()
+        .map(|t| (t.seq, t.org_id.clone()))
+        .collect();
+    let room_by_org_id: BTreeMap<OrgId, TaskView> = room_tasks
+        .iter()
+        .map(|t| (t.org_id.clone(), t.clone()))
+        .collect();
+
+    let plan = match plan_org_to_room(
+        path,
+        &mut doc,
+        &infos,
+        &room_tasks,
+        &room_by_org_id,
+        &seq_to_org_id,
+        state,
+    ) {
+        Ok(plan) => plan,
+        Err(conflicts) => {
+            return finish_with_conflicts(client, path, options, Vec::new(), conflicts).await;
+        }
+    };
 
     let mut org_id_to_seq: BTreeMap<OrgId, Seq> = room_tasks
         .iter()
@@ -1264,10 +1221,11 @@ pub async fn sync_org_to_room<C: Client>(
     let mut transitioned = Vec::new();
     let mut labeled = Vec::new();
     let mut applied = Vec::new();
+    let mut conflicts = Vec::new();
 
-    for idx in ordered_new {
+    for idx in plan.ordered_new {
         let info = &infos[idx];
-        let card = &edoc.doc.tasks[idx];
+        let card = &doc.tasks[idx];
         let needs: Vec<Seq> = card
             .needs
             .iter()
@@ -1312,7 +1270,7 @@ pub async fn sync_org_to_room<C: Client>(
                     .expect("room task post returns org_id");
                 org_id_to_seq.insert(oid.clone(), posted.seq);
                 seq_to_org_id.insert(posted.seq, oid.clone());
-                if let Some((title, occ)) = unid_keys.get(&idx) {
+                if let Some((title, occ)) = plan.unid_keys.get(&idx) {
                     state.pending_created.push(PendingCreatedTask {
                         ordinal: idx,
                         title: title.clone(),
@@ -1334,42 +1292,25 @@ pub async fn sync_org_to_room<C: Client>(
                         labels: info.labels.clone(),
                     },
                 );
-                edoc.doc.tasks[idx].org_id = Some(oid.clone());
+                doc.tasks[idx].org_id = Some(oid.clone());
                 created.push(oid.clone());
                 applied.push(oid.clone());
 
                 if info.status != TaskStatus::Open {
-                    let res = if info.status == TaskStatus::Claimed {
-                        client
-                            .call(TaskClaim {
-                                room: room.clone(),
-                                task: posted.seq,
-                                ttl_ms: None,
-                                expected_rev: Some(1),
-                                force: false,
-                                idem: None,
-                            })
-                            .await
-                            .map(|r| (r.rev, TaskStatus::Claimed))
-                    } else {
-                        client
-                            .call(TaskTransition {
-                                room: room.clone(),
-                                task: posted.seq,
-                                status: info.status,
-                                epoch: None,
-                                expected_rev: Some(1),
-                                note: None,
-                                idem: None,
-                            })
-                            .await
-                            .map(|v| (v.rev, v.status))
-                    };
-                    match res {
-                        Ok((new_rev, new_status)) => {
+                    match apply_status_transition(client, room, posted.seq, info.status, 1, None)
+                        .await
+                    {
+                        Ok(StatusTransitionOutcome::Claimed { rev }) => {
                             if let Some(base) = state.tasks.get_mut(&oid) {
-                                base.rev = new_rev;
-                                base.status = new_status;
+                                base.rev = rev;
+                                base.status = TaskStatus::Claimed;
+                            }
+                            transitioned.push(oid);
+                        }
+                        Ok(StatusTransitionOutcome::Transitioned(view)) => {
+                            if let Some(base) = state.tasks.get_mut(&oid) {
+                                base.rev = view.rev;
+                                base.status = view.status;
                             }
                             transitioned.push(oid);
                         }
@@ -1389,9 +1330,9 @@ pub async fn sync_org_to_room<C: Client>(
         }
     }
 
-    for idx in modified_indices {
+    for idx in plan.modified_indices {
         let info = &infos[idx];
-        let card = &edoc.doc.tasks[idx];
+        let card = &doc.tasks[idx];
         let oid = card.org_id.clone().expect("modified task has org_id");
         let room_task = &room_by_org_id[&oid];
         let mut expected_rev = expected_rev_for_card(card, &oid, state);
@@ -1461,64 +1402,39 @@ pub async fn sync_org_to_room<C: Client>(
         }
 
         if !task_failed && info.status != room_task.status {
-            if info.status == TaskStatus::Claimed {
-                match client
-                    .call(TaskClaim {
-                        room: room.clone(),
-                        task: room_task.seq,
-                        ttl_ms: None,
-                        expected_rev: Some(expected_rev),
-                        force: false,
-                        idem: None,
-                    })
-                    .await
-                {
-                    Ok(receipt) => {
-                        record_claim_in_baseline(state, room_task, receipt.rev, &seq_to_org_id);
-                        transitioned.push(oid.clone());
-                        if !applied.contains(&oid) {
-                            applied.push(oid.clone());
-                        }
-                    }
-                    Err(err) => {
-                        conflicts.push(map_api_conflict(
-                            path,
-                            oid.clone(),
-                            Some(room_task.seq),
-                            err,
-                        )?);
-                        task_failed = true;
+            let epoch = transition_epoch_for_card(card, room_task);
+            match apply_status_transition(
+                client,
+                room,
+                room_task.seq,
+                info.status,
+                expected_rev,
+                epoch,
+            )
+            .await
+            {
+                Ok(StatusTransitionOutcome::Claimed { rev }) => {
+                    record_claim_in_baseline(state, room_task, rev, &seq_to_org_id);
+                    transitioned.push(oid.clone());
+                    if !applied.contains(&oid) {
+                        applied.push(oid.clone());
                     }
                 }
-            } else {
-                match client
-                    .call(TaskTransition {
-                        room: room.clone(),
-                        task: room_task.seq,
-                        status: info.status,
-                        epoch: None,
-                        expected_rev: Some(expected_rev),
-                        note: None,
-                        idem: None,
-                    })
-                    .await
-                {
-                    Ok(view) => {
-                        record_view_in_baseline(state, &view, &seq_to_org_id);
-                        transitioned.push(oid.clone());
-                        if !applied.contains(&oid) {
-                            applied.push(oid.clone());
-                        }
+                Ok(StatusTransitionOutcome::Transitioned(view)) => {
+                    record_view_in_baseline(state, &view, &seq_to_org_id);
+                    transitioned.push(oid.clone());
+                    if !applied.contains(&oid) {
+                        applied.push(oid.clone());
                     }
-                    Err(err) => {
-                        conflicts.push(map_api_conflict(
-                            path,
-                            oid.clone(),
-                            Some(room_task.seq),
-                            err,
-                        )?);
-                        task_failed = true;
-                    }
+                }
+                Err(err) => {
+                    conflicts.push(map_api_conflict(
+                        path,
+                        oid.clone(),
+                        Some(room_task.seq),
+                        err,
+                    )?);
+                    task_failed = true;
                 }
             }
         }
@@ -1535,7 +1451,7 @@ pub async fn sync_org_to_room<C: Client>(
             let add: Vec<Label> = org_labels.difference(&base_labels).cloned().collect();
             let remove: Vec<Label> = base_labels.difference(&org_labels).cloned().collect();
             if !add.is_empty() || !remove.is_empty() {
-                client
+                match client
                     .call(RoomLabel {
                         room: room.clone(),
                         seq: room_task.seq,
@@ -1543,36 +1459,38 @@ pub async fn sync_org_to_room<C: Client>(
                         remove,
                         idem: None,
                     })
-                    .await?;
-                record_labels_in_baseline(state, room_task, &seq_to_org_id, &info.labels);
-                labeled.push(oid.clone());
-                if !applied.contains(&oid) {
-                    applied.push(oid);
+                    .await
+                {
+                    Ok(_) => {
+                        record_labels_in_baseline(state, room_task, &seq_to_org_id, &info.labels);
+                        labeled.push(oid.clone());
+                        if !applied.contains(&oid) {
+                            applied.push(oid);
+                        }
+                    }
+                    Err(err) => {
+                        conflicts.push(map_api_conflict(
+                            path,
+                            oid.clone(),
+                            Some(room_task.seq),
+                            err,
+                        )?);
+                    }
                 }
             }
         }
     }
 
     if !conflicts.is_empty() {
-        let sidecar_path = if options.write_conflict_sidecar {
-            Some(write_conflict_sidecar(path, &conflicts)?)
-        } else {
-            None
-        };
-        emit_conflict_notifications(client, options, &conflicts).await;
-        return Ok(OrgToRoomOutcome::Conflict {
-            applied,
-            conflicts,
-            sidecar_path,
-        });
+        return finish_with_conflicts(client, path, options, applied, conflicts).await;
     }
 
     let (fresh_room_id, fresh_tasks) = fetch_room_tasks(client, room).await?;
     let label = room_title_label(room, fresh_room_id.as_ref().or(resolved_room.as_ref()));
-    let projected = project_tasks_into_emacs_document(Some(&edoc), &label, &fresh_tasks);
+    let projected = project_tasks_into_document(Some(&doc), &label, &fresh_tasks);
 
-    let wrote_back = if projected != edoc {
-        let rendered = render_emacs_document(&projected).into_bytes();
+    let wrote_back = if projected != doc {
+        let rendered = render_document(&projected).into_bytes();
         let still_clean = find_active_emacs_lock(path, &resolved_target).is_none()
             && rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES)
                 .map(|cur| cur == initial_bytes)
@@ -1614,16 +1532,13 @@ pub async fn sync_room_to_org<C: Client>(
     path: &Path,
     state: &mut OrgSyncState,
 ) -> Result<RoomToOrgOutcome, OrgSyncError> {
-    if is_emacs_lock_or_autosave(path) {
-        return Ok(RoomToOrgOutcome::IgnoredEphemeral);
-    }
-    let resolved_target = resolve_org_target(path)?;
-    if is_emacs_lock_or_autosave(&resolved_target) {
-        return Ok(RoomToOrgOutcome::IgnoredEphemeral);
-    }
-    if let Some(lock_path) = find_active_emacs_lock(path, &resolved_target) {
-        return Ok(RoomToOrgOutcome::DeferredLock { lock_path });
-    }
+    let resolved_target = match check_org_target_guard(path)? {
+        OrgTargetGuard::IgnoredEphemeral => return Ok(RoomToOrgOutcome::IgnoredEphemeral),
+        OrgTargetGuard::DeferredLock(lock_path) => {
+            return Ok(RoomToOrgOutcome::DeferredLock { lock_path });
+        }
+        OrgTargetGuard::Ready(target) => target,
+    };
 
     let (existing_bytes, existing_doc) =
         match rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES) {
@@ -1636,8 +1551,8 @@ pub async fn sync_room_to_org<C: Client>(
                         path: path.to_path_buf(),
                         source,
                     })?;
-                let edoc = parse_emacs_document(&text)?;
-                (Some(bytes), Some(edoc))
+                let doc = parse_document(&text)?;
+                (Some(bytes), Some(doc))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if state.last_synced_bytes.is_some() {
@@ -1655,8 +1570,8 @@ pub async fn sync_room_to_org<C: Client>(
 
     let (resolved_room, room_tasks) = fetch_room_tasks(client, room).await?;
     let label = room_title_label(room, resolved_room.as_ref());
-    let projected = project_tasks_into_emacs_document(existing_doc.as_ref(), &label, &room_tasks);
-    let rendered = render_emacs_document(&projected).into_bytes();
+    let projected = project_tasks_into_document(existing_doc.as_ref(), &label, &room_tasks);
+    let rendered = render_document(&projected).into_bytes();
 
     if existing_bytes.as_deref() == Some(rendered.as_slice()) {
         state.tasks = baseline_from_tasks(&room_tasks);
@@ -1666,14 +1581,23 @@ pub async fn sync_room_to_org<C: Client>(
     if let Some(lock_path) = find_active_emacs_lock(path, &resolved_target) {
         return Ok(RoomToOrgOutcome::DeferredLock { lock_path });
     }
-    if let Some(prev_bytes) = &existing_bytes {
-        let current = rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES)
-            .map_err(|source| OrgSyncError::Io {
+    match &existing_bytes {
+        Some(prev_bytes) => {
+            let current = rex_wave_fs::read_regular_bounded(&resolved_target, MAX_ORG_FILE_BYTES)
+                .map_err(|source| OrgSyncError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if current != *prev_bytes {
-            return Ok(RoomToOrgOutcome::DeferredLocalEdits);
+            if current != *prev_bytes {
+                return Ok(RoomToOrgOutcome::DeferredLocalEdits);
+            }
+        }
+        None => {
+            // Guard initial-export TOCTOU: if Emacs created the target file
+            // while `fetch_room_tasks` was in flight, never clobber it.
+            if rex_wave_fs::entry_exists(&resolved_target) {
+                return Ok(RoomToOrgOutcome::DeferredLocalEdits);
+            }
         }
     }
 

@@ -1066,15 +1066,15 @@ pub struct CourierHealthStatus {
     pub degraded: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigShow {}
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigGet {
     pub key: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigSet {
     pub key: String,
     /// New string value; `None` or `""` resets/clears the key to its default.
@@ -1085,7 +1085,7 @@ pub struct ConfigSet {
 }
 
 /// Internal daemon startup command recording an externally edited `config.toml` into `StreamId::Config`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigSyncFile {
     pub config: RexConfig,
 }

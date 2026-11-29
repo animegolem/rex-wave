@@ -311,7 +311,7 @@ pub struct LetterRef {
     pub item: MailboxItem,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailPromote {
     pub room: RoomId,
     pub range: SeqRange,
@@ -324,7 +324,7 @@ pub struct MailPromote {
 /// Send a dissolved content-addressed (`sha256`) mail message. Commits durably
 /// to SQLite FIRST, then projects into a 1:1 DM or multi-seat channel and
 /// exports atomically to `<mirror>/objects/<sha256>.md` and `<mirror>/mail/<slug>.md`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailSend {
     pub to: Vec<SeatName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -377,7 +377,7 @@ pub struct MailSent {
     pub delivery_notices: Vec<MailDeliveryNotice>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<SeatName>,
@@ -459,7 +459,7 @@ pub struct MailAcked {
     pub exported: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailSearch {
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,7 +495,7 @@ pub struct MailSearchView {
     pub hits: Vec<MailSearchHit>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailReconcile {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -510,7 +510,7 @@ pub struct MailReconcileReport {
 }
 
 /// Matches wake-bell `host/sink.ts` `Sink.deliver` payload (entry id, seat, prompt).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailWakeBell {
     pub bell_id: String,
     pub seat: SeatName,
@@ -722,7 +722,7 @@ impl RingKind {
 /// System command issued by `SystemPart::CourierHub` to claim a pre-dispatch ring (`Begin`),
 /// record a completed courier ring outcome and optional loud delivery failures (`Complete`),
 /// or mark durable completion of a delivery failure's side effects (`Reconciled`).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum MailRecordRing {
     Begin {
