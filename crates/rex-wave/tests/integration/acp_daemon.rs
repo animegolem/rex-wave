@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-mod common;
+use crate::common;
 
 use common::{fresh_dir, rex_wave_at};
 use std::os::unix::fs::PermissionsExt;

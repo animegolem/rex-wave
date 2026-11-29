@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-mod common;
+use crate::common;
 use common::{fresh_dir, rex_wave_at};
 
 async fn http_req(

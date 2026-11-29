@@ -53,7 +53,6 @@ impl TestHarness {
         let state_dir = tmp.path().join("state");
         rex_wave_fs::create_missing_private_dir(&state_dir).unwrap();
         let socket_path = state_dir.join("daemon.sock");
-        let journal_path = state_dir.join("journal.sqlite3");
 
         let sandbox_dir = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox_dir).unwrap();
@@ -66,7 +65,7 @@ impl TestHarness {
         .unwrap();
         let sandbox = SandboxRoot::verify(&sandbox_dir).unwrap();
 
-        let journal = Journal::open(&journal_path).unwrap();
+        let journal = Journal::in_memory().unwrap();
         let hub = Hub::new(1024);
         let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
         let mail_writer = journal.claim(rex_wave_api::StreamId::Mail).unwrap();
@@ -78,7 +77,7 @@ impl TestHarness {
                 .with_socket_path(&socket_path)
                 .with_rex_wave_bin("/usr/local/bin/rex-wave-mock")
                 .with_bb_data_dir(None)
-                .with_retire_grace(Duration::from_millis(250)),
+                .with_retire_grace(Duration::from_millis(60)),
         );
         let codex = CodexBridge::new(
             CodexRunnerConfig::from_env()
@@ -86,7 +85,7 @@ impl TestHarness {
                 .with_state_dir(&state_dir)
                 .with_socket_path(&socket_path)
                 .with_bb_data_dir(None)
-                .with_retire_grace(Duration::from_millis(250))
+                .with_retire_grace(Duration::from_millis(60))
                 .with_rpc_timeout(Duration::from_secs(10)),
         );
 
@@ -219,7 +218,7 @@ impl TestHarness {
                 }
                 last = Some(snap);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("timed out waiting for wave {wave} state; last={last:?}");
     }
@@ -237,7 +236,7 @@ impl TestHarness {
                 }
                 last = Some(page);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("timed out waiting for feed page @{wave}/{role}; last={last:?}");
     }
@@ -300,7 +299,7 @@ fn worker_phase<'a>(snap: &'a WaveSnapshot, role: &RoleName) -> Option<&'a Worke
         .map(|(_, _, p)| p)
 }
 
-fn wait_for_pid_file(path: &Path) -> i32 {
+async fn wait_for_pid_file(path: &Path) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(text) = rex_wave_fs::read_regular_string(path, 4096)
@@ -308,7 +307,7 @@ fn wait_for_pid_file(path: &Path) -> i32 {
         {
             return pid;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("timed out waiting for pid file {}", path.display());
 }
@@ -658,7 +657,7 @@ else:
     })
     .await;
 
-    let grandchild_pid = wait_for_pid_file(&pid_file);
+    let grandchild_pid = wait_for_pid_file(&pid_file).await;
     assert!(
         process_alive(grandchild_pid),
         "grandchild must be alive before retire"
@@ -1327,7 +1326,7 @@ for raw in sys.stdin:
     })
     .await;
 
-    let grandchild_pid = wait_for_pid_file(&pid_file);
+    let grandchild_pid = wait_for_pid_file(&pid_file).await;
     assert!(process_alive(grandchild_pid));
 
     // 5. Retire -> revokes token, sends turn/interrupt, reaps process group (including grandchild), emits Archived.
@@ -1870,7 +1869,7 @@ while True:
     let codex_host = CodexHost(h.codex.clone());
     let mut spawn_fut = Box::pin(codex_host.spawn(abort_req));
     let _ = tokio::time::timeout(Duration::from_millis(250), &mut spawn_fut).await;
-    let hang_gc_pid = wait_for_pid_file(&hang_pid_file);
+    let hang_gc_pid = wait_for_pid_file(&hang_pid_file).await;
     assert!(process_alive(hang_gc_pid));
     drop(spawn_fut);
 

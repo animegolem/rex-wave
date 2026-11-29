@@ -434,7 +434,7 @@ async fn promote_banks_before_announce_enforces_box_monotone_confines_symlinks_a
  {
     let (_guard, sandbox) = TempSandbox::marked();
     let outside = TempSandbox::unmarked();
-    let journal = Journal::open(&sandbox.path().join("journal.sqlite3")).unwrap();
+    let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let mail_service = Arc::new(MailBridge::with_hub(

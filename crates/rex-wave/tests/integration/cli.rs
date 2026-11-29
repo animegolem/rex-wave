@@ -8,7 +8,7 @@ use rex_wave_tui::demo::DemoClient;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-mod common;
+use crate::common;
 use common::{fresh_dir, rex_wave, rex_wave_at};
 
 struct DemoForwardService<C>(DemoClient, std::marker::PhantomData<C>);

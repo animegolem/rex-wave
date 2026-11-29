@@ -101,6 +101,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 root, java_exe, jar_path, work_tmp = sys.argv[1:5]
@@ -165,7 +166,29 @@ CHECKS = [
 
 states_re = re.compile(r"(\d[\d,]*)\s+states generated,\s+(\d[\d,]*)\s+distinct states found")
 
-def run_one(idx, entry):
+# Heavy full-state-space base checks benefit from multi-worker TLC and full C2
+# JIT; short witness/mutant checks exit on the first violation so C1-only JIT
+# (`TieredStopAtLevel=1`) trims JVM startup overhead.
+HEAVY_WEIGHTS = {
+    "PL-none.cfg": 3,
+    "MC-none.cfg": 2,
+    "WL-none.cfg": 1,
+    "MM-none.cfg": 1,
+    "MS-none.cfg": 1,
+}
+
+def tlc_workers_for(cfg, kind, budget):
+    if kind != "pass":
+        return 1
+    if cfg == "PL-none.cfg":
+        return max(1, min(8, (budget * 3) // 4))
+    if cfg == "MC-none.cfg":
+        return max(1, min(4, budget // 2))
+    if cfg == "WL-none.cfg":
+        return max(1, min(2, budget // 3))
+    return 1
+
+def run_one(idx, entry, tlc_workers):
     spec_dir, module, cfg, kind, expected = entry
     run_dir = os.path.join(work_tmp, f"run-{idx}")
     meta_dir = os.path.join(run_dir, "meta")
@@ -177,16 +200,23 @@ def run_one(idx, entry):
         if fname.endswith((".tla", ".cfg")):
             shutil.copy2(os.path.join(src_dir, fname), os.path.join(run_dir, fname))
 
-    cmd = [
-        java_exe,
+    heap = "-Xmx1g" if tlc_workers > 1 else "-Xmx512m"
+    jvm_flags = [
         f"-Djava.io.tmpdir={java_tmp}",
         "-XX:+UseParallelGC",
-        "-Xmx512m",
+        heap,
+    ]
+    if kind != "pass":
+        jvm_flags.append("-XX:TieredStopAtLevel=1")
+
+    cmd = [
+        java_exe,
+        *jvm_flags,
         "-cp",
         jar_path,
         "tlc2.TLC",
         "-workers",
-        "1",
+        str(tlc_workers),
         "-cleanup",
         "-metadir",
         meta_dir,
@@ -245,12 +275,40 @@ def run_one(idx, entry):
     }
 
 t_start = time.monotonic()
-workers = min(8, os.cpu_count() or 4)
-print(f"==> TLC proof-firewall gate ({len(CHECKS)} checks across 5 models, workers={workers})")
+budget = max(2, min(12, os.cpu_count() or 4))
+print(f"==> TLC proof-firewall gate ({len(CHECKS)} checks across 5 models, budget={budget})")
+
+# Longest-processing-time-first ordering with weighted worker budget so the
+# heaviest base models start at t=0 with multiple TLC workers while short
+# witnesses/mutants fill the remaining cores without oversubscription.
+ordered = sorted(
+    enumerate(CHECKS),
+    key=lambda pair: (
+        -HEAVY_WEIGHTS.get(pair[1][2], 0),
+        0 if pair[1][3] == "pass" else 1,
+        pair[0],
+    ),
+)
+
+slot_cond = threading.Condition()
+free_slots = [budget]
+
+def run_budgeted(idx, entry):
+    cost = tlc_workers_for(entry[2], entry[3], budget)
+    with slot_cond:
+        while free_slots[0] < cost:
+            slot_cond.wait()
+        free_slots[0] -= cost
+    try:
+        return run_one(idx, entry, cost)
+    finally:
+        with slot_cond:
+            free_slots[0] += cost
+            slot_cond.notify_all()
 
 results = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-    futs = [pool.submit(run_one, i, item) for i, item in enumerate(CHECKS)]
+with concurrent.futures.ThreadPoolExecutor(max_workers=budget) as pool:
+    futs = [pool.submit(run_budgeted, i, item) for i, item in ordered]
     for fut in concurrent.futures.as_completed(futs):
         results.append(fut.result())
 

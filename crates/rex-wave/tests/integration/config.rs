@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-mod common;
+use crate::common;
 use common::{config_home, fresh_dir, rex_wave, rex_wave_at};
 
 struct ChildGuard(Child);

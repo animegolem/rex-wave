@@ -3929,7 +3929,7 @@ async fn wait_cursor_redacts_private_streams_and_worker_parked_tracks_resolved_s
     // unrelated unrecognized stream rows) and propagates errors if that wave's header is corrupt.
     let tmp = tempfile::Builder::new()
         .prefix("rw_proj_wave_")
-        .tempdir_in("/tmp")
+        .tempdir()
         .unwrap();
     let db_path = tmp.path().join("journal.sqlite3");
     let disk_journal = Journal::open(&db_path).unwrap();

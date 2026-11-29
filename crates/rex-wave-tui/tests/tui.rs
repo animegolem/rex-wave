@@ -1037,6 +1037,8 @@ struct SingleSlotSlowClient {
     stage_slot: std::sync::Arc<
         std::sync::Mutex<Option<tokio::sync::mpsc::Sender<Result<Frame, rex_wave_api::ApiError>>>>,
     >,
+    slow_started: std::sync::Arc<tokio::sync::Notify>,
+    release_slow: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Client for SingleSlotSlowClient {
@@ -1047,11 +1049,13 @@ impl Client for SingleSlotSlowClient {
     async fn call_wire(&self, cmd: WireCommand) -> Result<WireReply, rex_wave_api::ApiError> {
         match &cmd {
             WireCommand::ThreadPage(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                self.slow_started.notify_one();
+                self.release_slow.notified().await;
                 return Err(rex_wave_api::ApiError::Timeout);
             }
             WireCommand::Read(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                self.slow_started.notify_one();
+                self.release_slow.notified().await;
             }
             _ => {}
         }
@@ -1079,9 +1083,13 @@ impl Client for SingleSlotSlowClient {
 
 #[tokio::test]
 async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_slot() {
+    let slow_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_slow = std::sync::Arc::new(tokio::sync::Notify::new());
     let client = SingleSlotSlowClient {
         inner: DemoClient::new(),
         stage_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        slow_started: slow_started.clone(),
+        release_slow: release_slow.clone(),
     };
     let WireReply::Sidebar(overview) = client
         .call_wire(WireCommand::Sidebar(Default::default()))
@@ -1115,7 +1123,7 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
         "StageLoader::retarget must not block the UI loop"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    slow_started.notified().await;
     let fx2 = update(&mut model, Msg::Action(Action::Activate(NodeKey::Kanban)));
     for eff in fx2 {
         if let Effect::Retarget(target) = eff {
@@ -1123,9 +1131,16 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
         }
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+    // Release any leaked slow future (it should already be aborted by retarget)
+    // and collect Kanban's initial reply + stage watch deterministically.
+    release_slow.notify_waiters();
     let mut stage_watch = None;
-    while let Ok(msg) = rx.try_recv() {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(matches!(model.stage, Stage::Kanban(_)) && stage_watch.is_some()) {
+        let msg = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for Kanban stage load")
+            .expect("loader channel closed");
         match msg {
             Msg::StageWatchOpened {
                 seq,
@@ -1139,6 +1154,10 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
                 let _ = update(&mut model, other);
             }
         }
+    }
+    tokio::task::yield_now().await;
+    while let Ok(msg) = rx.try_recv() {
+        let _ = update(&mut model, msg);
     }
     assert!(
         matches!(model.stage, Stage::Kanban(_)),

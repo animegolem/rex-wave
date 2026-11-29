@@ -609,15 +609,13 @@ impl Decider for TestWaves {
 }
 
 struct TestHarness {
-    _dir: tempfile::TempDir,
     journal: Journal,
     router: Arc<Router>,
 }
 
 impl TestHarness {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let journal = Journal::open(&dir.path().join("journal.sqlite")).expect("open journal");
+        let journal = Journal::in_memory().expect("in-memory journal");
         let hub = Hub::new(256);
         let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
         let read = Arc::new(ReadSide {
@@ -632,11 +630,7 @@ impl TestHarness {
             board: Registry::<TestBoards>::new(journal.clone(), hub),
             ..Router::unavailable_with(read)
         });
-        TestHarness {
-            _dir: dir,
-            journal,
-            router,
-        }
+        TestHarness { journal, router }
     }
 
     fn client(&self, me: Principal) -> LocalClient {
@@ -935,7 +929,7 @@ async fn codemode_supports_concurrent_promise_all_host_calls() {
             r#"
                 const page = await rex.wait({
                     interest: { interest: "mentions" },
-                    after: { positions: [], from_head: true },
+                    after: { positions: [], from_head: false },
                     timeout_ms: 3000
                 });
                 return page.entries.length;
@@ -944,8 +938,6 @@ async fn codemode_supports_concurrent_promise_all_host_calls() {
         )
         .await
     });
-
-    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let poster_out = run_code(
         &sam_client,

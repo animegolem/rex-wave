@@ -1635,11 +1635,9 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "rex-wave-api",
- "rex-wave-mailbridge",
  "rex-wave-rooms",
  "rex-wave-runtime",
  "rex-wave-store",
- "rex-wave-waves",
  "rusqlite",
  "serde_json",
  "tempfile",

@@ -734,8 +734,8 @@ async fn handle_mock_rpc(
     }
 }
 
-fn build_test_router(dir: &std::path::Path, agents: Arc<dyn AgentFeed>) -> Arc<Router> {
-    let journal = Journal::open(&dir.join("journal.sqlite3")).unwrap();
+fn build_test_router(_dir: &std::path::Path, agents: Arc<dyn AgentFeed>) -> Arc<Router> {
+    let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     Arc::new(Router {
@@ -765,7 +765,7 @@ where
             tokio::time::Instant::now() < deadline,
             "condition did not become true within {timeout:?}"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -5798,7 +5798,6 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
         }
     }
 
-    let tmp = tempfile::tempdir().unwrap();
     let server = MockT3Server::start(MockT3State {
         expected_bearer: "tok_r23".into(),
         projects: vec![json!({
@@ -5813,11 +5812,9 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
     let mut cfg = T3Config::explicit(&server.origin(), "tok_r23").unwrap();
     cfg.reconnect_min = Duration::from_millis(15);
     let bridge = T3Bridge::new(cfg);
-    let journal = Journal::open_with_hook(
-        &tmp.path().join("journal.sqlite3"),
-        Some(Arc::new(FailOnceAnchorPromo(AtomicBool::new(false)))),
-    )
-    .unwrap();
+    let journal =
+        Journal::in_memory_with_hook(Some(Arc::new(FailOnceAnchorPromo(AtomicBool::new(false)))))
+            .unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let router = Arc::new(Router {
@@ -6261,7 +6258,6 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
         }
     }
 
-    let tmp = tempfile::tempdir().unwrap();
     let server = MockT3Server::start(MockT3State {
         expected_bearer: "tok_r24".into(),
         projects: vec![json!({
@@ -6280,8 +6276,7 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
         failed_single: AtomicUsize::new(0),
         failed_anon_ticket: AtomicUsize::new(0),
     });
-    let journal =
-        Journal::open_with_hook(&tmp.path().join("journal.sqlite3"), Some(counts.clone())).unwrap();
+    let journal = Journal::in_memory_with_hook(Some(counts.clone())).unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let router = Arc::new(Router {

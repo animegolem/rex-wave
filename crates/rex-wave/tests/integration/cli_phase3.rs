@@ -21,7 +21,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod common;
+use crate::common;
 use common::{fresh_dir, rex_wave_at};
 
 /// Wraps `Registry<Rooms>` so `RoomPost { after: Some(Seq(1)), .. }` triggers a

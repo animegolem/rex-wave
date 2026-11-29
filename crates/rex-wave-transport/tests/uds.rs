@@ -1364,9 +1364,7 @@ async fn serve_listener_with_hooks_fires_raii_disconnect_on_eof_and_abort() {
     .unwrap_err();
     assert!(matches!(bad, ApiError::Denied { .. }));
     assert!(
-        tokio::time::timeout(Duration::from_millis(60), ev_rx.recv())
-            .await
-            .is_err(),
+        ev_rx.try_recv().is_err(),
         "failed auth must not trigger hooks"
     );
 

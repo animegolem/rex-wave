@@ -1093,7 +1093,7 @@ impl E2eHarness {
         let courier_task = spawn_reactor(courier_hub, courier_client);
 
         // Give spawned reactors a moment to subscribe to the hub.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
 
         Self {
             _tmp: tmp,
@@ -1150,7 +1150,7 @@ where
             tokio::time::Instant::now() < deadline,
             "timed out waiting for condition"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -4224,11 +4224,13 @@ async fn round3_late_canary_refusal_never_expires_confirmed_live_route_and_ungat
         "t3-thread",
         &format!(
             r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
+import json, os, pathlib, sys, time
 claim = json.load(sys.stdin)
 tok = claim.get('canary_token')
 if tok and claim['seat'] == 'bob':
-    pathlib.Path({cf:?}).write_text(tok)
+    tmp_cf = pathlib.Path({cf:?} + '.tmp')
+    tmp_cf.write_text(tok)
+    os.replace(tmp_cf, {cf:?})
     deadline = time.time() + 4.0
     while not pathlib.Path({rel:?}).exists() and time.time() < deadline:
         time.sleep(0.01)
@@ -4420,7 +4422,7 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
     let couriers_dir = tmp.path().join("couriers.d");
     std::fs::create_dir_all(&couriers_dir).unwrap();
 
-    let journal = Journal::open(&tmp.path().join("journal.sqlite3")).unwrap();
+    let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(2048);
     let house = HouseProfile::default();
     let presence = Presence::with_house_profile(house.clone()).with_machine_id("node-a");

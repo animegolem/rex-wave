@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-mod common;
+use crate::common;
 use common::{DirGuard, fresh_dir, rex_wave, rex_wave_at, t3_home, write_house_profile};
 
 struct ChildGuard(Child);

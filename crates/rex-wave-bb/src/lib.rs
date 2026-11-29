@@ -4330,6 +4330,7 @@ pub struct BbBridge {
     reconcile_lock: tokio::sync::Mutex<()>,
     mirror_lock: tokio::sync::Mutex<()>,
     connected: std::sync::atomic::AtomicBool,
+    connect_wait_timeout_ms: std::sync::atomic::AtomicU64,
     connected_tx: watch::Sender<bool>,
     connected_rx: watch::Receiver<bool>,
     project_names_tx: watch::Sender<Arc<BTreeMap<BbProjectId, String>>>,
@@ -4343,7 +4344,14 @@ impl BbBridge {
 
     #[cfg(test)]
     fn with_data_dir(cfg: BridgeConfig, data_dir: Option<PathBuf>) -> Arc<Self> {
-        Self::with_options(cfg, data_dir, None)
+        let offline_stub = cfg.url.ends_with("/disabled") || cfg.url.ends_with("/unused");
+        let bridge = Self::with_options(cfg, data_dir, None);
+        if offline_stub {
+            bridge
+                .connect_wait_timeout_ms
+                .store(5, std::sync::atomic::Ordering::Relaxed);
+        }
+        bridge
     }
 
     pub fn with_code_runner(cfg: BridgeConfig, code_runner: CodeRunner) -> Arc<Self> {
@@ -4487,6 +4495,9 @@ impl BbBridge {
             reconcile_lock: tokio::sync::Mutex::new(()),
             mirror_lock: tokio::sync::Mutex::new(()),
             connected: std::sync::atomic::AtomicBool::new(false),
+            connect_wait_timeout_ms: std::sync::atomic::AtomicU64::new(
+                CONNECT_WAIT_TIMEOUT.as_millis() as u64,
+            ),
             connected_tx,
             connected_rx,
             project_names_tx,
@@ -4893,7 +4904,11 @@ impl BbBridge {
         self.owner
             .send(OwnerMsg::WaitConnected { reply: tx })
             .map_err(|_| HostError::Unreachable("bridge stopped".into()))?;
-        tokio::time::timeout(CONNECT_WAIT_TIMEOUT, rx)
+        let wait = Duration::from_millis(
+            self.connect_wait_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        tokio::time::timeout(wait, rx)
             .await
             .map_err(|_| {
                 HostError::Unreachable("timed out waiting for BB bridge connection".into())
@@ -19243,9 +19258,15 @@ mod tests {
         server_task.abort();
     }
 
+    async fn run_bb_suppression_fault_matrix_batch(scenarios: &[&str]) {
+        for scenario in scenarios {
+            run_bb_suppression_fault_matrix_case(scenario).await;
+        }
+    }
+
     #[tokio::test]
-    async fn bb_suppression_write_and_hydration_read_failures_never_leak_suppressed_turns() {
-        for scenario in [
+    async fn bb_suppression_fault_matrix_part_1_core_and_r28_base() {
+        run_bb_suppression_fault_matrix_batch(&[
             "concurrent-join",
             "hello-first",
             "failed-first",
@@ -19259,6 +19280,13 @@ mod tests {
             "r28_successor_failed",
             "r28_duplicate_failure",
             "r28_two_start_markers",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_2_r28_probes() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_restart",
             "r28_restart_write_fault",
             "r28_post_fetch_guard",
@@ -19272,6 +19300,13 @@ mod tests {
             "r28_probe_tail_after_settlement",
             "r28_probe_open_failure_successor",
             "r28_probe_long_successor",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_3_r30_and_r31_early() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_r30_long_id_restart",
             "r28_r30_legacy_double_start",
             "r28_r30_duplicate_rpc_error",
@@ -19285,6 +19320,13 @@ mod tests {
             "r28_r31_partial_backscan_control",
             "r28_r31_idle_restart",
             "r28_r31_idle_restart_control",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_4_r31_and_review_early() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_r31_extended_anchor",
             "r28_r31_extended_anchor_control",
             "r28_r31_failed_resolution",
@@ -19297,6 +19339,13 @@ mod tests {
             "r28_review_long_control",
             "r28_review_archived",
             "r28_review_archived_control",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_5_review_and_ind() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_review_open_idle",
             "r28_review_open_active",
             "r28_review_flush_restart",
@@ -19309,6 +19358,13 @@ mod tests {
             "r28_review_active_crash_control",
             "r28_ind_open",
             "r28_ind_open_control",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_6_ind_and_x_meta() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_ind_dup",
             "r28_ind_dup_control",
             "r28_ind_idle_order",
@@ -19321,6 +19377,13 @@ mod tests {
             "r28_x_meta_no_turn_duplicate",
             "r28_x_meta_no_turn_duplicate_rpc_err",
             "r28_x_meta_no_turn_flush",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_7_x_prev_and_cold() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_x_meta_no_turn_flush_restart",
             "r28_x_prev",
             "r28_x_prev_control",
@@ -19333,6 +19396,13 @@ mod tests {
             "r28_x_repeat_control",
             "r28_x_cold",
             "r28_x_cold_control",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bb_suppression_fault_matrix_part_8_x_tail() {
+        run_bb_suppression_fault_matrix_batch(&[
             "r28_x_cold_four",
             "r28_x_retiring",
             "r28_x_dirty_hydration",
@@ -19344,9 +19414,8 @@ mod tests {
             "r28_x_cross_stale_archive_fault",
             "r28_x_cross_stale_archive_control",
             "r28_x_live_archive_fault",
-        ] {
-            run_bb_suppression_fault_matrix_case(scenario).await;
-        }
+        ])
+        .await;
     }
 
     #[test]
