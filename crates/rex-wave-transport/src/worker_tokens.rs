@@ -82,6 +82,29 @@ pub fn mint_random_token(prefix: &str) -> io::Result<String> {
     Ok(token)
 }
 
+/// Parses a structured [`WorkerTokenFile`] JSON payload, validating the trimmed
+/// bearer token has no control characters. Returns `Ok(None)` for whitespace-only
+/// files.
+pub fn parse_worker_token_file(bytes: &[u8]) -> io::Result<Option<WorkerTokenFile>> {
+    let raw =
+        std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut record: WorkerTokenFile =
+        serde_json::from_str(trimmed).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tok = record.token.trim();
+    if tok.is_empty() || tok.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty or invalid token in worker token JSON",
+        ));
+    }
+    record.token = tok.to_owned();
+    Ok(Some(record))
+}
+
 /// Atomically writes one mode-`0600` per-worker token file under `dir/<id>`.
 pub fn write_worker_token_file(
     dir: &Path,
@@ -135,8 +158,6 @@ pub fn write_worker_token_record(
 }
 
 /// Reads `<state_dir>/worker-tokens/<thread_id>`, refusing symlinks or non-`0600` files.
-/// Accepts both structured [`WorkerTokenFile`] JSON (`{token, principal}`) and legacy
-/// single-line plain token files.
 pub fn read_worker_token_file(state_dir: &Path, thread_id: &str) -> io::Result<Option<String>> {
     let path = worker_token_path(state_dir, thread_id)?;
     let bytes = match rex_wave_fs::read_private_regular(&path, None, MAX_WORKER_TOKEN_FILE_BYTES) {
@@ -149,25 +170,7 @@ pub fn read_worker_token_file(state_dir: &Path, thread_id: &str) -> io::Result<O
             ));
         }
     };
-    let raw =
-        String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.starts_with('{') {
-        let record: WorkerTokenFile = serde_json::from_str(trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tok = record.token.trim();
-        if tok.is_empty() || tok.chars().any(char::is_control) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty or invalid token in worker token JSON",
-            ));
-        }
-        return Ok(Some(tok.to_owned()));
-    }
-    Ok(Some(trimmed.to_owned()))
+    Ok(parse_worker_token_file(&bytes)?.map(|rec| rec.token))
 }
 
 /// Unlinks `<state_dir>/worker-tokens/<thread_id>`, ignoring missing files.
@@ -226,40 +229,23 @@ pub fn provision_worker_token_locked(
         role: role.clone(),
     };
     let path = worker_token_path(state_dir, thread.as_str())?;
-    if let Ok(bytes) = rex_wave_fs::read_private_regular(&path, None, MAX_WORKER_TOKEN_FILE_BYTES)
-        && let Ok(raw) = String::from_utf8(bytes)
-    {
-        let trimmed = raw.trim();
-        let tokens_path = state_dir.join("tokens.json");
-        if let Ok(table) = PrincipalTokenTable::load_tokens_file(&tokens_path, None) {
-            if trimmed.starts_with('{') {
-                if let Ok(rec) = serde_json::from_str::<WorkerTokenFile>(trimmed) {
-                    let tok = rec.token.trim();
-                    if rec.principal == principal
-                        && !tok.is_empty()
-                        && !tok.chars().any(char::is_control)
-                        && table.allows_worker_token_reuse(tok, &principal, thread.as_str(), true)
-                    {
-                        return Ok(ProvisionedWorkerToken {
-                            path,
-                            token: tok.to_owned(),
-                            created: false,
-                        });
-                    }
+    match rex_wave_fs::read_private_regular(&path, None, MAX_WORKER_TOKEN_FILE_BYTES) {
+        Ok(bytes) => {
+            if let Ok(Some(rec)) = parse_worker_token_file(&bytes) {
+                let tokens_path = state_dir.join("tokens.json");
+                let table = PrincipalTokenTable::load_tokens_file(&tokens_path, None)
+                    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+                if rec.principal == principal && table.get(&rec.token).is_none() {
+                    return Ok(ProvisionedWorkerToken {
+                        path,
+                        token: rec.token,
+                        created: false,
+                    });
                 }
-            } else if !trimmed.is_empty()
-                && !trimmed.chars().any(char::is_control)
-                && table.allows_worker_token_reuse(trimmed, &principal, thread.as_str(), false)
-            {
-                let upgraded =
-                    write_worker_token_record(state_dir, thread.as_str(), trimmed, &principal)?;
-                return Ok(ProvisionedWorkerToken {
-                    path: upgraded,
-                    token: trimmed.to_owned(),
-                    created: false,
-                });
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     let token = mint_random_token("rw_w_")?;
@@ -269,4 +255,43 @@ pub fn provision_worker_token_locked(
         token,
         created: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn provision_propagates_bad_permissions_and_reuses_valid_structured_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let wave = WaveSlug::parse("w1").unwrap();
+        let role = RoleName::parse("coder").unwrap();
+        let thread = HostThreadId::parse("claude:w1:coder:a1").unwrap();
+
+        let first = provision_worker_token_in_state_dir(dir.path(), &wave, &role, &thread).unwrap();
+        assert!(first.created);
+        assert_eq!(
+            read_worker_token_file(dir.path(), thread.as_str()).unwrap(),
+            Some(first.token.clone())
+        );
+
+        let second =
+            provision_worker_token_in_state_dir(dir.path(), &wave, &role, &thread).unwrap();
+        assert!(!second.created);
+        assert_eq!(second.token, first.token);
+
+        // Loosening mode to 0644 must fail closed instead of silently rotating over it.
+        std::fs::set_permissions(&first.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = provision_worker_token_in_state_dir(dir.path(), &wave, &role, &thread)
+            .expect_err("non-0600 existing worker token file must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Unlinking removes cleanly and allows fresh provisioning.
+        remove_worker_token_file(dir.path(), thread.as_str()).unwrap();
+        assert_eq!(
+            read_worker_token_file(dir.path(), thread.as_str()).unwrap(),
+            None
+        );
+    }
 }

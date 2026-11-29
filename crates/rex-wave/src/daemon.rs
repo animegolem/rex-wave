@@ -628,9 +628,8 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         .unwrap_or_else(|| sock_path.with_file_name("journal.sqlite3"));
     let sandbox =
         SandboxRoot::verify(&args.mail_sandbox).map_err(|e| format!("mail sandbox: {e}"))?;
-    let mut prepared_sock = rex_wave_fs::validate_unix_socket_target(&sock_path)
+    let prepared_sock = rex_wave_fs::validate_unix_socket_target(&sock_path)
         .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
-    prepared_sock.arm_cleanup_on_drop();
     rex_wave_fs::create_missing_private_dir(&state_dir)
         .map_err(|e| format!("create socket dir {}: {e}", state_dir.display()))?;
     let local_machine_id = resolve_or_persist_machine_id(&state_dir, args.machine_id.as_deref());
@@ -698,7 +697,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
     let mail_writer = journal
         .claim(StreamId::Mail)
         .map_err(|e| format!("claim mail stream: {e}"))?;
-    let (listener, daemon_uid) = bind_unix_prepared(&sock_path, &prepared_sock)
+    let (listener, daemon_uid, bound_sock) = bind_unix_prepared(&sock_path, prepared_sock)
         .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
     persist_operator_seat(&state_dir, &operator)
         .map_err(|e| format!("persist operator seat: {e}"))?;
@@ -1035,7 +1034,8 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         claude_bridge.shutdown(),
         codex_bridge.shutdown(),
     );
-    let _ = prepared_sock.cleanup_bound();
+    let _ = bound_sock.cleanup_bound();
+    drop(bound_sock);
 
     serve_result
 }

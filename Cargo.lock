@@ -1565,7 +1565,6 @@ dependencies = [
 name = "rex-wave-fs"
 version = "0.1.0"
 dependencies = [
- "libc",
  "rustix",
  "tempfile",
  "thiserror 2.0.21",
@@ -1615,6 +1614,7 @@ name = "rex-wave-mcp"
 version = "0.1.0"
 dependencies = [
  "futures-core",
+ "futures-util",
  "rex-wave-api",
  "rex-wave-runtime",
  "rex-wave-store",

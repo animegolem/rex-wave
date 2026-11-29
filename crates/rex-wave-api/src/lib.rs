@@ -45,7 +45,9 @@ pub use registry::{
     WireReply, authorize, tool_catalog,
 };
 pub use stage::{FocusGeneration, StageTarget};
-pub use stream::{Cursor, Envelope, Event, Frame, Interest, SnapshotScope, StreamId};
+pub use stream::{
+    Cursor, Envelope, Event, Frame, Interest, SnapshotScope, StreamId, UnlistedStart,
+};
 
 /// Empty success reply for commands whose only result is "it is now true".
 #[derive(
@@ -61,6 +63,18 @@ pub use stream::{Cursor, Envelope, Event, Frame, Interest, SnapshotScope, Stream
 )]
 pub struct Ack;
 
+/// Returns the longest valid UTF-8 prefix of `s` of at most `max_bytes` bytes.
+pub fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Bounds `s` to at most `max_bytes` UTF-8 bytes without ever silently dropping the tail.
 /// When `s.len() > max_bytes`, returns a char-boundary prefix followed by an explicit
 /// `\n… [truncated: N of M bytes shown]` marker that fits inside `max_bytes`.
@@ -73,10 +87,7 @@ pub fn truncate_with_notice(s: &str, max_bytes: usize) -> String {
     for _ in 0..4 {
         let marker = format!("\n… [truncated: {kept} of {total} bytes shown]");
         let budget = max_bytes.saturating_sub(marker.len());
-        let mut next_kept = budget.min(total);
-        while next_kept > 0 && !s.is_char_boundary(next_kept) {
-            next_kept -= 1;
-        }
+        let next_kept = truncate_utf8_prefix(s, budget).len();
         let final_marker = format!("\n… [truncated: {next_kept} of {total} bytes shown]");
         if next_kept + final_marker.len() <= max_bytes {
             let mut out = String::with_capacity(next_kept + final_marker.len());
@@ -90,11 +101,7 @@ pub fn truncate_with_notice(s: &str, max_bytes: usize) -> String {
     if short.len() <= max_bytes {
         return short;
     }
-    let mut end = max_bytes.min(total);
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
+    truncate_utf8_prefix(s, max_bytes).to_owned()
 }
 
 /// Parse a CLI or HTTP spelling of a unit-variant enum by its serde name

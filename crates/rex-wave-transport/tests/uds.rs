@@ -9,11 +9,9 @@ use rex_wave_runtime::*;
 use rex_wave_store::Journal;
 use rex_wave_transport::{
     Authenticator, ConnectionHooks, Credential, Endpoint, FnConnectionHooks,
-    PrincipalAuthenticator, PrincipalTokenTable, RemoteClient, StateDirAuthenticator,
-    TableAuthenticator, bind_unix, serve_listener, serve_listener_with_hooks,
-    write_worker_token_file,
+    PrincipalAuthenticator, PrincipalTokenTable, RemoteClient, StateDirAuthenticator, bind_unix,
+    serve_listener, serve_listener_with_hooks, write_worker_token_file,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -206,10 +204,14 @@ async fn uds_hello_multiplexed_calls_watches_and_cancellations_round_trip() {
             agents: Arc::new(LeaseFeed(leases.clone())),
         }))
     });
-    let auth: Arc<dyn Authenticator> = Arc::new(TableAuthenticator {
+    let mut tokens = PrincipalTokenTable::new();
+    tokens
+        .insert_seat("tok-sam", SeatName::parse("sam").unwrap())
+        .unwrap();
+    let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
-        tokens: BTreeMap::from([("tok-sam".into(), SeatName::parse("sam").unwrap())]),
+        tokens,
     });
 
     let server = tokio::spawn(serve_listener(listener, router, auth));
@@ -455,10 +457,10 @@ async fn abrupt_socket_hangup_wakes_pending_call_with_transport_error() {
             agents: Arc::new(NoAgentFeed),
         }))
     });
-    let auth: Arc<dyn Authenticator> = Arc::new(TableAuthenticator {
+    let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
-        tokens: BTreeMap::new(),
+        tokens: PrincipalTokenTable::new(),
     });
 
     let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
@@ -640,10 +642,10 @@ fn toy_router(journal: &Journal) -> Arc<Router> {
 
 fn serve_on(sock: &std::path::Path, router: Arc<Router>) -> tokio::task::JoinHandle<()> {
     let (listener, daemon_uid) = bind_unix(sock).unwrap();
-    let auth: Arc<dyn Authenticator> = Arc::new(TableAuthenticator {
+    let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
-        tokens: BTreeMap::new(),
+        tokens: PrincipalTokenTable::new(),
     });
     tokio::spawn(async move {
         let _ = serve_listener(listener, router, auth).await;
@@ -1573,80 +1575,47 @@ async fn disconnect_hook_waits_for_and_aborts_in_flight_calls_before_firing() {
 }
 
 #[test]
-fn legacy_tokens_json_loads_and_worker_tokens_dir_rejects_non_worker_principals() {
+fn tokens_json_loads_and_worker_tokens_dir_rejects_non_worker_principals() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = short_tempdir();
     let tokens_path = tmp.path().join("tokens.json");
-    let legacy_json = serde_json::json!({
+    let tokens_json = serde_json::json!({
         "tok_sam": "sam",
-        "tok_legacy_worker": {
-            "wave": "auth-v2",
-            "role": "author",
-            "thread_id": "t3:auth-v2:author:a1"
-        },
-        "tok_legacy_worker_no_tid": {
+        "tok_worker": {
+            "kind": "worker",
             "wave": "auth-v2",
             "role": "reviewer"
         }
     });
-    std::fs::write(&tokens_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    std::fs::write(&tokens_path, serde_json::to_vec(&tokens_json).unwrap()).unwrap();
     std::fs::set_permissions(&tokens_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let loaded_revoked = PrincipalTokenTable::load_tokens_file(&tokens_path, None).unwrap();
+    let mut loaded = PrincipalTokenTable::load_tokens_file(&tokens_path, None).unwrap();
     assert_eq!(
-        loaded_revoked.get("tok_sam"),
+        loaded.get("tok_sam"),
         Some(&Principal::Seat {
             seat: SeatName::parse("sam").unwrap()
         })
     );
-    assert!(
-        loaded_revoked.get("tok_legacy_worker").is_none(),
-        "thread-scoped legacy worker token must be refused when worker-tokens/<tid> is absent"
-    );
     assert_eq!(
-        loaded_revoked.get("tok_legacy_worker_no_tid"),
+        loaded.get("tok_worker"),
         Some(&Principal::Worker {
             wave: WaveSlug::parse("auth-v2").unwrap(),
             role: RoleName::parse("reviewer").unwrap(),
         })
     );
 
+    loaded
+        .insert_seat("tok_alice", SeatName::parse("alice").unwrap())
+        .unwrap();
+    loaded.save_tokens_file(&tokens_path).unwrap();
+    let reloaded = PrincipalTokenTable::load_tokens_file(&tokens_path, None).unwrap();
+    assert_eq!(reloaded, loaded);
+
     let worker_dir = tmp.path().join("worker-tokens");
     std::fs::create_dir_all(&worker_dir).unwrap();
     std::fs::set_permissions(&worker_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-    let legacy_tid_file = worker_dir.join("t3:auth-v2:author:a1");
-    std::fs::write(&legacy_tid_file, "tok_legacy_worker\n").unwrap();
-    std::fs::set_permissions(&legacy_tid_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let mut loaded_active = PrincipalTokenTable::load_tokens_file(&tokens_path, None).unwrap();
-    assert_eq!(
-        loaded_active.get("tok_legacy_worker"),
-        Some(&Principal::Worker {
-            wave: WaveSlug::parse("auth-v2").unwrap(),
-            role: RoleName::parse("author").unwrap(),
-        }),
-        "thread-scoped legacy worker token authenticates while worker-tokens/<tid> exists and matches"
-    );
-
-    loaded_active
-        .insert_seat("tok_alice", SeatName::parse("alice").unwrap())
-        .unwrap();
-    loaded_active.save_tokens_file(&tokens_path).unwrap();
-    let saved_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&tokens_path).unwrap()).unwrap();
-    assert_eq!(
-        saved_json["tok_legacy_worker"]["thread_id"], "t3:auth-v2:author:a1",
-        "save_tokens_file must preserve legacy thread_id instead of promoting to permanent worker"
-    );
-
-    std::fs::remove_file(&legacy_tid_file).unwrap();
-    let after_unlink = PrincipalTokenTable::load_tokens_file(&tokens_path, None).unwrap();
-    assert!(
-        after_unlink.get("tok_legacy_worker").is_none(),
-        "unlinking worker-tokens/<tid> must immediately revoke legacy thread-scoped token"
-    );
 
     assert!(!rex_wave_transport::is_safe_worker_token_id("a..b"));
     assert!(rex_wave_transport::is_safe_worker_token_id(
@@ -1689,4 +1658,110 @@ fn legacy_tokens_json_loads_and_worker_tokens_dir_rejects_non_worker_principals(
     let workers_loaded = PrincipalTokenTable::load_worker_tokens_dir(&worker_dir, None).unwrap();
     assert!(workers_loaded.get("tok_forged_op").is_none());
     assert!(workers_loaded.get("tok_forged_seat").is_none());
+}
+
+/// An unpolled watch receiving > 128 frames must never head-of-line block
+/// `Call` replies multiplexed on the same `RemoteClient`.
+#[tokio::test]
+async fn slow_watch_does_not_head_of_line_block_calls() {
+    let dir = short_tempdir();
+    let sock = dir.path().join("hol.sock");
+    let journal = Journal::in_memory().unwrap();
+    let server = serve_on(&sock, toy_router(&journal));
+
+    let client = RemoteClient::connect(Endpoint::Unix(sock), Credential::PeerUid, "hol-test")
+        .await
+        .unwrap();
+
+    // Open a watch and intentionally DO NOT poll it while flooding > 200 posts.
+    let mut stalled_watch = client
+        .watch(Interest::Room { room: general() }, Cursor::default())
+        .await
+        .unwrap();
+
+    for i in 0..200u32 {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            client.call(post(&format!("msg-{i}"))),
+        )
+        .await
+        .expect("call must not deadlock behind unpolled watch")
+        .unwrap();
+    }
+
+    // Drain a few frames to verify the watch still received them intact.
+    let first = next_frame(&mut stalled_watch).await;
+    assert!(matches!(
+        first,
+        Frame::CaughtUp { .. } | Frame::Committed(_)
+    ));
+
+    drop(stalled_watch);
+    drop(client);
+    server.abort();
+}
+
+/// When a token is revoked before daemon restart, redial hits `Redial::Fatal`
+/// and terminates both live watches and subsequent calls with `ApiError::Denied`.
+#[tokio::test]
+async fn redial_fatal_on_revoked_token_terminates_watches_and_calls() {
+    let dir = short_tempdir();
+    let sock = dir.path().join("fatal.sock");
+    let journal = Journal::in_memory().unwrap();
+
+    let mut tokens = PrincipalTokenTable::new();
+    tokens
+        .insert_seat("tok-ephemeral", SeatName::parse("sam").unwrap())
+        .unwrap();
+    let (listener1, daemon_uid) = bind_unix(&sock).unwrap();
+    let auth1: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
+        operator: SeatName::parse("owner").unwrap(),
+        daemon_uid: Some(daemon_uid),
+        tokens,
+    });
+    let server1 = tokio::spawn(serve_listener(listener1, toy_router(&journal), auth1));
+
+    let client = RemoteClient::connect(
+        Endpoint::Unix(sock.clone()),
+        Credential::Token {
+            token: "tok-ephemeral".into(),
+        },
+        "fatal-test",
+    )
+    .await
+    .unwrap();
+    let mut watch = client
+        .watch(Interest::Room { room: general() }, Cursor::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_frame(&mut watch).await,
+        Frame::CaughtUp { .. }
+    ));
+
+    // Restart daemon with token revoked (empty token table).
+    server1.abort();
+    let _ = server1.await;
+    let server2 = serve_on(&sock, toy_router(&journal));
+
+    let watch_err = tokio::time::timeout(Duration::from_secs(3), watch.next())
+        .await
+        .expect("watch terminates on fatal redial")
+        .expect("watch yields terminal error")
+        .unwrap_err();
+    assert!(
+        matches!(watch_err, ApiError::Denied { .. }),
+        "expected Denied on revoked token redial, got {watch_err:?}"
+    );
+
+    let call_err = tokio::time::timeout(Duration::from_secs(3), client.call(post("after-revoke")))
+        .await
+        .expect("call completes")
+        .unwrap_err();
+    assert!(
+        matches!(call_err, ApiError::Denied { .. }),
+        "subsequent call after fatal redial returns Denied, got {call_err:?}"
+    );
+
+    server2.abort();
 }

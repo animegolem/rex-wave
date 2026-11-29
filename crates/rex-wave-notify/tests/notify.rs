@@ -2728,10 +2728,7 @@ async fn worker_refused_raises_high_salience_inbox_card_and_inbox_reports_trunca
 }
 
 #[tokio::test]
-async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notifications_and_continues_history()
- {
-    use rex_wave_api::room::{Mentions, PrincipalPair, RoomOrigin};
-
+async fn canonical_dm_cross_author_idem_and_live_cursor_read() {
     let journal = Journal::in_memory().unwrap();
     let op_p = Principal::Operator {
         seat: SeatName::parse("zorro").unwrap(),
@@ -2739,42 +2736,11 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
     let alice_p = Principal::Seat {
         seat: SeatName::parse("alice").unwrap(),
     };
-    let legacy_room = RoomId::Direct {
-        pair: PrincipalPair::new(op_p.clone(), alice_p.clone()).unwrap(),
-    };
-
-    // Simulate a 3e50dc4 journal where Operator("zorro") DMed Seat("alice")
-    // (where "alice" sorts before "zorro") and Herald already raised the card.
-    {
-        let mut rw = journal
-            .claim(StreamId::Room {
-                room: legacy_room.clone(),
-            })
-            .unwrap();
-        rw.append(
-            &op_p,
-            UnixMs(1_000),
-            Some(&IdemKey::parse("legacy-1").unwrap()),
-            vec![
-                Event::Room(RoomEvent::Opened {
-                    id: legacy_room.clone(),
-                    origin: RoomOrigin::Manual,
-                    topic: None,
-                }),
-                Event::Room(RoomEvent::Posted {
-                    body: Body::parse("old instruction 1").unwrap(),
-                    mentions: Mentions::default(),
-                    re: None,
-                    after: None,
-                    labels: Vec::new(),
-                    task: None,
-                    idem: None,
-                    origin: Default::default(),
-                }),
-            ],
-        )
-        .unwrap();
+    let canon_room = RoomRef::Dm {
+        with: alice_p.clone(),
     }
+    .resolve(&op_p)
+    .unwrap();
 
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
@@ -2789,321 +2755,14 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         }))
     });
 
-    let herald_1 = spawn_reactor(
-        Herald::new(),
-        LocalClient::new(
-            router.clone(),
-            Principal::System {
-                part: SystemPart::Herald,
-            },
-        ),
-    );
     let alice = LocalClient::new(router.clone(), alice_p.clone());
     let zorro_op = LocalClient::new(router.clone(), op_p.clone());
 
-    let page_1 = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let p = alice
-                .call(InboxList {
-                    include_done: true,
-                    limit: None,
-                })
-                .await
-                .unwrap();
-            if p.items.len() == 1 {
-                return p;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    alice
-        .call(InboxAck {
-            ids: vec![page_1.items[0].id],
-            state: NotifyState::Done,
-        })
-        .await
-        .unwrap();
-    let head_before_restart = alice
-        .call(InboxList {
-            include_done: true,
-            limit: None,
-        })
-        .await
-        .unwrap()
-        .head;
-    herald_1.abort();
-
-    // Restart Herald over the upgraded runtime: zero duplicate notifications!
-    let herald_2 = spawn_reactor(
-        Herald::new(),
-        LocalClient::new(
-            router.clone(),
-            Principal::System {
-                part: SystemPart::Herald,
-            },
-        ),
-    );
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let after_restart = alice
-        .call(InboxList {
-            include_done: true,
-            limit: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        after_restart.head, head_before_restart,
-        "Herald replay must raise zero duplicate notifications on pre-PR-26 operator DMs"
-    );
-    assert_eq!(after_restart.unread, 0);
-
-    // Operator posting to @alice continues the existing legacy room at seq 3 without splitting.
-    let continued = zorro_op
-        .call(RoomPost {
-            room: RoomRef::Dm {
-                with: alice_p.clone(),
-            },
-            body: Body::parse("follow-up after upgrade").unwrap(),
-            re: Some(Seq(2)),
-            after: None,
-            labels: Vec::new(),
-            task: None,
-            idem: None,
-            origin: Default::default(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(continued.room, legacy_room);
-    assert_eq!(continued.seq, Seq(3));
-
-    // Paging a legacy-only DM via RoomRef::Dm + returned cursor advances cleanly [1] -> [2] -> [3],
-    // while explicit canonical RoomId / Wait return 0 entries until the canonical stream is opened.
-    let canon_room = RoomRef::Dm {
-        with: alice_p.clone(),
-    }
-    .resolve(&op_p)
-    .unwrap();
-    let dm_ref = RoomRef::Dm {
-        with: alice_p.clone(),
-    };
-    let explicit_canon_wait = zorro_op
-        .call(rex_wave_api::read::Wait {
-            timeout_ms: Some(0),
-            ..rex_wave_api::read::Wait::new(
-                Interest::Room {
-                    room: RoomRef::Id {
-                        id: canon_room.clone(),
-                    },
-                },
-                Cursor::default(),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(
-        explicit_canon_wait.entries.is_empty(),
-        "explicit canonical RoomRef::Id wait must not return legacy entries"
-    );
-
-    let p1 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(dm_ref.clone(), &op_p, Seq::ORIGIN, None, Some(1))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p1.entries[0].seq, Seq(1));
-    assert!(!p1.cursor.lists(&StreamId::Room {
-        room: canon_room.clone()
-    }));
-    let p2 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(
-                dm_ref.clone(),
-                &op_p,
-                Seq::ORIGIN,
-                Some(p1.cursor),
-                Some(1),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p2.entries[0].seq, Seq(2));
-    let p3 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(
-                dm_ref.clone(),
-                &op_p,
-                Seq::ORIGIN,
-                Some(p2.cursor),
-                Some(1),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p3.entries[0].seq, Seq(3));
-
-    // Opening the canonical stream via explicit RoomRef::Id and resuming with p3.cursor does NOT skip canonical entries!
-    zorro_op
-        .call(RoomPost {
-            room: RoomRef::Id {
-                id: canon_room.clone(),
-            },
-            body: Body::parse("first canonical post").unwrap(),
-            re: None,
-            after: None,
-            labels: Vec::new(),
-            task: None,
-            idem: None,
-            origin: Default::default(),
-        })
-        .await
-        .unwrap();
-    let resumed_after_canon_open = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(dm_ref, &op_p, Seq::ORIGIN, Some(p3.cursor), None)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !resumed_after_canon_open.entries.is_empty(),
-        "legacy-stream cursor must not skip newly opened canonical DM entries"
-    );
-    herald_2.abort();
-
-    // Split DM journal: Operator retry with shared idem key returns Operator's legacy receipt, not Alice's canonical post.
-    let split_journal = Journal::in_memory().unwrap();
     let shared_idem = IdemKey::parse("shared-retry-key").unwrap();
-    {
-        let mut w_canon = split_journal
-            .claim(StreamId::Room {
-                room: canon_room.clone(),
-            })
-            .unwrap();
-        w_canon
-            .append(
-                &alice_p,
-                UnixMs(1_000),
-                Some(&shared_idem),
-                vec![
-                    Event::Room(RoomEvent::Opened {
-                        id: canon_room.clone(),
-                        origin: RoomOrigin::Manual,
-                        topic: None,
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice canonical #2").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: Some(shared_idem.clone()),
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-        let mut w_leg = split_journal
-            .claim(StreamId::Room {
-                room: legacy_room.clone(),
-            })
-            .unwrap();
-        w_leg
-            .append(
-                &op_p,
-                UnixMs(2_000),
-                None,
-                vec![
-                    Event::Room(RoomEvent::Opened {
-                        id: legacy_room.clone(),
-                        origin: RoomOrigin::Manual,
-                        topic: None,
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice earlier").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-        w_leg
-            .append(
-                &op_p,
-                UnixMs(2_500),
-                Some(&shared_idem),
-                vec![Event::Room(RoomEvent::Posted {
-                    body: Body::parse("operator legacy #3").unwrap(),
-                    mentions: Mentions::default(),
-                    re: None,
-                    after: None,
-                    labels: Vec::new(),
-                    task: None,
-                    idem: Some(shared_idem.clone()),
-                    origin: Default::default(),
-                })],
-            )
-            .unwrap();
-        w_leg
-            .append(
-                &alice_p,
-                UnixMs(2_600),
-                None,
-                vec![
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice legacy #4").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice legacy #5").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-    }
-    let split_hub = Hub::new(64);
-    let split_sidebar = SidebarProjection::spawn(split_journal.clone(), split_hub.clone());
-    let split_router = Arc::new(Router {
-        room: Registry::<Rooms>::new(split_journal.clone(), split_hub.clone()),
-        inbox: Registry::<Inbox>::new(split_journal.clone(), split_hub.clone()),
-        ..Router::unavailable_with(Arc::new(ReadSide {
-            journal: split_journal,
-            hub: split_hub,
-            sidebar: split_sidebar,
-            agents: Arc::new(NoAgentFeed),
-        }))
-    });
-    let split_op = LocalClient::new(split_router.clone(), op_p);
-    let retried = split_op
+    let alice_post = alice
         .call(RoomPost {
-            room: RoomRef::Dm {
-                with: alice_p.clone(),
-            },
-            body: Body::parse("operator legacy #3").unwrap(),
+            room: RoomRef::Dm { with: op_p.clone() },
+            body: Body::parse("alice canonical post").unwrap(),
             re: None,
             after: None,
             labels: Vec::new(),
@@ -3113,16 +2772,15 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         })
         .await
         .unwrap();
-    assert_eq!(retried.room, legacy_room);
-    assert_eq!(retried.seq, Seq(3));
+    assert_eq!(alice_post.room, canon_room);
 
-    // Explicit canonical RoomRef::Id stays pinned to canonical stream and rejects peer's idem key.
-    let explicit_cross_author = split_op
+    // Peer's idempotency key in a DM cannot be replayed by the other participant.
+    let cross_author = zorro_op
         .call(RoomPost {
-            room: RoomRef::Id {
-                id: canon_room.clone(),
+            room: RoomRef::Dm {
+                with: alice_p.clone(),
             },
-            body: Body::parse("explicit canonical").unwrap(),
+            body: Body::parse("operator colliding idem").unwrap(),
             re: None,
             after: None,
             labels: Vec::new(),
@@ -3132,63 +2790,14 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         })
         .await
         .unwrap_err();
-    assert!(matches!(explicit_cross_author, ApiError::Conflict { .. }));
-
-    // A legacy cursor at seq 3 does not skip canonical entries on a split journal.
-    let legacy_cursor = Cursor::default().with(
-        StreamId::Room {
-            room: legacy_room.clone(),
-        },
-        Seq(3),
-    );
-    let split_wait_page = split_op
-        .call(rex_wave_api::read::Wait {
-            timeout_ms: Some(0),
-            limit: Some(1),
-            ..rex_wave_api::read::Wait::new(
-                Interest::Room {
-                    room: RoomRef::Dm {
-                        with: alice_p.clone(),
-                    },
-                },
-                legacy_cursor,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(split_wait_page.entries.len(), 1);
-    assert_eq!(split_wait_page.total_count, 2);
-    assert!(split_wait_page.truncated);
-    assert_eq!(split_wait_page.entries[0].seq, Seq(1));
-
-    // Mentions wait on a split journal applies `--since` only to the server-selected canonical stream
-    // and starts the legacy DM stream at its current head (never replaying old legacy peer posts).
-    let mut split_mentions_wait = rex_wave_api::read::Wait::room_ref(
-        RoomRef::Dm {
-            with: alice_p.clone(),
-        },
-        &Principal::Operator {
-            seat: SeatName::parse("zorro").unwrap(),
-        },
-        Seq(2),
-        true,
-    )
-    .unwrap();
-    split_mentions_wait.timeout_ms = Some(0);
-    let split_mentions_page = split_op.call(split_mentions_wait).await.unwrap();
-    assert!(
-        split_mentions_page.entries.is_empty(),
-        "mentions wait at canonical head must not replay legacy DM history"
-    );
+    assert!(matches!(cross_author, ApiError::Conflict { .. }));
 
     // Live cursor (`from_head: true`) omitting target stream starts at head on `Read` (matching `Wait`).
-    let live_read = split_op
+    let live_read = zorro_op
         .call(
             rex_wave_api::read::Read::room_ref(
                 RoomRef::Dm { with: alice_p },
-                &Principal::Operator {
-                    seat: SeatName::parse("zorro").unwrap(),
-                },
+                &op_p,
                 Seq::ORIGIN,
                 Some(Cursor::live()),
                 None,
@@ -3200,7 +2809,7 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
     assert!(live_read.entries.is_empty());
     assert_eq!(
         live_read.cursor.at(&StreamId::Room { room: canon_room }),
-        Seq(2)
+        alice_post.seq
     );
 }
 

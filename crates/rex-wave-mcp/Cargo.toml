@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 futures-core.workspace = true
+futures-util.workspace = true
 rex-wave-api.workspace = true
 rquickjs.workspace = true
 serde.workspace = true

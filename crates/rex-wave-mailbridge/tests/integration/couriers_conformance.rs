@@ -2791,10 +2791,8 @@ async fn e2e_deferred_backoff_canary_retry_token_redaction_and_restart_crash_rec
             seat: seat("owner"),
         },
     )
-    .call(MailRecordRing {
-        phase: RingRecordPhase::Begin,
-        dispatch_id: Some("disp-bad".into()),
-        reconciled_failure_seq: None,
+    .call(MailRecordRing::Begin {
+        dispatch_id: "disp-bad".into(),
         courier: "macos-toast".into(),
         seat: seat("dave"),
         machine_id: "node-a".into(),
@@ -2802,25 +2800,14 @@ async fn e2e_deferred_backoff_canary_retry_token_redaction_and_restart_crash_rec
         expected_epoch: Some(1),
         sha256s: vec![crash_letter.sha256.clone()],
         is_canary: false,
-        pre_spawn: false,
-        outcome: CourierOutcome::Deferred,
-        reason: None,
-        detail: None,
-        sender_seat: None,
-        hub_owner_seat: seat("postmaster"),
-        failure_kind: None,
-        failure_groups: vec![],
-        degraded_threshold: Some(2),
     })
     .await;
     assert!(matches!(op_denied, Err(ApiError::Denied { .. })));
 
     // Persist unfinished `Begin` on dave + committed `Refused` on erin (without running follow-ups!).
     sys_courier
-        .call(MailRecordRing {
-            phase: RingRecordPhase::Begin,
-            dispatch_id: Some("disp-pre-crash-1".into()),
-            reconciled_failure_seq: None,
+        .call(MailRecordRing::Begin {
+            dispatch_id: "disp-pre-crash-1".into(),
             courier: "macos-toast".into(),
             seat: seat("dave"),
             machine_id: "node-a".into(),
@@ -2828,23 +2815,12 @@ async fn e2e_deferred_backoff_canary_retry_token_redaction_and_restart_crash_rec
             expected_epoch: Some(1),
             sha256s: vec![crash_letter.sha256.clone()],
             is_canary: false,
-            pre_spawn: false,
-            outcome: CourierOutcome::Deferred,
-            reason: None,
-            detail: None,
-            sender_seat: None,
-            hub_owner_seat: seat("postmaster"),
-            failure_kind: None,
-            failure_groups: vec![],
-            degraded_threshold: Some(2),
         })
         .await
         .unwrap();
     sys_courier
-        .call(MailRecordRing {
-            phase: RingRecordPhase::Complete,
+        .call(MailRecordRing::Complete {
             dispatch_id: None,
-            reconciled_failure_seq: None,
             courier: "macos-toast".into(),
             seat: seat("erin"),
             machine_id: "node-a".into(),
@@ -4506,10 +4482,8 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
         .unwrap();
 
     sys_courier
-        .call(MailRecordRing {
-            phase: RingRecordPhase::Complete,
+        .call(MailRecordRing::Complete {
             dispatch_id: None,
-            reconciled_failure_seq: None,
             courier: "macos-toast".into(),
             seat: seat("victim1"),
             machine_id: "node-a".into(),
@@ -4532,10 +4506,8 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
 
     for idx in 2..=205 {
         sys_courier
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: None,
-                reconciled_failure_seq: None,
                 courier: "macos-toast".into(),
                 seat: seat("filler"),
                 machine_id: "node-a".into(),

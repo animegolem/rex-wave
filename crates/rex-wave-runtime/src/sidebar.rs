@@ -1,4 +1,5 @@
 use crate::hub::Hub;
+use crate::router::ActiveWorkerWaits;
 use rex_wave_api::board::{Assign, BoardEvent, BoardId, CardNo, LaneName, assignee};
 use rex_wave_api::notify::{InboxEvent, NotificationId, NotifyKind, NotifyState};
 use rex_wave_api::read::*;
@@ -18,6 +19,7 @@ use tokio::sync::{
 
 const REPLAY_PAGE: usize = 512;
 const MAX_COALESCED_BURST: usize = 256;
+const POST_CHUNK_SIZE: usize = 64;
 
 /// Derived, rebuildable projection of the journal for `Sidebar` and
 /// `Interest::Sidebar`.
@@ -28,6 +30,7 @@ const MAX_COALESCED_BURST: usize = 256;
 /// commits coalesce into one sidebar frame.
 pub struct SidebarProjection {
     world: watch::Receiver<Arc<World>>,
+    pub(crate) active_worker_waits: ActiveWorkerWaits,
 }
 
 impl SidebarProjection {
@@ -75,7 +78,10 @@ impl SidebarProjection {
                 }
             }
         });
-        Arc::new(SidebarProjection { world: world_rx })
+        Arc::new(SidebarProjection {
+            world: world_rx,
+            active_worker_waits: ActiveWorkerWaits::default(),
+        })
     }
 
     pub fn snapshot(&self, viewer: &Principal) -> SidebarTreeSnapshot {
@@ -92,10 +98,6 @@ impl SidebarProjection {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<World>> {
         self.world.clone()
-    }
-
-    pub(crate) fn is_member(&self, room: &RoomId, who: &Principal) -> bool {
-        self.world.borrow().is_member(room, who)
     }
 
     pub fn is_member_caught_up(&self, journal: &Journal, room: &RoomId, who: &Principal) -> bool {
@@ -187,7 +189,38 @@ pub(crate) struct World {
 struct RoomEntry {
     origin: Option<RoomOrigin>,
     members: BTreeSet<Principal>,
-    posts: Arc<Vec<PostMeta>>,
+    /// Append-only chunks of up to `POST_CHUNK_SIZE` posts in strictly ascending `seq` order.
+    /// Copy-on-write cloning on a new post copies only the tail chunk (<= 64 entries) instead
+    /// of copying all prior posts O(N).
+    post_chunks: Vec<Arc<Vec<PostMeta>>>,
+}
+
+impl RoomEntry {
+    fn push_post(&mut self, post: PostMeta) {
+        if let Some(last) = self.post_chunks.last_mut()
+            && last.len() < POST_CHUNK_SIZE
+        {
+            Arc::make_mut(last).push(post);
+        } else {
+            let mut chunk = Vec::with_capacity(POST_CHUNK_SIZE);
+            chunk.push(post);
+            self.post_chunks.push(Arc::new(chunk));
+        }
+    }
+
+    fn posts_after(&self, upto: Seq) -> impl Iterator<Item = &PostMeta> {
+        let start_chunk = self
+            .post_chunks
+            .partition_point(|chunk| chunk.last().is_some_and(|p| p.seq <= upto));
+        let chunks = &self.post_chunks[start_chunk..];
+        let first_offset = chunks
+            .first()
+            .map_or(0, |chunk| chunk.partition_point(|p| p.seq <= upto));
+        chunks.iter().enumerate().flat_map(move |(idx, chunk)| {
+            let skip = if idx == 0 { first_offset } else { 0 };
+            chunk[skip..].iter()
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -240,7 +273,7 @@ impl World {
                         r.members.remove(member);
                     }
                     RoomEvent::Posted { mentions, .. } => {
-                        Arc::make_mut(&mut r.posts).push(PostMeta {
+                        r.push_post(PostMeta {
                             seq: env.seq,
                             by: env.by.clone(),
                             mentions: mentions.clone(),
@@ -479,8 +512,8 @@ impl World {
         let in_room = self.is_member(room, viewer);
         let mut unread = 0u32;
         let mut mentions = 0u32;
-        for p in r.posts.iter() {
-            if p.seq > upto && !viewer.same_actor(&p.by) {
+        for p in r.posts_after(upto) {
+            if !viewer.same_actor(&p.by) {
                 unread += 1;
                 let system_to_operator =
                     matches!(p.by, Principal::System { .. }) && viewer.is_operator();

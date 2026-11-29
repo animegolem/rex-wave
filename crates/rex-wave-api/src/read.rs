@@ -16,14 +16,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Read {
     pub stream: StreamId,
-    /// Optional room reference (`#channel`, `@seat`); when present, resolved
-    /// server-side (`RoomRef::Dm` falls back to an existing pre-PR-26
-    /// `(Operator, peer)` stream when canonical `head == 0`, while
-    /// `RoomRef::Id` stays pinned to its exact stream).
+    /// Optional room reference (`#channel`, `@seat`); resolved server-side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<RoomRef>,
-    /// Sequence to read after when `cursor` is omitted (also populated as a
-    /// single-stream fallback for older daemons when `cursor` is set).
+    /// Sequence to read after when `cursor` is omitted.
     #[serde(default)]
     pub after: Seq,
     /// Optional resume cursor; when present, takes precedence over `after` and
@@ -33,31 +29,6 @@ pub struct Read {
     pub cursor: Option<Cursor>,
     #[serde(default)]
     pub limit: Option<u32>,
-}
-
-/// Legacy pre-PR-26 `(Operator, peer)` DM stream when `me` is an operator
-/// addressing `@peer` (`RoomRef::Dm`). Populated alongside canonical DM wire
-/// fields so a newer CLI stays compatible with an older daemon during a
-/// rolling upgrade.
-pub fn legacy_operator_dm_stream(
-    room: &RoomRef,
-    me: &Principal,
-) -> Result<Option<StreamId>, crate::id::InvalidId> {
-    match (room, me) {
-        (RoomRef::Dm { with }, Principal::Operator { .. }) => {
-            let peer = with.as_dm_member();
-            if me.same_actor(&peer) {
-                Ok(None)
-            } else {
-                Ok(Some(StreamId::Room {
-                    room: RoomId::Direct {
-                        pair: crate::room::PrincipalPair::new(me.clone(), peer)?,
-                    },
-                }))
-            }
-        }
-        _ => Ok(None),
-    }
 }
 
 impl Read {
@@ -78,16 +49,15 @@ impl Read {
         cursor: Option<Cursor>,
         limit: Option<u32>,
     ) -> Result<Self, crate::id::InvalidId> {
-        let canon_stream = StreamId::Room {
+        let stream = StreamId::Room {
             room: room.resolve(viewer)?,
         };
-        let fallback_stream = legacy_operator_dm_stream(&room, viewer)?.unwrap_or(canon_stream);
         let wire_after = match &cursor {
-            Some(c) => c.at(&fallback_stream),
+            Some(c) => c.at(&stream),
             None => after,
         };
         Ok(Read {
-            stream: fallback_stream,
+            stream,
             room: Some(room),
             after: wire_after,
             cursor,
@@ -157,16 +127,15 @@ impl Wait {
         since: Seq,
         mentions_only: bool,
     ) -> Result<Self, crate::id::InvalidId> {
-        let canon_stream = StreamId::Room {
+        let stream = StreamId::Room {
             room: room.resolve(me)?,
         };
-        let fallback_stream = legacy_operator_dm_stream(&room, me)?.unwrap_or(canon_stream);
         let after = if mentions_only {
             Cursor::live()
         } else {
             Cursor::default()
         }
-        .with(fallback_stream, since);
+        .with(stream, since);
         let interest = if mentions_only {
             Interest::Mentions
         } else {
@@ -202,17 +171,16 @@ impl Wait {
         re: Option<Seq>,
         labels: Vec<Label>,
     ) -> Result<Self, crate::id::InvalidId> {
-        let canon_stream = StreamId::Room {
+        let stream = StreamId::Room {
             room: room.resolve(me)?,
         };
-        let fallback_stream = legacy_operator_dm_stream(&room, me)?.unwrap_or(canon_stream);
         Ok(Wait {
             interest: Interest::RoomFiltered {
                 room: room.clone(),
                 re,
                 labels,
             },
-            after: Cursor::default().with(fallback_stream, since),
+            after: Cursor::default().with(stream, since),
             room: Some(room),
             since: Some(since),
             cursor: None,

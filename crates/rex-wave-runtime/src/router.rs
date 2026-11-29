@@ -4,7 +4,7 @@ use rex_wave_api::wave::{Activity, Observation, WaveObserve, WaveView, WorkerPha
 use rex_wave_api::*;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// One authenticated connection (or in-process client): its principal and its
@@ -64,56 +64,50 @@ pub struct Router {
 
 pub use rex_wave_api::authorize;
 
-type ActiveWaitKey = (usize, WaveSlug, RoleName, Option<BbThreadId>);
+type ActiveWaitKey = (WaveSlug, RoleName, Option<BbThreadId>);
 
 /// Upper bound applied when a `Principal::Worker` issues a `Wait` with
 /// `timeout_ms: None` so an abandoned call cannot leave a worker `Parked` forever.
 pub const MAX_UNBOUNDED_WORKER_WAIT_MS: u64 = 10 * 60 * 1000;
 
-fn active_worker_waits() -> &'static Mutex<HashMap<ActiveWaitKey, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<ActiveWaitKey, usize>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+/// Per-daemon reference-counted table of in-flight worker `Wait` calls so
+/// overlapping waits do not prematurely flip a parked worker back to `Working`.
+#[derive(Clone, Default)]
+pub(crate) struct ActiveWorkerWaits {
+    counts: Arc<Mutex<HashMap<ActiveWaitKey, usize>>>,
 }
 
-fn has_active_wait(key: &ActiveWaitKey) -> bool {
-    active_worker_waits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(key)
-}
-
-fn increment_active_wait(key: &ActiveWaitKey) -> usize {
-    let mut map = active_worker_waits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(key.clone()).or_insert(0);
-    *entry += 1;
-    *entry
-}
-
-fn decrement_active_wait(key: &ActiveWaitKey) -> usize {
-    let mut map = active_worker_waits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(count) = map.get_mut(key) else {
-        return 0;
-    };
-    *count = count.saturating_sub(1);
-    let remaining = *count;
-    if remaining == 0 {
-        map.remove(key);
+impl ActiveWorkerWaits {
+    fn has(&self, key: &ActiveWaitKey) -> bool {
+        self.counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
     }
-    remaining
+
+    fn increment(&self, key: &ActiveWaitKey) -> usize {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key.clone()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    fn decrement(&self, key: &ActiveWaitKey) -> usize {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(count) = map.get_mut(key) else {
+            return 0;
+        };
+        *count = count.saturating_sub(1);
+        let remaining = *count;
+        if remaining == 0 {
+            map.remove(key);
+        }
+        remaining
+    }
 }
 
-fn resolve_room_cmd(
-    read: &ReadSide,
-    by: &Principal,
-    mut cmd: RoomCommand,
-) -> Result<RoomCommand, ApiError> {
+fn resolve_room_cmd(by: &Principal, mut cmd: RoomCommand) -> Result<RoomCommand, ApiError> {
     use rex_wave_api::room::RoomRef;
-    use rex_wave_store::DmIdemResolution;
-    let idem = cmd.effective_idem();
     let slot = match &mut cmd {
         RoomCommand::RoomEnsure(c) => &mut c.room,
         RoomCommand::RoomPost(c) => &mut c.room,
@@ -126,7 +120,6 @@ fn resolve_room_cmd(
         RoomCommand::TaskUpdate(c) => &mut c.room,
         RoomCommand::RoomTasks(c) => &mut c.room,
     };
-    let allow_legacy_fallback = matches!(slot, RoomRef::Dm { .. });
     let resolved = slot.resolve(by)?;
     if let rex_wave_api::room::RoomId::Direct { pair } = &resolved
         && !pair.contains(by)
@@ -137,26 +130,7 @@ fn resolve_room_cmd(
             action: "access direct message room".into(),
         });
     }
-    let target = match read
-        .journal
-        .resolve_dm_room_with_idem(resolved, by, idem.as_ref(), allow_legacy_fallback)
-        .map_err(crate::store_error)?
-    {
-        DmIdemResolution::Route(room) => room,
-        DmIdemResolution::CrossAuthor { .. } => {
-            return Err(ApiError::conflict(format!(
-                "idempotency key {:?} in this DM was already used by another participant",
-                idem.as_ref().map(IdemKey::as_str).unwrap_or_default()
-            )));
-        }
-        DmIdemResolution::Ambiguous(_) => {
-            return Err(ApiError::conflict(format!(
-                "ambiguous idempotency key {:?} exists on both legacy and canonical DM histories; specify an explicit RoomId or a fresh idem key",
-                idem.as_ref().map(IdemKey::as_str).unwrap_or_default()
-            )));
-        }
-    };
-    *slot = RoomRef::Id { id: target };
+    *slot = RoomRef::Id { id: resolved };
     Ok(cmd)
 }
 
@@ -195,13 +169,14 @@ async fn resolve_live_worker_thread(
 }
 
 async fn restore_worker_working(
+    waits: &ActiveWorkerWaits,
     key: &ActiveWaitKey,
     wave_svc: &Arc<dyn Service<WaveCommand>>,
     wave: &WaveSlug,
     role: &RoleName,
     worker_thread: Option<&BbThreadId>,
 ) {
-    if has_active_wait(key) {
+    if waits.has(key) {
         return;
     }
     let still_parked = match wave_svc
@@ -223,7 +198,7 @@ async fn restore_worker_working(
         }),
         _ => false,
     };
-    if still_parked && !has_active_wait(key) {
+    if still_parked && !waits.has(key) {
         let observation = match worker_thread {
             Some(wt) => {
                 Observation::activity_with_bounds(Activity::Working, wt.clone(), None, Vec::new())
@@ -244,6 +219,7 @@ async fn restore_worker_working(
 }
 
 struct WorkerWaitGuard {
+    waits: ActiveWorkerWaits,
     key: ActiveWaitKey,
     wave_svc: Arc<dyn Service<WaveCommand>>,
     wave: WaveSlug,
@@ -254,19 +230,16 @@ struct WorkerWaitGuard {
 
 impl WorkerWaitGuard {
     fn enter(
+        waits: ActiveWorkerWaits,
         wave_svc: Arc<dyn Service<WaveCommand>>,
         wave: WaveSlug,
         role: RoleName,
         worker_thread: Option<BbThreadId>,
     ) -> Self {
-        let key = (
-            Arc::as_ptr(&wave_svc).cast::<()>() as usize,
-            wave.clone(),
-            role.clone(),
-            worker_thread.clone(),
-        );
-        increment_active_wait(&key);
+        let key = (wave.clone(), role.clone(), worker_thread.clone());
+        waits.increment(&key);
         WorkerWaitGuard {
+            waits,
             key,
             wave_svc,
             wave,
@@ -278,8 +251,9 @@ impl WorkerWaitGuard {
 
     async fn finish(mut self) {
         self.completed = true;
-        if decrement_active_wait(&self.key) == 0 {
+        if self.waits.decrement(&self.key) == 0 {
             restore_worker_working(
+                &self.waits,
                 &self.key,
                 &self.wave_svc,
                 &self.wave,
@@ -296,16 +270,25 @@ impl Drop for WorkerWaitGuard {
         if self.completed {
             return;
         }
-        if decrement_active_wait(&self.key) == 0
+        if self.waits.decrement(&self.key) == 0
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
+            let waits = self.waits.clone();
             let key = self.key.clone();
             let wave_svc = self.wave_svc.clone();
             let wave = self.wave.clone();
             let role = self.role.clone();
             let worker_thread = self.worker_thread.clone();
             handle.spawn(async move {
-                restore_worker_working(&key, &wave_svc, &wave, &role, worker_thread.as_ref()).await;
+                restore_worker_working(
+                    &waits,
+                    &key,
+                    &wave_svc,
+                    &wave,
+                    &role,
+                    worker_thread.as_ref(),
+                )
+                .await;
             });
         }
     }
@@ -352,43 +335,13 @@ impl Router {
         let ctx = DecideCtx::new(by.clone(), now());
         match cmd.route() {
             Routed::Room(c) => {
-                let resolved = resolve_room_cmd(&self.read, by, c)?;
+                let resolved = resolve_room_cmd(by, c)?;
                 self.room.dispatch(resolved, ctx).await
             }
             Routed::Wave(c) => self.wave.dispatch(c, ctx).await,
             Routed::Board(c) => self.board.dispatch(c, ctx).await,
-            Routed::Inbox(mut c) => {
-                match &mut c {
-                    InboxCommand::InboxMarkRead(m) => {
-                        m.room = self
-                            .read
-                            .journal
-                            .resolve_dm_room(m.room.clone())
-                            .map_err(crate::store_error)?;
-                    }
-                    InboxCommand::SetArchived(s) => {
-                        if let rex_wave_api::read::ArchiveTarget::Room { room } = &mut s.target {
-                            *room = self
-                                .read
-                                .journal
-                                .resolve_dm_room(room.clone())
-                                .map_err(crate::store_error)?;
-                        }
-                    }
-                    _ => {}
-                }
-                self.inbox.dispatch(c, ctx).await
-            }
-            Routed::Mail(mut c) => {
-                if let MailCommand::MailPromote(p) = &mut c {
-                    p.room = self
-                        .read
-                        .journal
-                        .resolve_dm_room(p.room.clone())
-                        .map_err(crate::store_error)?;
-                }
-                self.mail.dispatch(c, ctx).await
-            }
+            Routed::Inbox(c) => self.inbox.dispatch(c, ctx).await,
+            Routed::Mail(c) => self.mail.dispatch(c, ctx).await,
             Routed::Presence(c) => self.presence.dispatch(c, ctx).await,
             Routed::Config(c) => self.config.dispatch(c, ctx).await,
             Routed::Read(ReadCommand::Wait(mut wait)) => {
@@ -409,6 +362,7 @@ impl Router {
                     };
                     if let Some(wt) = effective_thread {
                         let guard = WorkerWaitGuard::enter(
+                            self.read.sidebar.active_worker_waits.clone(),
                             self.wave.clone(),
                             wave.clone(),
                             role.clone(),

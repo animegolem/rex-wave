@@ -45,6 +45,11 @@ impl RoomId {
             } if name.as_str().starts_with("mail-")
         )
     }
+
+    /// Human-readable canonical label (`#channel`, `#project/channel`, or `dm:a,b`).
+    pub fn label(&self) -> String {
+        RoomRef::Id { id: self.clone() }.to_string()
+    }
 }
 
 /// An unordered pair of distinct principals, stored normalized (lo < hi).

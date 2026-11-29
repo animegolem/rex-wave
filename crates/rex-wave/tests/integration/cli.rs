@@ -3,9 +3,10 @@ use rex_wave_runtime::{
     BoxFut, DecideCtx, Hub, NoAgentFeed, ReadSide, Router, Service, SidebarProjection,
 };
 use rex_wave_store::Journal;
-use rex_wave_transport::{Authenticator, TableAuthenticator, bind_unix, serve_listener};
+use rex_wave_transport::{
+    Authenticator, PrincipalAuthenticator, PrincipalTokenTable, bind_unix, serve_listener,
+};
 use rex_wave_tui::demo::DemoClient;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::common;
@@ -92,10 +93,10 @@ async fn all_cli_verbs_round_trip_over_real_unix_socket() {
     });
 
     let (listener, daemon_uid) = bind_unix(&sock_path).unwrap();
-    let auth: Arc<dyn Authenticator> = Arc::new(TableAuthenticator {
+    let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
-        tokens: BTreeMap::new(),
+        tokens: PrincipalTokenTable::new(),
     });
     let server = tokio::spawn(serve_listener(listener, router, auth));
 

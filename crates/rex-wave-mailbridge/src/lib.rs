@@ -1835,132 +1835,32 @@ impl MailBridge {
                 action: "record courier ring (restricted to system/courier_hub)".into(),
             });
         }
-        let courier = req.courier.trim().to_owned();
-        if courier.is_empty() || courier.len() > 64 || courier.chars().any(char::is_control) {
-            return Err(ApiError::Invalid(InvalidId {
-                what: "courier".into(),
-                reason: "must be 1..=64 printable characters".into(),
-            }));
-        }
-        let machine_id = req.machine_id.trim().to_owned();
-        if machine_id.is_empty()
-            || machine_id.len() > 64
-            || machine_id.chars().any(char::is_control)
-        {
-            return Err(ApiError::Invalid(InvalidId {
-                what: "machine_id".into(),
-                reason: "must be 1..=64 printable characters".into(),
-            }));
-        }
-        let dispatch_id = match req.dispatch_id.as_deref() {
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty()
-                    || trimmed.len() > 128
-                    || trimmed.chars().any(char::is_control)
-                {
-                    return Err(ApiError::Invalid(InvalidId {
-                        what: "dispatch_id".into(),
-                        reason: "must be 1..=128 printable characters".into(),
-                    }));
-                }
-                Some(trimmed.to_owned())
-            }
-            None => None,
-        };
-
-        if req.phase == mail::RingRecordPhase::Reconciled {
-            let Some(failure_seq) = req.reconciled_failure_seq else {
+        fn validate_printable_field(
+            what: &str,
+            raw: &str,
+            max_len: usize,
+        ) -> Result<String, ApiError> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > max_len
+                || trimmed.chars().any(char::is_control)
+            {
                 return Err(ApiError::Invalid(InvalidId {
-                    what: "reconciled_failure_seq".into(),
-                    reason: "required when phase is reconciled".into(),
+                    what: what.into(),
+                    reason: format!("must be 1..={max_len} printable characters"),
                 }));
-            };
-            let mut st = self.state.lock().await;
-            if !st.mail.unreconciled_failures.contains_key(&failure_seq) {
-                let cur = st
-                    .mail
-                    .courier_stats
-                    .get(&courier)
-                    .cloned()
-                    .unwrap_or_default();
-                return Ok(MailRingRecorded {
-                    consecutive_unknown: cur.consecutive_unknown,
-                    degraded: cur.degraded,
-                    degraded_newly_triggered: false,
-                    eligible_sha256s: Vec::new(),
-                    committed_failures: Vec::new(),
-                });
             }
-            let events = vec![Event::Mail(MailEvent::DeliveryFailureReconciled {
+            Ok(trimmed.to_owned())
+        }
+
+        match req {
+            MailRecordRing::Reconciled {
+                courier,
                 failure_seq,
-            })];
-            let appended = st
-                .writer
-                .append(ctx.by(), ctx.at(), None, events)
-                .map_err(|e| ApiError::Internal(e.to_string()))?;
-            if let Appended::Fresh(envs) = &appended {
-                for env in envs {
-                    st.mail.apply(env);
-                }
-            }
-            let cur = st
-                .mail
-                .courier_stats
-                .get(&courier)
-                .cloned()
-                .unwrap_or_default();
-            drop(st);
-            self.publish_fresh(&appended);
-            return Ok(MailRingRecorded {
-                consecutive_unknown: cur.consecutive_unknown,
-                degraded: cur.degraded,
-                degraded_newly_triggered: false,
-                eligible_sha256s: Vec::new(),
-                committed_failures: Vec::new(),
-            });
-        }
-
-        if req.phase == mail::RingRecordPhase::Begin {
-            let Some(did) = dispatch_id else {
-                return Err(ApiError::Invalid(InvalidId {
-                    what: "dispatch_id".into(),
-                    reason: "required when phase is begin".into(),
-                }));
-            };
-            let mut st = self.state.lock().await;
-            let eligible_sha256s = if req.is_canary {
-                Vec::new()
-            } else {
-                let ringable = st.mail.ringable_for_seat(&req.seat);
-                let mut seen = BTreeSet::new();
-                let mut out = Vec::new();
-                for sha in &req.sha256s {
-                    if !seen.insert(sha.clone()) {
-                        continue;
-                    }
-                    let is_system_notice = st.mail.messages.get(sha).is_some_and(|entry| {
-                        entry.committed_by
-                            == (Principal::System {
-                                part: SystemPart::CourierHub,
-                            })
-                            && entry.message.from == couriers::COURIER_HUB_SENDER_ADDRESS
-                    });
-                    if ringable.contains(sha)
-                        && !is_system_notice
-                        && !st.mail.rung_keys.contains(&(req.seat.clone(), sha.clone()))
-                        && !st.mail.is_failed_for_binding(
-                            &req.seat,
-                            req.incarnation_id.as_ref(),
-                            req.expected_epoch,
-                            sha,
-                        )
-                        && !st.mail.has_inflight_for(&req.seat, sha)
-                    {
-                        out.push(sha.clone());
-                    }
-                }
-                if out.is_empty() {
+            } => {
+                let courier = validate_printable_field("courier", &courier, 64)?;
+                let mut st = self.state.lock().await;
+                if !st.mail.unreconciled_failures.contains_key(&failure_seq) {
                     let cur = st
                         .mail
                         .courier_stats
@@ -1975,230 +1875,343 @@ impl MailBridge {
                         committed_failures: Vec::new(),
                     });
                 }
-                out
-            };
-
-            let events = vec![Event::Mail(MailEvent::RingDispatched {
-                dispatch_id: did,
-                courier: courier.clone(),
-                seat: req.seat,
+                let events = vec![Event::Mail(MailEvent::DeliveryFailureReconciled {
+                    failure_seq,
+                })];
+                let appended = st
+                    .writer
+                    .append(ctx.by(), ctx.at(), None, events)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                if let Appended::Fresh(envs) = &appended {
+                    for env in envs {
+                        st.mail.apply(env);
+                    }
+                }
+                let cur = st
+                    .mail
+                    .courier_stats
+                    .get(&courier)
+                    .cloned()
+                    .unwrap_or_default();
+                drop(st);
+                self.publish_fresh(&appended);
+                Ok(MailRingRecorded {
+                    consecutive_unknown: cur.consecutive_unknown,
+                    degraded: cur.degraded,
+                    degraded_newly_triggered: false,
+                    eligible_sha256s: Vec::new(),
+                    committed_failures: Vec::new(),
+                })
+            }
+            MailRecordRing::Begin {
+                dispatch_id,
+                courier,
+                seat,
                 machine_id,
-                incarnation_id: req.incarnation_id,
-                expected_epoch: req.expected_epoch,
-                sha256s: eligible_sha256s.clone(),
-                is_canary: req.is_canary,
-            })];
-            let appended = st
-                .writer
-                .append(ctx.by(), ctx.at(), None, events)
-                .map_err(|e| ApiError::Internal(e.to_string()))?;
-            if let Appended::Fresh(envs) = &appended {
-                for env in envs {
-                    st.mail.apply(env);
-                }
-            }
-            let cur = st
-                .mail
-                .courier_stats
-                .get(&courier)
-                .cloned()
-                .unwrap_or_default();
-            drop(st);
-            self.publish_fresh(&appended);
-            return Ok(MailRingRecorded {
-                consecutive_unknown: cur.consecutive_unknown,
-                degraded: cur.degraded,
-                degraded_newly_triggered: false,
-                eligible_sha256s,
-                committed_failures: Vec::new(),
-            });
-        }
+                incarnation_id,
+                expected_epoch,
+                sha256s,
+                is_canary,
+            } => {
+                let courier = validate_printable_field("courier", &courier, 64)?;
+                let machine_id = validate_printable_field("machine_id", &machine_id, 64)?;
+                let did = validate_printable_field("dispatch_id", &dispatch_id, 128)?;
+                let mut st = self.state.lock().await;
+                let eligible_sha256s = if is_canary {
+                    Vec::new()
+                } else {
+                    let ringable = st.mail.ringable_for_seat(&seat);
+                    let mut seen = BTreeSet::new();
+                    let mut out = Vec::new();
+                    for sha in &sha256s {
+                        if !seen.insert(sha.clone()) {
+                            continue;
+                        }
+                        let is_system_notice = st.mail.messages.get(sha).is_some_and(|entry| {
+                            entry.committed_by
+                                == (Principal::System {
+                                    part: SystemPart::CourierHub,
+                                })
+                                && entry.message.from == couriers::COURIER_HUB_SENDER_ADDRESS
+                        });
+                        if ringable.contains(sha)
+                            && !is_system_notice
+                            && !st.mail.rung_keys.contains(&(seat.clone(), sha.clone()))
+                            && !st.mail.is_failed_for_binding(
+                                &seat,
+                                incarnation_id.as_ref(),
+                                expected_epoch,
+                                sha,
+                            )
+                            && !st.mail.has_inflight_for(&seat, sha)
+                        {
+                            out.push(sha.clone());
+                        }
+                    }
+                    if out.is_empty() {
+                        let cur = st
+                            .mail
+                            .courier_stats
+                            .get(&courier)
+                            .cloned()
+                            .unwrap_or_default();
+                        return Ok(MailRingRecorded {
+                            consecutive_unknown: cur.consecutive_unknown,
+                            degraded: cur.degraded,
+                            degraded_newly_triggered: false,
+                            eligible_sha256s: Vec::new(),
+                            committed_failures: Vec::new(),
+                        });
+                    }
+                    out
+                };
 
-        let clean_reason = req.reason.as_deref().and_then(|s| {
-            let cleaned: String = s
-                .trim()
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .take(128)
-                .collect();
-            let t = cleaned.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        });
-        let clean_detail = req.detail.as_deref().and_then(|s| {
-            let cleaned: String = s
-                .trim()
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .take(512)
-                .collect();
-            let t = cleaned.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        });
-        let threshold = req
-            .degraded_threshold
-            .unwrap_or(DEFAULT_COURIER_DEGRADED_THRESHOLD)
-            .max(1);
-
-        let mut st = self.state.lock().await;
-        let prev = st
-            .mail
-            .courier_stats
-            .get(&courier)
-            .cloned()
-            .unwrap_or_default();
-        let prev_seat_streak = prev
-            .seat_consecutive_unknown
-            .get(&req.seat)
-            .copied()
-            .unwrap_or(0);
-        let is_route_pending =
-            !req.is_canary && req.incarnation_id.is_none() && courier == "route-pending";
-        let (next_unknown_streak, next_seat_streak) = if is_route_pending {
-            (prev.consecutive_unknown, prev_seat_streak)
-        } else {
-            match req.outcome {
-                CourierOutcome::Unknown => (
-                    prev.consecutive_unknown.saturating_add(1),
-                    prev_seat_streak.saturating_add(1),
-                ),
-                CourierOutcome::Rung => (0, 0),
-                CourierOutcome::Deferred | CourierOutcome::Refused => {
-                    (prev.consecutive_unknown, prev_seat_streak)
-                }
-            }
-        };
-        let newly_courier_degraded = !prev.degraded && next_unknown_streak >= threshold;
-        let newly_seat_degraded =
-            !prev.degraded_seats.contains(&req.seat) && next_seat_streak >= threshold;
-        let degraded_newly_triggered = !is_route_pending
-            && req.outcome == CourierOutcome::Unknown
-            && (newly_courier_degraded || newly_seat_degraded);
-
-        let mut events = vec![Event::Mail(MailEvent::RingAttempted {
-            dispatch_id,
-            courier: courier.clone(),
-            seat: req.seat.clone(),
-            machine_id,
-            incarnation_id: req.incarnation_id.clone(),
-            sha256s: req.sha256s.clone(),
-            is_canary: req.is_canary,
-            pre_spawn: req.pre_spawn,
-            outcome: req.outcome,
-            reason: clean_reason.clone(),
-            detail: clean_detail.clone(),
-            degraded_threshold: Some(threshold),
-        })];
-
-        if let Some(kind) = req.failure_kind {
-            let fail_reason = clean_reason
-                .clone()
-                .unwrap_or_else(|| kind.as_str().to_owned());
-            if !req.failure_groups.is_empty() {
-                for grp in &req.failure_groups {
-                    events.push(Event::Mail(MailEvent::DeliveryFailed {
-                        kind,
-                        courier: courier.clone(),
-                        seat: req.seat.clone(),
-                        incarnation_id: req.incarnation_id.clone(),
-                        expected_epoch: req.expected_epoch,
-                        is_canary: req.is_canary,
-                        sha256s: grp.sha256s.clone(),
-                        sender_seat: grp.sender_seat.clone(),
-                        hub_owner_seat: req.hub_owner_seat.clone(),
-                        reason: fail_reason.clone(),
-                        detail: clean_detail.clone(),
-                    }));
-                }
-            } else {
-                events.push(Event::Mail(MailEvent::DeliveryFailed {
-                    kind,
+                let events = vec![Event::Mail(MailEvent::RingDispatched {
+                    dispatch_id: did,
                     courier: courier.clone(),
-                    seat: req.seat.clone(),
-                    incarnation_id: req.incarnation_id.clone(),
-                    expected_epoch: req.expected_epoch,
-                    is_canary: req.is_canary,
-                    sha256s: req.sha256s.clone(),
-                    sender_seat: req.sender_seat.clone(),
-                    hub_owner_seat: req.hub_owner_seat.clone(),
-                    reason: fail_reason,
-                    detail: clean_detail.clone(),
-                }));
-            }
-        }
-        if degraded_newly_triggered
-            && req.failure_kind != Some(DeliveryFailureKind::AdapterDegraded)
-        {
-            events.push(Event::Mail(MailEvent::DeliveryFailed {
-                kind: DeliveryFailureKind::AdapterDegraded,
-                courier: courier.clone(),
-                seat: req.seat.clone(),
-                incarnation_id: req.incarnation_id.clone(),
-                expected_epoch: req.expected_epoch,
-                is_canary: false,
-                sha256s: req.sha256s.clone(),
-                sender_seat: None,
-                hub_owner_seat: req.hub_owner_seat.clone(),
-                reason: clean_reason.unwrap_or_else(|| "consecutive-unknown".to_owned()),
-                detail: clean_detail,
-            }));
-        }
-
-        let appended = st
-            .writer
-            .append(ctx.by(), ctx.at(), None, events)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        let mut committed_failures = Vec::new();
-        if let Appended::Fresh(envs) = &appended {
-            for env in envs {
-                st.mail.apply(env);
-                if let Event::Mail(MailEvent::DeliveryFailed {
-                    kind,
-                    courier,
                     seat,
+                    machine_id,
                     incarnation_id,
                     expected_epoch,
+                    sha256s: eligible_sha256s.clone(),
                     is_canary,
-                    sha256s,
-                    sender_seat,
-                    hub_owner_seat,
-                    reason,
-                    detail,
-                }) = &env.event
+                })];
+                let appended = st
+                    .writer
+                    .append(ctx.by(), ctx.at(), None, events)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                if let Appended::Fresh(envs) = &appended {
+                    for env in envs {
+                        st.mail.apply(env);
+                    }
+                }
+                let cur = st
+                    .mail
+                    .courier_stats
+                    .get(&courier)
+                    .cloned()
+                    .unwrap_or_default();
+                drop(st);
+                self.publish_fresh(&appended);
+                Ok(MailRingRecorded {
+                    consecutive_unknown: cur.consecutive_unknown,
+                    degraded: cur.degraded,
+                    degraded_newly_triggered: false,
+                    eligible_sha256s,
+                    committed_failures: Vec::new(),
+                })
+            }
+            MailRecordRing::Complete {
+                dispatch_id,
+                courier,
+                seat,
+                machine_id,
+                incarnation_id,
+                expected_epoch,
+                sha256s,
+                is_canary,
+                pre_spawn,
+                outcome,
+                reason,
+                detail,
+                sender_seat,
+                hub_owner_seat,
+                failure_kind,
+                failure_groups,
+                degraded_threshold,
+            } => {
+                let courier = validate_printable_field("courier", &courier, 64)?;
+                let machine_id = validate_printable_field("machine_id", &machine_id, 64)?;
+                let dispatch_id = match dispatch_id.as_deref() {
+                    Some(raw) => Some(validate_printable_field("dispatch_id", raw, 128)?),
+                    None => None,
+                };
+                let clean_reason = reason.as_deref().and_then(|s| {
+                    let cleaned: String = s
+                        .trim()
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take(128)
+                        .collect();
+                    let t = cleaned.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                });
+                let clean_detail = detail.as_deref().and_then(|s| {
+                    let cleaned: String = s
+                        .trim()
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take(512)
+                        .collect();
+                    let t = cleaned.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                });
+                let threshold = degraded_threshold
+                    .unwrap_or(DEFAULT_COURIER_DEGRADED_THRESHOLD)
+                    .max(1);
+
+                let mut st = self.state.lock().await;
+                let prev = st
+                    .mail
+                    .courier_stats
+                    .get(&courier)
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_seat_streak = prev
+                    .seat_consecutive_unknown
+                    .get(&seat)
+                    .copied()
+                    .unwrap_or(0);
+                let is_route_pending =
+                    !is_canary && incarnation_id.is_none() && courier == "route-pending";
+                let (next_unknown_streak, next_seat_streak) = if is_route_pending {
+                    (prev.consecutive_unknown, prev_seat_streak)
+                } else {
+                    match outcome {
+                        CourierOutcome::Unknown => (
+                            prev.consecutive_unknown.saturating_add(1),
+                            prev_seat_streak.saturating_add(1),
+                        ),
+                        CourierOutcome::Rung => (0, 0),
+                        CourierOutcome::Deferred | CourierOutcome::Refused => {
+                            (prev.consecutive_unknown, prev_seat_streak)
+                        }
+                    }
+                };
+                let newly_courier_degraded = !prev.degraded && next_unknown_streak >= threshold;
+                let newly_seat_degraded =
+                    !prev.degraded_seats.contains(&seat) && next_seat_streak >= threshold;
+                let degraded_newly_triggered = !is_route_pending
+                    && outcome == CourierOutcome::Unknown
+                    && (newly_courier_degraded || newly_seat_degraded);
+
+                let mut events = vec![Event::Mail(MailEvent::RingAttempted {
+                    dispatch_id,
+                    courier: courier.clone(),
+                    seat: seat.clone(),
+                    machine_id,
+                    incarnation_id: incarnation_id.clone(),
+                    sha256s: sha256s.clone(),
+                    is_canary,
+                    pre_spawn,
+                    outcome,
+                    reason: clean_reason.clone(),
+                    detail: clean_detail.clone(),
+                    degraded_threshold: Some(threshold),
+                })];
+
+                if let Some(kind) = failure_kind {
+                    let fail_reason = clean_reason
+                        .clone()
+                        .unwrap_or_else(|| kind.as_str().to_owned());
+                    if !failure_groups.is_empty() {
+                        for grp in &failure_groups {
+                            events.push(Event::Mail(MailEvent::DeliveryFailed {
+                                kind,
+                                courier: courier.clone(),
+                                seat: seat.clone(),
+                                incarnation_id: incarnation_id.clone(),
+                                expected_epoch,
+                                is_canary,
+                                sha256s: grp.sha256s.clone(),
+                                sender_seat: grp.sender_seat.clone(),
+                                hub_owner_seat: hub_owner_seat.clone(),
+                                reason: fail_reason.clone(),
+                                detail: clean_detail.clone(),
+                            }));
+                        }
+                    } else {
+                        events.push(Event::Mail(MailEvent::DeliveryFailed {
+                            kind,
+                            courier: courier.clone(),
+                            seat: seat.clone(),
+                            incarnation_id: incarnation_id.clone(),
+                            expected_epoch,
+                            is_canary,
+                            sha256s: sha256s.clone(),
+                            sender_seat: sender_seat.clone(),
+                            hub_owner_seat: hub_owner_seat.clone(),
+                            reason: fail_reason,
+                            detail: clean_detail.clone(),
+                        }));
+                    }
+                }
+                if degraded_newly_triggered
+                    && failure_kind != Some(DeliveryFailureKind::AdapterDegraded)
                 {
-                    committed_failures.push(mail::MailDeliveryFailure {
-                        seq: env.seq,
-                        at: env.at,
-                        kind: *kind,
+                    events.push(Event::Mail(MailEvent::DeliveryFailed {
+                        kind: DeliveryFailureKind::AdapterDegraded,
                         courier: courier.clone(),
                         seat: seat.clone(),
                         incarnation_id: incarnation_id.clone(),
-                        expected_epoch: *expected_epoch,
-                        is_canary: *is_canary,
+                        expected_epoch,
+                        is_canary: false,
                         sha256s: sha256s.clone(),
-                        sender_seat: sender_seat.clone(),
+                        sender_seat: None,
                         hub_owner_seat: hub_owner_seat.clone(),
-                        reason: reason.clone(),
-                        detail: detail.clone(),
-                    });
+                        reason: clean_reason.unwrap_or_else(|| "consecutive-unknown".to_owned()),
+                        detail: clean_detail,
+                    }));
                 }
+
+                let appended = st
+                    .writer
+                    .append(ctx.by(), ctx.at(), None, events)
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                let mut committed_failures = Vec::new();
+                if let Appended::Fresh(envs) = &appended {
+                    for env in envs {
+                        st.mail.apply(env);
+                        if let Event::Mail(MailEvent::DeliveryFailed {
+                            kind,
+                            courier,
+                            seat,
+                            incarnation_id,
+                            expected_epoch,
+                            is_canary,
+                            sha256s,
+                            sender_seat,
+                            hub_owner_seat,
+                            reason,
+                            detail,
+                        }) = &env.event
+                        {
+                            committed_failures.push(mail::MailDeliveryFailure {
+                                seq: env.seq,
+                                at: env.at,
+                                kind: *kind,
+                                courier: courier.clone(),
+                                seat: seat.clone(),
+                                incarnation_id: incarnation_id.clone(),
+                                expected_epoch: *expected_epoch,
+                                is_canary: *is_canary,
+                                sha256s: sha256s.clone(),
+                                sender_seat: sender_seat.clone(),
+                                hub_owner_seat: hub_owner_seat.clone(),
+                                reason: reason.clone(),
+                                detail: detail.clone(),
+                            });
+                        }
+                    }
+                }
+                let after = st
+                    .mail
+                    .courier_stats
+                    .get(&courier)
+                    .cloned()
+                    .unwrap_or_default();
+                drop(st);
+                self.publish_fresh(&appended);
+
+                Ok(MailRingRecorded {
+                    consecutive_unknown: after.consecutive_unknown,
+                    degraded: after.degraded,
+                    degraded_newly_triggered,
+                    eligible_sha256s: sha256s,
+                    committed_failures,
+                })
             }
         }
-        let after = st
-            .mail
-            .courier_stats
-            .get(&courier)
-            .cloned()
-            .unwrap_or_default();
-        drop(st);
-        self.publish_fresh(&appended);
-
-        Ok(MailRingRecorded {
-            consecutive_unknown: after.consecutive_unknown,
-            degraded: after.degraded,
-            degraded_newly_triggered,
-            eligible_sha256s: req.sha256s,
-            committed_failures,
-        })
     }
 
     async fn promote(&self, req: MailPromote, ctx: DecideCtx) -> Result<LetterRef, ApiError> {

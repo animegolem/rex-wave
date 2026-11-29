@@ -42,7 +42,7 @@ use crate::sha256_short16;
 use rex_wave_api::config::RexConfig;
 use rex_wave_api::mail::{
     CourierOutcome, DeliveryFailureKind, LetterPriority, MailDeliveryFailure, MailEvent,
-    MailFailureGroup, MailRecordRing, MailSend, RingRecordPhase,
+    MailFailureGroup, MailRecordRing, MailSend,
 };
 use rex_wave_api::notify::{InboxRaise, NotificationDraft, NotifyKind};
 use rex_wave_api::presence::{
@@ -1542,10 +1542,8 @@ impl CourierHubInner {
             };
             for disp in inflight {
                 let _ = client
-                    .call(MailRecordRing {
-                        phase: RingRecordPhase::Complete,
+                    .call(MailRecordRing::Complete {
                         dispatch_id: Some(disp.dispatch_id),
-                        reconciled_failure_seq: None,
                         courier: disp.courier,
                         seat: disp.seat,
                         machine_id: disp.machine_id,
@@ -1585,26 +1583,9 @@ impl CourierHubInner {
             .reconciled_failure_seqs
             .insert(failure.seq);
         let _ = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Reconciled,
-                dispatch_id: None,
-                reconciled_failure_seq: Some(failure.seq),
+            .call(MailRecordRing::Reconciled {
                 courier: failure.courier.clone(),
-                seat: failure.seat.clone(),
-                machine_id: self.cfg.local_machine_id.clone(),
-                incarnation_id: failure.incarnation_id.clone(),
-                expected_epoch: failure.expected_epoch,
-                sha256s: Vec::new(),
-                is_canary: failure.is_canary,
-                pre_spawn: false,
-                outcome: CourierOutcome::Unknown,
-                reason: None,
-                detail: None,
-                sender_seat: None,
-                hub_owner_seat: failure.hub_owner_seat.clone(),
-                failure_kind: None,
-                failure_groups: Vec::new(),
-                degraded_threshold: Some(self.cfg.degraded_threshold),
+                failure_seq: failure.seq,
             })
             .await;
     }
@@ -2496,10 +2477,8 @@ impl CourierHubInner {
         }
 
         if let Ok(rec) = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: None,
-                reconciled_failure_seq: None,
                 courier: adapter.to_owned(),
                 seat: binding.seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2609,10 +2588,8 @@ impl CourierHubInner {
         };
 
         if let Ok(rec) = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: None,
-                reconciled_failure_seq: None,
                 courier: adapter.to_owned(),
                 seat,
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2702,10 +2679,8 @@ impl CourierHubInner {
         };
 
         if let Ok(rec) = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: None,
-                reconciled_failure_seq: None,
                 courier: "route-pending".to_owned(),
                 seat: seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2747,10 +2722,8 @@ impl CourierHubInner {
     ) -> Option<UnixMs> {
         let dispatch_id = next_dispatch_id(&self.cfg.local_machine_id);
         if client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Begin,
-                dispatch_id: Some(dispatch_id.clone()),
-                reconciled_failure_seq: None,
+            .call(MailRecordRing::Begin {
+                dispatch_id: dispatch_id.clone(),
                 courier: adapter.to_owned(),
                 seat: binding.seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2758,15 +2731,6 @@ impl CourierHubInner {
                 expected_epoch: Some(binding.epoch),
                 sha256s: Vec::new(),
                 is_canary: true,
-                pre_spawn: false,
-                outcome: CourierOutcome::Deferred,
-                reason: None,
-                detail: None,
-                sender_seat: None,
-                hub_owner_seat: hub_owner_seat.clone(),
-                failure_kind: None,
-                failure_groups: Vec::new(),
-                degraded_threshold: Some(self.cfg.degraded_threshold),
             })
             .await
             .is_err()
@@ -2846,10 +2810,8 @@ impl CourierHubInner {
         };
 
         let recorded = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: Some(dispatch_id),
-                reconciled_failure_seq: None,
                 courier: adapter.to_owned(),
                 seat: binding.seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2920,10 +2882,8 @@ impl CourierHubInner {
         // Atomically re-validate unacked/unrung/unfailed status in MailBridge and persist
         // `MailEvent::RingDispatched` BEFORE invoking the external script!
         let begun = match client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Begin,
-                dispatch_id: Some(dispatch_id.clone()),
-                reconciled_failure_seq: None,
+            .call(MailRecordRing::Begin {
+                dispatch_id: dispatch_id.clone(),
                 courier: adapter.to_owned(),
                 seat: binding.seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),
@@ -2931,15 +2891,6 @@ impl CourierHubInner {
                 expected_epoch: Some(binding.epoch),
                 sha256s: candidate_shas.clone(),
                 is_canary: false,
-                pre_spawn: false,
-                outcome: CourierOutcome::Deferred,
-                reason: None,
-                detail: None,
-                sender_seat: None,
-                hub_owner_seat: hub_owner_seat.clone(),
-                failure_kind: None,
-                failure_groups: Vec::new(),
-                degraded_threshold: Some(self.cfg.degraded_threshold),
             })
             .await
         {
@@ -3112,10 +3063,8 @@ impl CourierHubInner {
         };
 
         let recorded = client
-            .call(MailRecordRing {
-                phase: RingRecordPhase::Complete,
+            .call(MailRecordRing::Complete {
                 dispatch_id: Some(dispatch_id),
-                reconciled_failure_seq: None,
                 courier: adapter.to_owned(),
                 seat: seat.clone(),
                 machine_id: self.cfg.local_machine_id.clone(),

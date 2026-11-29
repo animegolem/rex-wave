@@ -1,49 +1,18 @@
-use futures_core::Stream;
+use crate::rpc::OutMsg;
+use futures_util::StreamExt;
 use rex_wave_api::room::{RoomId, RoomRef, RoomScope};
 use rex_wave_api::*;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 pub(crate) const SIDEBAR_URI: &str = "rex://sidebar";
 const DEFAULT_ROOM_READ_LIMIT: usize = 200;
-const ROOM_SCAN_BATCH: u32 = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResourceTarget {
     Sidebar,
     Room(RoomRef),
-    LegacyOperatorDm(Principal),
-}
-
-impl ResourceTarget {
-    fn into_room_ref(self, viewer: &Principal) -> Result<RoomRef, InvalidId> {
-        match self {
-            ResourceTarget::Sidebar => Err(InvalidId {
-                what: "room".into(),
-                reason: "sidebar is not a room".into(),
-            }),
-            ResourceTarget::Room(r) => Ok(r),
-            ResourceTarget::LegacyOperatorDm(other) => {
-                let me_op = match viewer {
-                    Principal::Operator { seat } | Principal::Seat { seat } => {
-                        Principal::Operator { seat: seat.clone() }
-                    }
-                    other_me => other_me.clone(),
-                };
-                let pair = match &other {
-                    Principal::Operator { .. } => {
-                        rex_wave_api::room::PrincipalPair::new(viewer.clone(), other)?
-                    }
-                    _ => rex_wave_api::room::PrincipalPair::new(me_op, other)?,
-                };
-                Ok(RoomRef::Id {
-                    id: RoomId::Direct { pair },
-                })
-            }
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,24 +65,8 @@ pub(crate) fn parse_uri(uri: &str) -> Result<ResourceTarget, ResourceError> {
         [name] => one_name(name).map(|()| format!("#{name}"))?,
         [kind, name] if kind == "channel" => one_name(name).map(|()| format!("#{name}"))?,
         [kind, seat] if kind == "dm" => one_name(seat).map(|()| format!("@{seat}"))?,
-        [kind, sub, seat] if kind == "dm" && sub == "seat" => {
+        [kind, sub, seat] if kind == "dm" && (sub == "seat" || sub == "operator") => {
             one_name(seat).map(|()| format!("@{seat}"))?
-        }
-        [kind, sub, seat] if kind == "dm" && sub == "operator" => {
-            return Ok(ResourceTarget::LegacyOperatorDm(Principal::Operator {
-                seat: SeatName::parse(seat).map_err(api)?,
-            }));
-        }
-        [kind, sub, seat] if kind == "dm" && sub == "legacy-seat" => {
-            return Ok(ResourceTarget::LegacyOperatorDm(Principal::Seat {
-                seat: SeatName::parse(seat).map_err(api)?,
-            }));
-        }
-        [kind, sub, wave, role] if kind == "dm" && sub == "legacy-worker" => {
-            return Ok(ResourceTarget::LegacyOperatorDm(Principal::Worker {
-                wave: WaveSlug::parse(wave).map_err(api)?,
-                role: RoleName::parse(role).map_err(api)?,
-            }));
         }
         [kind, sub, wave, role] if kind == "dm" && sub == "worker" => {
             one_name(wave)?;
@@ -156,16 +109,9 @@ pub(crate) fn room_uri(room: &RoomId, viewer: &Principal) -> Option<(String, Str
         }
         RoomId::Direct { pair } => {
             let other = pair.other_for_viewer(viewer)?;
-            let (a, b): (Principal, Principal) = pair.clone().into();
-            let has_legacy_op = a.is_operator() || b.is_operator();
             let uri = match other {
-                Principal::Seat { seat } if has_legacy_op => {
-                    format!("rex://room/dm/legacy-seat/{seat}")
-                }
-                Principal::Seat { seat } => format!("rex://room/dm/seat/{seat}"),
-                Principal::Operator { seat } => format!("rex://room/dm/operator/{seat}"),
-                Principal::Worker { wave, role } if has_legacy_op => {
-                    format!("rex://room/dm/legacy-worker/{wave}/{role}")
+                Principal::Seat { seat } | Principal::Operator { seat } => {
+                    format!("rex://room/dm/seat/{seat}")
                 }
                 Principal::Worker { wave, role } => format!("rex://room/dm/worker/{wave}/{role}"),
                 Principal::System { .. } => return None,
@@ -250,10 +196,7 @@ pub(crate) async fn read_resource<C: Client>(
             let snap = client.call(read::Sidebar {}).await?;
             serde_json::to_string(&snap).map_err(|e| ApiError::Internal(e.to_string()))?
         }
-        other_target => {
-            let room_ref = other_target
-                .into_room_ref(client.me())
-                .map_err(ApiError::from)?;
+        ResourceTarget::Room(room_ref) => {
             let page = read_room_tail(client, room_ref).await?;
             serde_json::to_string(&page).map_err(|e| ApiError::Internal(e.to_string()))?
         }
@@ -273,7 +216,7 @@ pub(crate) async fn read_resource<C: Client>(
 pub(crate) async fn subscribe_resource<C: Client>(
     client: &C,
     uri: String,
-    out_tx: mpsc::UnboundedSender<Value>,
+    out_tx: mpsc::UnboundedSender<OutMsg>,
 ) -> Result<AbortHandle, ResourceError> {
     match parse_uri(&uri)? {
         ResourceTarget::Sidebar => {
@@ -282,19 +225,25 @@ pub(crate) async fn subscribe_resource<C: Client>(
             let mut last_seen = client.call(read::Sidebar {}).await.ok();
             let mut stream = client.watch(Interest::Sidebar, Cursor::live()).await?;
             let handle = tokio::spawn(async move {
-                while let Some(item) = next_frame(&mut stream).await {
+                while let Some(item) = stream.next().await {
                     match item {
                         Ok(Frame::Sidebar(snap)) => {
                             if last_seen.as_ref() == Some(snap.as_ref()) {
                                 continue;
                             }
                             last_seen = Some(*snap);
-                            if out_tx.send(updated_notification(&uri)).is_err() {
+                            if out_tx
+                                .send(OutMsg::Notification(updated_notification(&uri)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
                         Ok(Frame::Committed(_)) => {
-                            if out_tx.send(updated_notification(&uri)).is_err() {
+                            if out_tx
+                                .send(OutMsg::Notification(updated_notification(&uri)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -310,19 +259,19 @@ pub(crate) async fn subscribe_resource<C: Client>(
             });
             Ok(handle.abort_handle())
         }
-        other_target => {
-            let room_ref = other_target
-                .into_room_ref(client.me())
-                .map_err(ApiError::from)?;
+        ResourceTarget::Room(room_ref) => {
             room_ref.resolve(client.me()).map_err(ApiError::from)?;
             let mut stream = client
                 .watch(Interest::Room { room: room_ref }, Cursor::live())
                 .await?;
             let handle = tokio::spawn(async move {
-                while let Some(item) = next_frame(&mut stream).await {
+                while let Some(item) = stream.next().await {
                     match item {
                         Ok(Frame::Committed(_)) => {
-                            if out_tx.send(updated_notification(&uri)).is_err() {
+                            if out_tx
+                                .send(OutMsg::Notification(updated_notification(&uri)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -336,44 +285,61 @@ pub(crate) async fn subscribe_resource<C: Client>(
     }
 }
 
+/// Fetches the latest [`DEFAULT_ROOM_READ_LIMIT`] entries of `room_ref` in O(1)
+/// RPCs: a 1-entry probe reveals the current `head` (`total_count`), and a single
+/// seek read fetches `[head - limit + 1 ..= head]` directly.
 async fn read_room_tail<C: Client>(client: &C, room_ref: RoomRef) -> Result<read::Page, ApiError> {
-    let mut after = Seq::ORIGIN;
-    let mut tail = VecDeque::with_capacity(DEFAULT_ROOM_READ_LIMIT);
-    let mut cursor;
-    let mut head_total = 0usize;
-
-    loop {
-        let req = read::Read::room_ref(
-            room_ref.clone(),
-            client.me(),
-            after,
-            None,
-            Some(ROOM_SCAN_BATCH),
+    let probe = client
+        .call(
+            read::Read::room_ref(room_ref.clone(), client.me(), Seq::ORIGIN, None, Some(1))
+                .map_err(ApiError::from)?,
         )
-        .map_err(ApiError::from)?;
-        let page = client.call(req).await?;
-        head_total = head_total.max((after.0 as usize).saturating_add(page.total_count));
-        cursor = page.cursor;
-        let count = page.entries.len();
-        let last_seq = page.entries.last().map_or(after, |e| e.seq);
-        for env in page.entries {
-            if tail.len() == DEFAULT_ROOM_READ_LIMIT {
-                tail.pop_front();
-            }
-            tail.push_back(env);
-        }
-        if count < ROOM_SCAN_BATCH as usize || last_seq <= after {
-            break;
-        }
-        after = last_seq;
+        .await?;
+    let mut head = probe.total_count as u64;
+    if head <= 1 {
+        return Ok(probe);
     }
 
-    let entries: Vec<_> = tail.into_iter().collect();
-    let total_count = head_total.max(entries.len());
-    let truncated = entries.len() < total_count;
+    let limit_u64 = DEFAULT_ROOM_READ_LIMIT as u64;
+    let limit_u32 = DEFAULT_ROOM_READ_LIMIT as u32;
+    for _ in 0..4 {
+        let after = Seq(head.saturating_sub(limit_u64));
+        let page = client
+            .call(
+                read::Read::room_ref(room_ref.clone(), client.me(), after, None, Some(limit_u32))
+                    .map_err(ApiError::from)?,
+            )
+            .await?;
+        let latest_head = after.0.saturating_add(page.total_count as u64);
+        if !page.truncated || latest_head <= head {
+            let total_count = (latest_head as usize).max(page.entries.len());
+            let truncated = page.entries.len() < total_count;
+            return Ok(read::Page {
+                entries: page.entries,
+                cursor: page.cursor,
+                timed_out: false,
+                total_count,
+                truncated,
+            });
+        }
+        head = latest_head;
+    }
+
+    // Fallback if a room is being flooded faster than 4 seeks.
+    let after = Seq(head.saturating_sub(limit_u64));
+    let page = client
+        .call(
+            read::Read::room_ref(room_ref, client.me(), after, None, Some(limit_u32))
+                .map_err(ApiError::from)?,
+        )
+        .await?;
+    let total_count = (after.0 as usize)
+        .saturating_add(page.total_count)
+        .max(page.entries.len());
+    let truncated = page.entries.len() < total_count;
     Ok(read::Page {
-        entries,
-        cursor,
+        entries: page.entries,
+        cursor: page.cursor,
         timed_out: false,
         total_count,
         truncated,
@@ -395,10 +361,6 @@ fn updated_notification(uri: &str) -> Value {
         "method": "notifications/resources/updated",
         "params": { "uri": uri },
     })
-}
-
-async fn next_frame(stream: &mut FrameStream) -> Option<Result<Frame, ApiError>> {
-    std::future::poll_fn(|cx| Stream::poll_next(stream.as_mut(), cx)).await
 }
 
 fn percent_encode_segment(raw: &str) -> String {

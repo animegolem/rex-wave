@@ -264,10 +264,6 @@ impl Service<ConfigCommand> for ConfigService {
                                             }
                                             Err(err) => {
                                                 let msg = err.to_string();
-                                                eprintln!(
-                                                    "rex-wave config: committed seq #{} to journal, but config.toml sync failed: {msg}",
-                                                    snap.head.0
-                                                );
                                                 state.persist_error =
                                                     Some((snap.head, msg.clone()));
                                                 persist_err_tx.send_replace(Some(msg.clone()));

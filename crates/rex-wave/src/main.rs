@@ -1467,9 +1467,6 @@ pub fn to_command_for(cmd: &Cmd, me: &Principal) -> Result<WireCommand, ApiError
                     let stream = StreamId::Room {
                         room: room_id.clone(),
                     };
-                    let fallback_stream =
-                        rex_wave_api::read::legacy_operator_dm_stream(&room_ref, me)?
-                            .unwrap_or_else(|| stream.clone());
                     if has_filter {
                         if *since == 0
                             && let Some(c) = base_cursor
@@ -1497,7 +1494,7 @@ pub fn to_command_for(cmd: &Cmd, me: &Principal) -> Result<WireCommand, ApiError
                             )?;
                             if let Some(c) = base_cursor {
                                 let mut wire_c = c.clone();
-                                wire_c.advance(&fallback_stream, Seq(*since));
+                                wire_c.advance(&stream, Seq(*since));
                                 w.after = wire_c;
                                 w.cursor = Some(c);
                             }
@@ -1516,14 +1513,11 @@ pub fn to_command_for(cmd: &Cmd, me: &Principal) -> Result<WireCommand, ApiError
                             };
                             let mut wire_c = base_c.clone();
                             if *since > 0 {
-                                wire_c.advance(&fallback_stream, Seq(*since));
+                                wire_c.advance(&stream, Seq(*since));
                             } else if was_unscoped {
                                 w.since = Some(Seq::ORIGIN);
-                                if mentions
-                                    && !wire_c.lists(&stream)
-                                    && !wire_c.lists(&fallback_stream)
-                                {
-                                    wire_c.advance(&fallback_stream, Seq::ORIGIN);
+                                if mentions && !wire_c.lists(&stream) {
+                                    wire_c.advance(&stream, Seq::ORIGIN);
                                 }
                             } else {
                                 w.since = None;

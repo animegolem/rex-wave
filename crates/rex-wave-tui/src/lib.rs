@@ -554,7 +554,7 @@ fn cycle_selected_setting(s: &SettingsView, effects: &mut Vec<Effect>) -> bool {
         return false;
     };
     match s.snapshot.config.next_cycled_value(spec.key) {
-        Ok(Some(next_val)) => {
+        Ok(rex_wave_api::config::CycleAction::Set(next_val)) => {
             effects.push(Effect::Call {
                 tag: ReplyTag::UserCommand,
                 cmd: WireCommand::ConfigSet(ConfigSet {
@@ -565,7 +565,7 @@ fn cycle_selected_setting(s: &SettingsView, effects: &mut Vec<Effect>) -> bool {
             });
             true
         }
-        _ => false,
+        Ok(rex_wave_api::config::CycleAction::NeedsTextInput) | Err(_) => false,
     }
 }
 

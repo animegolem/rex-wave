@@ -793,9 +793,6 @@ async fn worker_credentials_fail_closed_and_legacy_tokens_do_not_rebind_across_p
 
     let tokens_path = state_dir.join("tokens.json");
     let wt_file = wt_dir.join(tid.as_str());
-    std::fs::write(&wt_file, "rw_w_verified_thread_bound\n").unwrap();
-    std::fs::set_permissions(&wt_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
     let mut table = PrincipalTokenTable::new();
     table
         .insert_worker("rw_w_other_secret", wave.clone(), other_role)
@@ -803,45 +800,14 @@ async fn worker_credentials_fail_closed_and_legacy_tokens_do_not_rebind_across_p
     table
         .insert_worker("rw_w_principal_scoped", wave.clone(), target_role.clone())
         .unwrap();
-    table
-        .insert_legacy_worker_thread(
-            "rw_w_verified_thread_bound",
-            wave.clone(),
-            target_role.clone(),
-            tid.as_str(),
-        )
-        .unwrap();
     table.save_tokens_file(&tokens_path).unwrap();
 
     std::fs::write(&wt_file, "rw_w_other_secret\n").unwrap();
     std::fs::set_permissions(&wt_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let rotated =
         provision_worker_token_in_state_dir(&state_dir, &wave, &target_role, &tid).unwrap();
-    assert!(
-        rotated.created,
-        "unowned legacy plaintext token must rotate"
-    );
+    assert!(rotated.created, "non-JSON worker token file must rotate");
     assert_ne!(rotated.token, "rw_w_other_secret");
-
-    std::fs::write(&wt_file, "rw_w_principal_scoped\n").unwrap();
-    std::fs::set_permissions(&wt_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let rotated_principal =
-        provision_worker_token_in_state_dir(&state_dir, &wave, &target_role, &tid).unwrap();
-    assert!(
-        rotated_principal.created,
-        "principal-scoped tokens.json bearer must NOT be reused as a thread-scoped worker token"
-    );
-    assert_ne!(rotated_principal.token, "rw_w_principal_scoped");
-
-    std::fs::write(&wt_file, "rw_w_verified_thread_bound\n").unwrap();
-    std::fs::set_permissions(&wt_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let upgraded =
-        provision_worker_token_in_state_dir(&state_dir, &wave, &target_role, &tid).unwrap();
-    assert!(
-        !upgraded.created,
-        "thread-bound legacy token for same principal and thread upgrades cleanly"
-    );
-    assert_eq!(upgraded.token, "rw_w_verified_thread_bound");
 
     let auth = rex_wave_transport::StateDirAuthenticator::from_state_dir(
         SeatName::parse("owner").unwrap(),
@@ -849,30 +815,6 @@ async fn worker_credentials_fail_closed_and_legacy_tokens_do_not_rebind_across_p
         &state_dir,
     );
     use rex_wave_transport::Authenticator as _;
-    assert_eq!(
-        auth.authenticate(
-            None,
-            &rex_wave_transport::Credential::Token {
-                token: upgraded.token.clone()
-            },
-        )
-        .unwrap(),
-        Principal::Worker {
-            wave: wave.clone(),
-            role: target_role.clone()
-        }
-    );
-    rex_wave_transport::remove_worker_token_file(&state_dir, tid.as_str()).unwrap();
-    assert!(
-        auth.authenticate(
-            None,
-            &rex_wave_transport::Credential::Token {
-                token: upgraded.token
-            },
-        )
-        .is_err(),
-        "deleting the upgraded worker token file must revoke authentication immediately"
-    );
 
     rex_wave_transport::write_worker_token_record(
         &state_dir,

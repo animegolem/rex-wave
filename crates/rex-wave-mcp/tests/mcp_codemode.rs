@@ -1525,6 +1525,19 @@ async fn mcp_supports_content_length_framing_and_loopback_http() {
         "got: {bad_origin}"
     );
 
+    let missing_host = raw_http(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nAuthorization: Bearer cap-sam-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body_str}",
+            body_bytes.len()
+        ),
+    )
+    .await;
+    assert!(
+        missing_host.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "missing Host must be rejected with 400: {missing_host}"
+    );
+
     let bad_host = raw_http(
         addr,
         &format!(
@@ -1791,6 +1804,129 @@ async fn operator_mcp_lists_and_reads_dm_addressed_to_its_seat() {
             .unwrap()
             .iter()
             .any(|e| e["event"]["event"]["body"] == json!("hello owner via seat dm"))
+    );
+
+    cli_w.shutdown().await.unwrap();
+    drop(cli_w);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mcp_cancelled_notification_aborts_in_flight_tool_call() {
+    let harness = TestHarness::new();
+    let sam = harness.client(seat_principal("sam"));
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let (cli_r, mut cli_w) = tokio::io::split(client_io);
+    let mut cli_lines = BufReader::new(cli_r).lines();
+
+    let server_task =
+        tokio::spawn(async move { McpServer::new(sam).serve_stream(srv_r, srv_w).await });
+
+    // Start a long-running wait (30s) then immediately cancel it via notifications/cancelled.
+    let wait_req = json!({
+        "jsonrpc": "2.0",
+        "id": "cancel-me",
+        "method": "tools/call",
+        "params": {
+            "name": "wait",
+            "arguments": {
+                "interest": { "interest": "mentions" },
+                "after": { "positions": [], "from_head": true },
+                "timeout_ms": 30_000
+            }
+        }
+    });
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "cancel-me" }
+    });
+    let ping_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "ping",
+        "params": {}
+    });
+
+    for msg in [wait_req, cancel_notif, ping_req] {
+        cli_w
+            .write_all(&serde_json::to_vec(&msg).unwrap())
+            .await
+            .unwrap();
+        cli_w.write_all(b"\n").await.unwrap();
+    }
+    cli_w.flush().await.unwrap();
+
+    // Ping responds promptly and EOF shuts down immediately because the 30s wait was aborted.
+    let line = tokio::time::timeout(Duration::from_secs(2), cli_lines.next_line())
+        .await
+        .expect("ping must reply promptly")
+        .unwrap()
+        .unwrap();
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], json!(99));
+
+    cli_w.shutdown().await.unwrap();
+    drop(cli_w);
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("server must not hang on cancelled 30s wait")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_read_room_tail_seeks_last_200_entries() {
+    let harness = TestHarness::new();
+    let sam = harness.client(seat_principal("sam"));
+    let general = RoomRef::parse_str("#tailroom").unwrap();
+
+    // Commit 250 posts (ToyRooms emits Opened + 250 Posted = 251 entries).
+    for i in 1..=250u32 {
+        sam.call(RoomPost::new(
+            general.clone(),
+            Body::parse(format!("entry-{i}")).unwrap(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let (cli_r, mut cli_w) = tokio::io::split(client_io);
+    let mut cli_lines = BufReader::new(cli_r).lines();
+
+    let server_task =
+        tokio::spawn(async move { McpServer::new(sam).serve_stream(srv_r, srv_w).await });
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/read",
+        "params": { "uri": "rex://room/channel/tailroom" }
+    });
+    cli_w
+        .write_all(&serde_json::to_vec(&req).unwrap())
+        .await
+        .unwrap();
+    cli_w.write_all(b"\n").await.unwrap();
+    cli_w.flush().await.unwrap();
+
+    let read_resp: Value =
+        serde_json::from_str(&cli_lines.next_line().await.unwrap().unwrap()).unwrap();
+    let page: Value =
+        serde_json::from_str(read_resp["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 200);
+    assert_eq!(page["total_count"], json!(251));
+    assert_eq!(page["truncated"], json!(true));
+    assert_eq!(entries.first().unwrap()["seq"], json!(52));
+    assert_eq!(entries.last().unwrap()["seq"], json!(251));
+    assert_eq!(
+        entries.last().unwrap()["event"]["event"]["body"],
+        json!("entry-250")
     );
 
     cli_w.shutdown().await.unwrap();

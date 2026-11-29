@@ -57,6 +57,40 @@ impl FeedRouter {
         let thread = resolver(wave, role).await?;
         Some(thread.runner_kind())
     }
+
+    async fn route_feed<'a, T, F>(
+        &'a self,
+        wave: &'a WaveSlug,
+        role: &'a RoleName,
+        call: F,
+    ) -> Result<T, ApiError>
+    where
+        F: Fn(&'a dyn AgentFeed) -> BoxFut<'a, Result<T, ApiError>>,
+    {
+        if let Some(target) = self.resolve_target(wave, role).await {
+            return match self.feeds.get(&target) {
+                Some(f) => call(f.as_ref()).await,
+                None => Err(ApiError::Unavailable {
+                    family: Family::Wave,
+                }),
+            };
+        }
+
+        let len = self.fallback_order.len();
+        for (idx, kind) in self.fallback_order.iter().enumerate() {
+            let Some(feed) = self.feeds.get(kind) else {
+                continue;
+            };
+            match call(feed.as_ref()).await {
+                Ok(val) => return Ok(val),
+                Err(ApiError::NotFound { .. }) if idx + 1 < len => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ApiError::Unavailable {
+            family: Family::Wave,
+        })
+    }
 }
 
 /// Merge priority: non-BB runners populate first in `RunnerKind` order, then `Bb`
@@ -156,29 +190,8 @@ impl AgentFeed for FeedRouter {
         let wave = wave.clone();
         let role = role.clone();
         Box::pin(async move {
-            if let Some(target) = self.resolve_target(&wave, &role).await {
-                return match self.feeds.get(&target) {
-                    Some(f) => f.page(&wave, &role, after, limit).await,
-                    None => Err(ApiError::Unavailable {
-                        family: Family::Wave,
-                    }),
-                };
-            }
-
-            let len = self.fallback_order.len();
-            for (idx, kind) in self.fallback_order.iter().enumerate() {
-                let Some(feed) = self.feeds.get(kind) else {
-                    continue;
-                };
-                match feed.page(&wave, &role, after, limit).await {
-                    Ok(page) => return Ok(page),
-                    Err(ApiError::NotFound { .. }) if idx + 1 < len => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(ApiError::Unavailable {
-                family: Family::Wave,
-            })
+            self.route_feed(&wave, &role, |f| f.page(&wave, &role, after, limit))
+                .await
         })
     }
 
@@ -186,29 +199,8 @@ impl AgentFeed for FeedRouter {
         let wave = wave.clone();
         let role = role.clone();
         Box::pin(async move {
-            if let Some(target) = self.resolve_target(&wave, &role).await {
-                return match self.feeds.get(&target) {
-                    Some(f) => f.live(&wave, &role).await,
-                    None => Err(ApiError::Unavailable {
-                        family: Family::Wave,
-                    }),
-                };
-            }
-
-            let len = self.fallback_order.len();
-            for (idx, kind) in self.fallback_order.iter().enumerate() {
-                let Some(feed) = self.feeds.get(kind) else {
-                    continue;
-                };
-                match feed.live(&wave, &role).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(ApiError::NotFound { .. }) if idx + 1 < len => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(ApiError::Unavailable {
-                family: Family::Wave,
-            })
+            self.route_feed(&wave, &role, |f| f.live(&wave, &role))
+                .await
         })
     }
 

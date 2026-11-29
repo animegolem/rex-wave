@@ -359,281 +359,180 @@ pub struct SettingFieldSpec {
     pub hint: &'static str,
 }
 
-pub static SETTINGS_FIELDS: &[SettingFieldSpec] = &[
-    SettingFieldSpec {
-        section: "Runners",
-        key: "runners.default_runner",
-        label: "Default runner",
-        kind: SettingFieldKind::RunnerRoute { allow_bb: true },
-        hint: "auto | bb | t3 | native",
-    },
-    SettingFieldSpec {
-        section: "Runners",
-        key: "runners.claude",
-        label: "Claude route",
-        kind: SettingFieldKind::RunnerRoute { allow_bb: true },
-        hint: "auto | bb | t3 | native",
-    },
-    SettingFieldSpec {
-        section: "Runners",
-        key: "runners.codex",
-        label: "Codex route",
-        kind: SettingFieldKind::RunnerRoute { allow_bb: true },
-        hint: "auto | bb | t3 | native",
-    },
-    SettingFieldSpec {
-        section: "Runners",
-        key: "runners.agy",
-        label: "AGY route",
-        kind: SettingFieldKind::RunnerRoute { allow_bb: false },
-        hint: "auto | t3 | native",
-    },
-    SettingFieldSpec {
-        section: "Runners",
-        key: "runners.opencode",
-        label: "OpenCode route",
-        kind: SettingFieldKind::RunnerRoute { allow_bb: true },
-        hint: "auto | bb | t3 | native",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.binary",
-        label: "Binary path",
-        kind: SettingFieldKind::Text,
-        hint: "executable name or path",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.model",
-        label: "Default model",
-        kind: SettingFieldKind::Text,
-        hint: "e.g. claude-opus-5-5",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.reasoning",
-        label: "Reasoning effort",
-        kind: SettingFieldKind::Text,
-        hint: "low | medium | high | xhigh | max",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.account",
-        label: "Billing account",
-        kind: SettingFieldKind::Text,
-        hint: "optional profile name",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.permission",
-        label: "Permission mode",
-        kind: SettingFieldKind::Permission,
-        hint: "default | accept-edits | auto | full",
-    },
-    SettingFieldSpec {
-        section: "Harness · Claude",
-        key: "harnesses.claude.workspace",
-        label: "Workspace mode",
-        kind: SettingFieldKind::Workspace,
-        hint: "default | project-default | managed-worktree",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.binary",
-        label: "Binary path",
-        kind: SettingFieldKind::Text,
-        hint: "executable name or path",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.model",
-        label: "Default model",
-        kind: SettingFieldKind::Text,
-        hint: "e.g. gpt-6.2-codex",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.reasoning",
-        label: "Reasoning effort",
-        kind: SettingFieldKind::Text,
-        hint: "low | medium | high | xhigh",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.account",
-        label: "Billing account",
-        kind: SettingFieldKind::Text,
-        hint: "optional profile name",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.permission",
-        label: "Permission mode",
-        kind: SettingFieldKind::Permission,
-        hint: "default | accept-edits | auto | full",
-    },
-    SettingFieldSpec {
-        section: "Harness · Codex",
-        key: "harnesses.codex.workspace",
-        label: "Workspace mode",
-        kind: SettingFieldKind::Workspace,
-        hint: "default | project-default | managed-worktree",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.binary",
-        label: "Binary path",
-        kind: SettingFieldKind::Text,
-        hint: "executable name or path",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.model",
-        label: "Default model",
-        kind: SettingFieldKind::Text,
-        hint: "e.g. gemini-4-neon-xhigh",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.reasoning",
-        label: "Reasoning effort",
-        kind: SettingFieldKind::Text,
-        hint: "low | medium | high | xhigh",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.account",
-        label: "Billing account",
-        kind: SettingFieldKind::Text,
-        hint: "optional profile name",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.permission",
-        label: "Permission mode",
-        kind: SettingFieldKind::Permission,
-        hint: "default | accept-edits | auto | full",
-    },
-    SettingFieldSpec {
-        section: "Harness · AGY",
-        key: "harnesses.agy.workspace",
-        label: "Workspace mode",
-        kind: SettingFieldKind::Workspace,
-        hint: "default | project-default | managed-worktree",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.binary",
-        label: "Binary path",
-        kind: SettingFieldKind::Text,
-        hint: "executable name or path",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.model",
-        label: "Default model",
-        kind: SettingFieldKind::Text,
-        hint: "optional model id",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.reasoning",
-        label: "Reasoning effort",
-        kind: SettingFieldKind::Text,
-        hint: "low | medium | high | xhigh",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.account",
-        label: "Billing account",
-        kind: SettingFieldKind::Text,
-        hint: "optional profile name",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.permission",
-        label: "Permission mode",
-        kind: SettingFieldKind::Permission,
-        hint: "default | accept-edits | auto | full",
-    },
-    SettingFieldSpec {
-        section: "Harness · OpenCode",
-        key: "harnesses.opencode.workspace",
-        label: "Workspace mode",
-        kind: SettingFieldKind::Workspace,
-        hint: "default | project-default | managed-worktree",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.export_enabled",
-        label: "Markdown export",
-        kind: SettingFieldKind::Bool,
-        hint: "true | false",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.require_canary",
-        label: "Require canary",
-        kind: SettingFieldKind::Bool,
-        hint: "true | false (gate push-courier binds)",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.mirror_dir",
-        label: "Mirror directory",
-        kind: SettingFieldKind::Path,
-        hint: "guarded by protected-roots",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.drop_dir",
-        label: "Drop directory",
-        kind: SettingFieldKind::Path,
-        hint: "guarded by protected-roots",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.couriers_dir",
-        label: "Couriers directory",
-        kind: SettingFieldKind::Path,
-        hint: "default ~/.config/rex-wave/couriers.d",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.hub_owner_seat",
-        label: "Hub owner seat",
-        kind: SettingFieldKind::Text,
-        hint: "failure escalation target (e.g. postmaster)",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.reconnect_grace_ms",
-        label: "Reconnect grace (ms)",
-        kind: SettingFieldKind::Number,
-        hint: "1..=86400000 (default 15000)",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.defer_backoff_ms",
-        label: "Defer backoff (ms)",
-        kind: SettingFieldKind::Number,
-        hint: "1..=3600000 (default 30000)",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.max_defer_tries",
-        label: "Max defer tries",
-        kind: SettingFieldKind::Number,
-        hint: "1..=100 (default 8)",
-    },
-    SettingFieldSpec {
-        section: "Mail & Couriers",
-        key: "mail.toast_cmd",
-        label: "Toast command",
-        kind: SettingFieldKind::Text,
-        hint: "optional operator notification command",
-    },
-];
+macro_rules! define_settings_fields {
+    (
+        before: [$($before:expr),* $(,)?],
+        harnesses: [$(($section:literal, $slug:literal, $model_hint:literal, $reasoning_hint:literal)),* $(,)?],
+        after: [$($after:expr),* $(,)?]
+    ) => {
+        pub static SETTINGS_FIELDS: &[SettingFieldSpec] = &[
+            $($before,)*
+            $(
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".binary"),
+                    label: "Binary path",
+                    kind: SettingFieldKind::Text,
+                    hint: "executable name or path",
+                },
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".model"),
+                    label: "Default model",
+                    kind: SettingFieldKind::Text,
+                    hint: $model_hint,
+                },
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".reasoning"),
+                    label: "Reasoning effort",
+                    kind: SettingFieldKind::Text,
+                    hint: $reasoning_hint,
+                },
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".account"),
+                    label: "Billing account",
+                    kind: SettingFieldKind::Text,
+                    hint: "optional profile name",
+                },
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".permission"),
+                    label: "Permission mode",
+                    kind: SettingFieldKind::Permission,
+                    hint: "default | accept-edits | auto | full",
+                },
+                SettingFieldSpec {
+                    section: $section,
+                    key: concat!("harnesses.", $slug, ".workspace"),
+                    label: "Workspace mode",
+                    kind: SettingFieldKind::Workspace,
+                    hint: "default | project-default | managed-worktree",
+                },
+            )*
+            $($after,)*
+        ];
+    };
+}
+
+define_settings_fields! {
+    before: [
+        SettingFieldSpec {
+            section: "Runners",
+            key: "runners.default_runner",
+            label: "Default runner",
+            kind: SettingFieldKind::RunnerRoute { allow_bb: true },
+            hint: "auto | bb | t3 | native",
+        },
+        SettingFieldSpec {
+            section: "Runners",
+            key: "runners.claude",
+            label: "Claude route",
+            kind: SettingFieldKind::RunnerRoute { allow_bb: true },
+            hint: "auto | bb | t3 | native",
+        },
+        SettingFieldSpec {
+            section: "Runners",
+            key: "runners.codex",
+            label: "Codex route",
+            kind: SettingFieldKind::RunnerRoute { allow_bb: true },
+            hint: "auto | bb | t3 | native",
+        },
+        SettingFieldSpec {
+            section: "Runners",
+            key: "runners.agy",
+            label: "AGY route",
+            kind: SettingFieldKind::RunnerRoute { allow_bb: false },
+            hint: "auto | t3 | native",
+        },
+        SettingFieldSpec {
+            section: "Runners",
+            key: "runners.opencode",
+            label: "OpenCode route",
+            kind: SettingFieldKind::RunnerRoute { allow_bb: true },
+            hint: "auto | bb | t3 | native",
+        },
+    ],
+    harnesses: [
+        ("Harness · Claude", "claude", "e.g. claude-opus-5-5", "low | medium | high | xhigh | max"),
+        ("Harness · Codex", "codex", "e.g. gpt-6.2-codex", "low | medium | high | xhigh"),
+        ("Harness · AGY", "agy", "e.g. gemini-4-neon-xhigh", "low | medium | high | xhigh"),
+        ("Harness · OpenCode", "opencode", "optional model id", "low | medium | high | xhigh"),
+    ],
+    after: [
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.export_enabled",
+            label: "Markdown export",
+            kind: SettingFieldKind::Bool,
+            hint: "true | false",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.require_canary",
+            label: "Require canary",
+            kind: SettingFieldKind::Bool,
+            hint: "true | false (gate push-courier binds)",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.mirror_dir",
+            label: "Mirror directory",
+            kind: SettingFieldKind::Path,
+            hint: "guarded by protected-roots",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.drop_dir",
+            label: "Drop directory",
+            kind: SettingFieldKind::Path,
+            hint: "guarded by protected-roots",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.couriers_dir",
+            label: "Couriers directory",
+            kind: SettingFieldKind::Path,
+            hint: "default ~/.config/rex-wave/couriers.d",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.hub_owner_seat",
+            label: "Hub owner seat",
+            kind: SettingFieldKind::Text,
+            hint: "failure escalation target (e.g. postmaster)",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.reconnect_grace_ms",
+            label: "Reconnect grace (ms)",
+            kind: SettingFieldKind::Number,
+            hint: "1..=86400000 (default 15000)",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.defer_backoff_ms",
+            label: "Defer backoff (ms)",
+            kind: SettingFieldKind::Number,
+            hint: "1..=3600000 (default 30000)",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.max_defer_tries",
+            label: "Max defer tries",
+            kind: SettingFieldKind::Number,
+            hint: "1..=100 (default 8)",
+        },
+        SettingFieldSpec {
+            section: "Mail & Couriers",
+            key: "mail.toast_cmd",
+            label: "Toast command",
+            kind: SettingFieldKind::Text,
+            hint: "optional operator notification command",
+        },
+    ]
+}
 
 fn validate_printable(what: &str, raw: &str, max_bytes: usize) -> Result<String, InvalidId> {
     let trimmed = raw.trim();
@@ -757,25 +656,74 @@ fn parse_bool_str(what: &str, raw: Option<&str>) -> Result<bool, InvalidId> {
     }
 }
 
-/// Resolves canonical key spelling (normalizing `runners.antigravity` -> `runners.agy`, etc.).
+/// Result of attempting to cycle a setting key in the Settings UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CycleAction {
+    /// Apply the next discrete value (`None` clears to `"auto"` / `"default"`).
+    Set(Option<String>),
+    /// This key is free-form (text, path, or number) and requires interactive text input.
+    NeedsTextInput,
+}
+
+fn validate_bounded<T>(what: &str, value: T, max: T, unit: &str) -> Result<(), InvalidId>
+where
+    T: Copy + Default + PartialOrd + std::fmt::Display,
+{
+    if value <= T::default() || value > max {
+        let suffix = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {unit}")
+        };
+        return Err(InvalidId {
+            what: what.into(),
+            reason: format!("must be in 1..={max}{suffix} (got {value})"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_bounded<T>(
+    what: &str,
+    raw: Option<&str>,
+    default: T,
+    max: T,
+    unit: &str,
+    expected: &str,
+) -> Result<T, InvalidId>
+where
+    T: Copy + Default + PartialOrd + std::fmt::Display + std::str::FromStr,
+{
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let parsed = s.parse::<T>().map_err(|_| InvalidId {
+                what: what.into(),
+                reason: expected.into(),
+            })?;
+            validate_bounded(what, parsed, max, unit)?;
+            Ok(parsed)
+        }
+        None => Ok(default),
+    }
+}
+
+/// Resolves canonical key spelling (normalizing `runners.antigravity` -> `runners.agy`,
+/// `harnesses.claudeagent.*` -> `harnesses.claude.*`, etc.).
 pub fn canonicalize_config_key(raw: &str) -> Result<&'static str, InvalidId> {
     let norm = raw.trim().to_ascii_lowercase();
-    let mapped = match norm.as_str() {
-        "runners.default" => "runners.default_runner".to_owned(),
-        "runners.antigravity" => "runners.agy".to_owned(),
-        "runners.claude-code" | "runners.claudeagent" => "runners.claude".to_owned(),
-        "runners.open-code" => "runners.opencode".to_owned(),
-        other => {
-            if let Some(rest) = other.strip_prefix("harnesses.antigravity.") {
-                format!("harnesses.agy.{rest}")
-            } else if let Some(rest) = other.strip_prefix("harnesses.claude-code.") {
-                format!("harnesses.claude.{rest}")
-            } else if let Some(rest) = other.strip_prefix("harnesses.open-code.") {
-                format!("harnesses.opencode.{rest}")
-            } else {
-                other.to_owned()
-            }
-        }
+    let mapped = if norm == "runners.default" {
+        "runners.default_runner".to_owned()
+    } else if let Some(slot_str) = norm.strip_prefix("runners.")
+        && let Some(slot) = HarnessProvider::parse_slot(slot_str)
+    {
+        format!("runners.{}", slot.slug())
+    } else if let Some(rest) = norm.strip_prefix("harnesses.")
+        && let Some((slot_str, field)) = rest.split_once('.')
+        && let Some(slot) = HarnessProvider::parse_slot(slot_str)
+    {
+        format!("harnesses.{}.{field}", slot.slug())
+    } else {
+        norm
     };
     SETTINGS_FIELDS
         .iter()
@@ -817,36 +765,24 @@ impl RexConfig {
         if let Some(ref p) = self.mail.couriers_dir {
             validate_config_path("mail.couriers_dir", p)?;
         }
-        if self.mail.reconnect_grace_ms == 0
-            || self.mail.reconnect_grace_ms > MAX_MAIL_RECONNECT_GRACE_MS
-        {
-            return Err(InvalidId {
-                what: "mail.reconnect_grace_ms".into(),
-                reason: format!(
-                    "must be in 1..={MAX_MAIL_RECONNECT_GRACE_MS} ms (got {})",
-                    self.mail.reconnect_grace_ms
-                ),
-            });
-        }
-        if self.mail.defer_backoff_ms == 0 || self.mail.defer_backoff_ms > MAX_MAIL_DEFER_BACKOFF_MS
-        {
-            return Err(InvalidId {
-                what: "mail.defer_backoff_ms".into(),
-                reason: format!(
-                    "must be in 1..={MAX_MAIL_DEFER_BACKOFF_MS} ms (got {})",
-                    self.mail.defer_backoff_ms
-                ),
-            });
-        }
-        if self.mail.max_defer_tries == 0 || self.mail.max_defer_tries > MAX_MAIL_MAX_DEFER_TRIES {
-            return Err(InvalidId {
-                what: "mail.max_defer_tries".into(),
-                reason: format!(
-                    "must be in 1..={MAX_MAIL_MAX_DEFER_TRIES} (got {})",
-                    self.mail.max_defer_tries
-                ),
-            });
-        }
+        validate_bounded(
+            "mail.reconnect_grace_ms",
+            self.mail.reconnect_grace_ms,
+            MAX_MAIL_RECONNECT_GRACE_MS,
+            "ms",
+        )?;
+        validate_bounded(
+            "mail.defer_backoff_ms",
+            self.mail.defer_backoff_ms,
+            MAX_MAIL_DEFER_BACKOFF_MS,
+            "ms",
+        )?;
+        validate_bounded(
+            "mail.max_defer_tries",
+            self.mail.max_defer_tries,
+            MAX_MAIL_MAX_DEFER_TRIES,
+            "",
+        )?;
         if let Some(ref cmd) = self.mail.toast_cmd {
             validate_printable("mail.toast_cmd", cmd, 1024)?;
         }
@@ -963,59 +899,34 @@ impl RexConfig {
                 };
             }
             "mail.reconnect_grace_ms" => {
-                self.mail.reconnect_grace_ms = match value.map(str::trim).filter(|s| !s.is_empty())
-                {
-                    Some(s) => {
-                        let ms = s.parse::<u64>().map_err(|_| InvalidId {
-                            what: canon.into(),
-                            reason: "expected positive integer milliseconds".into(),
-                        })?;
-                        if ms == 0 || ms > MAX_MAIL_RECONNECT_GRACE_MS {
-                            return Err(InvalidId {
-                                what: canon.into(),
-                                reason: format!("must be in 1..={MAX_MAIL_RECONNECT_GRACE_MS} ms"),
-                            });
-                        }
-                        ms
-                    }
-                    None => DEFAULT_MAIL_RECONNECT_GRACE_MS,
-                };
+                self.mail.reconnect_grace_ms = parse_bounded(
+                    canon,
+                    value,
+                    DEFAULT_MAIL_RECONNECT_GRACE_MS,
+                    MAX_MAIL_RECONNECT_GRACE_MS,
+                    "ms",
+                    "expected positive integer milliseconds",
+                )?;
             }
             "mail.defer_backoff_ms" => {
-                self.mail.defer_backoff_ms = match value.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(s) => {
-                        let ms = s.parse::<u64>().map_err(|_| InvalidId {
-                            what: canon.into(),
-                            reason: "expected positive integer milliseconds".into(),
-                        })?;
-                        if ms == 0 || ms > MAX_MAIL_DEFER_BACKOFF_MS {
-                            return Err(InvalidId {
-                                what: canon.into(),
-                                reason: format!("must be in 1..={MAX_MAIL_DEFER_BACKOFF_MS} ms"),
-                            });
-                        }
-                        ms
-                    }
-                    None => DEFAULT_MAIL_DEFER_BACKOFF_MS,
-                };
+                self.mail.defer_backoff_ms = parse_bounded(
+                    canon,
+                    value,
+                    DEFAULT_MAIL_DEFER_BACKOFF_MS,
+                    MAX_MAIL_DEFER_BACKOFF_MS,
+                    "ms",
+                    "expected positive integer milliseconds",
+                )?;
             }
             "mail.max_defer_tries" => {
-                self.mail.max_defer_tries = match value.map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(s) => {
-                        let n = s.parse::<u32>().map_err(|_| InvalidId {
-                            what: canon.into(),
-                            reason: "expected positive integer".into(),
-                        })?;
-                        if n == 0 || n > MAX_MAIL_MAX_DEFER_TRIES {
-                            return Err(InvalidId {
-                                what: canon.into(),
-                                reason: format!("must be in 1..={MAX_MAIL_MAX_DEFER_TRIES}"),
-                            });
-                        }
-                        n
-                    }
-                    None => DEFAULT_MAIL_MAX_DEFER_TRIES,
-                };
+                self.mail.max_defer_tries = parse_bounded(
+                    canon,
+                    value,
+                    DEFAULT_MAIL_MAX_DEFER_TRIES,
+                    MAX_MAIL_MAX_DEFER_TRIES,
+                    "",
+                    "expected positive integer",
+                )?;
             }
             "mail.toast_cmd" => {
                 self.mail.toast_cmd = match value.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1090,9 +1001,9 @@ impl RexConfig {
         Ok((canon, norm_val))
     }
 
-    /// Returns the next cycled value (`Some(...)` or `None` for `"auto"` / `"default"`)
-    /// when `key` is a discrete enum or boolean field, or `None` when `key` requires text input.
-    pub fn next_cycled_value(&self, key: &str) -> Result<Option<Option<String>>, InvalidId> {
+    /// Returns [`CycleAction::Set`] with the next discrete value when `key` is an enum or boolean
+    /// field, or [`CycleAction::NeedsTextInput`] when `key` requires free-form text input.
+    pub fn next_cycled_value(&self, key: &str) -> Result<CycleAction, InvalidId> {
         let canon = canonicalize_config_key(key)?;
         let spec = SETTINGS_FIELDS
             .iter()
@@ -1101,32 +1012,34 @@ impl RexConfig {
         let cur = self.get_key(canon)?;
         let next = match spec.kind {
             SettingFieldKind::RunnerRoute { allow_bb: true } => match cur.as_deref() {
-                None => Some(Some("bb".to_owned())),
-                Some("bb") => Some(Some("t3".to_owned())),
-                Some("t3") => Some(Some("native".to_owned())),
-                _ => Some(None),
+                None => CycleAction::Set(Some("bb".to_owned())),
+                Some("bb") => CycleAction::Set(Some("t3".to_owned())),
+                Some("t3") => CycleAction::Set(Some("native".to_owned())),
+                _ => CycleAction::Set(None),
             },
             SettingFieldKind::RunnerRoute { allow_bb: false } => match cur.as_deref() {
-                None => Some(Some("t3".to_owned())),
-                Some("t3") => Some(Some("native".to_owned())),
-                _ => Some(None),
+                None => CycleAction::Set(Some("t3".to_owned())),
+                Some("t3") => CycleAction::Set(Some("native".to_owned())),
+                _ => CycleAction::Set(None),
             },
             SettingFieldKind::Bool => match cur.as_deref() {
-                Some("true") => Some(Some("false".to_owned())),
-                _ => Some(Some("true".to_owned())),
+                Some("true") => CycleAction::Set(Some("false".to_owned())),
+                _ => CycleAction::Set(Some("true".to_owned())),
             },
             SettingFieldKind::Permission => match cur.as_deref() {
-                None => Some(Some("accept-edits".to_owned())),
-                Some("accept-edits") => Some(Some("auto".to_owned())),
-                Some("auto") => Some(Some("full".to_owned())),
-                _ => Some(None),
+                None => CycleAction::Set(Some("accept-edits".to_owned())),
+                Some("accept-edits") => CycleAction::Set(Some("auto".to_owned())),
+                Some("auto") => CycleAction::Set(Some("full".to_owned())),
+                _ => CycleAction::Set(None),
             },
             SettingFieldKind::Workspace => match cur.as_deref() {
-                None => Some(Some("project-default".to_owned())),
-                Some("project-default") => Some(Some("managed-worktree".to_owned())),
-                _ => Some(None),
+                None => CycleAction::Set(Some("project-default".to_owned())),
+                Some("project-default") => CycleAction::Set(Some("managed-worktree".to_owned())),
+                _ => CycleAction::Set(None),
             },
-            SettingFieldKind::Text | SettingFieldKind::Path | SettingFieldKind::Number => None,
+            SettingFieldKind::Text | SettingFieldKind::Path | SettingFieldKind::Number => {
+                CycleAction::NeedsTextInput
+            }
         };
         Ok(next)
     }
@@ -1295,5 +1208,23 @@ mod tests {
         assert_eq!(cfg.get_key("harnesses.claude.model").unwrap(), None);
         cfg.set_key("mail.reconnect_grace_ms", None).unwrap();
         assert_eq!(cfg.mail.reconnect_grace_ms, DEFAULT_MAIL_RECONNECT_GRACE_MS);
+
+        // Harness provider aliases work uniformly under both `runners.*` and `harnesses.*`.
+        assert_eq!(
+            canonicalize_config_key("harnesses.claudeagent.model").unwrap(),
+            "harnesses.claude.model"
+        );
+        assert_eq!(
+            canonicalize_config_key("harnesses.antigravity.workspace").unwrap(),
+            "harnesses.agy.workspace"
+        );
+        assert_eq!(
+            cfg.next_cycled_value("runners.agy").unwrap(),
+            CycleAction::Set(None)
+        );
+        assert_eq!(
+            cfg.next_cycled_value("harnesses.claude.model").unwrap(),
+            CycleAction::NeedsTextInput
+        );
     }
 }

@@ -1,26 +1,26 @@
 use crate::resources::{self, ResourceError};
 use crate::{McpServer, PROTOCOL_VERSION};
 use rex_wave_api::http_guard::{
-    is_json_content_type, is_loopback_host, is_loopback_origin, strip_bearer,
+    constant_time_eq, is_json_content_type, is_loopback_host, is_loopback_origin, strip_bearer,
 };
 use rex_wave_api::{ApiError, Client};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 64;
-
-const FORMAT_LINE: u8 = 0;
-const FORMAT_CONTENT_LENGTH: u8 = 1;
+const MAX_HTTP_CONNS: usize = 256;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -28,6 +28,26 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 const SERVER_ERROR: i64 = -32000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Line,
+    ContentLength,
+}
+
+pub(crate) enum OutMsg {
+    SetFraming(Framing),
+    Reply(Value, Framing),
+    Notification(Value),
+}
+
+enum RpcSession<'a> {
+    Stateless,
+    Streaming {
+        out_tx: &'a mpsc::UnboundedSender<OutMsg>,
+        subscriptions: &'a mut HashMap<String, AbortHandle>,
+    },
+}
 
 enum FrameInput {
     Json(Value),
@@ -47,6 +67,29 @@ enum ParsedRpc {
     Invalid(Value),
 }
 
+fn reap_in_flight(
+    done: Result<(Option<String>, tokio::task::Id), tokio::task::JoinError>,
+    in_flight_ids: &mut HashMap<String, AbortHandle>,
+    task_to_key: &mut HashMap<tokio::task::Id, String>,
+) {
+    let task_id = match done {
+        Ok((req_key, id)) => {
+            if let Some(key) = req_key
+                && in_flight_ids.get(&key).is_some_and(|h| h.id() == id)
+            {
+                in_flight_ids.remove(&key);
+            }
+            id
+        }
+        Err(join_err) => join_err.id(),
+    };
+    if let Some(key) = task_to_key.remove(&task_id)
+        && in_flight_ids.get(&key).is_some_and(|h| h.id() == task_id)
+    {
+        in_flight_ids.remove(&key);
+    }
+}
+
 pub(crate) async fn serve_stream<C, R, W>(
     server: Arc<McpServer<C>>,
     reader: R,
@@ -57,10 +100,8 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let frame_mode = Arc::new(AtomicU8::new(FORMAT_LINE));
-    let writer_mode = frame_mode.clone();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let (in_tx, mut in_rx) = mpsc::channel::<io::Result<(FrameInput, u8)>>(32);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let (in_tx, mut in_rx) = mpsc::channel::<io::Result<(FrameInput, Framing)>>(32);
 
     let reader_task = tokio::spawn(async move {
         let mut buf_reader = BufReader::new(reader);
@@ -81,41 +122,53 @@ where
     });
 
     let writer_task = tokio::spawn(async move {
+        let mut default_framing = Framing::Line;
         while let Some(msg) = out_rx.recv().await {
-            write_framed(&mut writer, &msg, writer_mode.load(Ordering::Relaxed)).await?;
+            match msg {
+                OutMsg::SetFraming(mode) => default_framing = mode,
+                OutMsg::Reply(val, mode) => {
+                    default_framing = mode;
+                    write_framed(&mut writer, &val, mode).await?;
+                }
+                OutMsg::Notification(val) => {
+                    write_framed(&mut writer, &val, default_framing).await?;
+                }
+            }
         }
         Ok::<(), io::Error>(())
     });
 
     let mut subscriptions: HashMap<String, AbortHandle> = HashMap::new();
     let mut in_flight_ids: HashMap<String, AbortHandle> = HashMap::new();
+    let mut task_to_key: HashMap<tokio::task::Id, String> = HashMap::new();
     let mut rpc_tasks: JoinSet<(Option<String>, tokio::task::Id)> = JoinSet::new();
 
     let read_res = loop {
         tokio::select! {
             biased;
             Some(done) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {
-                if let Ok((Some(req_key), task_id)) = done
-                    && in_flight_ids.get(&req_key).is_some_and(|h| h.id() == task_id)
-                {
-                    in_flight_ids.remove(&req_key);
-                }
+                reap_in_flight(done, &mut in_flight_ids, &mut task_to_key);
             }
             incoming = in_rx.recv() => {
                 match incoming {
                     Some(Ok((frame, mode))) => {
-                        frame_mode.store(mode, Ordering::Relaxed);
+                        let _ = out_tx.send(OutMsg::SetFraming(mode));
                         match frame {
                             FrameInput::ParseError(detail) => {
-                                let _ = out_tx.send(rpc_error(Value::Null, PARSE_ERROR, format!("parse error: {detail}")));
+                                let _ = out_tx.send(OutMsg::Reply(
+                                    rpc_error(Value::Null, PARSE_ERROR, format!("parse error: {detail}")),
+                                    mode,
+                                ));
                             }
                             FrameInput::Json(payload) => {
                                 dispatch_single_stream_msg(
                                     &server,
                                     payload,
+                                    mode,
                                     &out_tx,
                                     &mut subscriptions,
                                     &mut in_flight_ids,
+                                    &mut task_to_key,
                                     &mut rpc_tasks,
                                 )
                                 .await;
@@ -130,14 +183,15 @@ where
     };
 
     reader_task.abort();
-    while let Some(done) = rpc_tasks.join_next().await {
-        if let Ok((Some(req_key), task_id)) = done
-            && in_flight_ids
-                .get(&req_key)
-                .is_some_and(|h| h.id() == task_id)
-        {
-            in_flight_ids.remove(&req_key);
+    let _ = tokio::time::timeout(EOF_DRAIN_TIMEOUT, async {
+        while let Some(done) = rpc_tasks.join_next().await {
+            reap_in_flight(done, &mut in_flight_ids, &mut task_to_key);
         }
+    })
+    .await;
+    rpc_tasks.abort_all();
+    while let Some(done) = rpc_tasks.join_next().await {
+        reap_in_flight(done, &mut in_flight_ids, &mut task_to_key);
     }
     for (_, handle) in subscriptions {
         handle.abort();
@@ -157,13 +211,26 @@ pub(crate) async fn serve_http_listener<C>(
 where
     C: Client + Clone + 'static,
 {
+    let limit = Arc::new(Semaphore::new(MAX_HTTP_CONNS));
+    let mut conns: JoinSet<()> = JoinSet::new();
     loop {
-        let (stream, _) = listener.accept().await?;
-        let srv = server.clone();
-        tokio::spawn(async move {
-            let _ = handle_http_conn(srv, stream).await;
-        });
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                while conns.try_join_next().is_some() {}
+                let Ok(permit) = limit.clone().acquire_owned().await else {
+                    break;
+                };
+                let srv = server.clone();
+                conns.spawn(async move {
+                    let _permit = permit;
+                    let _ = handle_http_conn(srv, stream).await;
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
     }
+    Ok(())
 }
 
 async fn handle_http_conn<C>(server: Arc<McpServer<C>>, stream: TcpStream) -> io::Result<()>
@@ -173,66 +240,89 @@ where
     let (reader_half, mut writer_half) = stream.into_split();
     let mut reader = BufReader::new(reader_half);
 
-    let mut req_line = Vec::new();
-    let n = read_bounded_line(&mut reader, &mut req_line).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req_str = std::str::from_utf8(&req_line)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        .trim_end_matches(['\r', '\n']);
-    let mut parts = req_str.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-
-    let mut content_length: usize = 0;
-    let mut content_type: Option<String> = None;
-    let mut origin: Option<String> = None;
-    let mut host: Option<String> = None;
-    let mut authorization: Option<String> = None;
-    let mut saw_blank = false;
-
-    for _ in 0..MAX_HEADER_LINES {
-        let mut hdr = Vec::new();
-        let hn = read_bounded_line(&mut reader, &mut hdr).await?;
-        if hn == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated HTTP headers",
-            ));
+    let read_req = tokio::time::timeout(HTTP_READ_TIMEOUT, async {
+        let mut req_line = Vec::new();
+        let n = read_bounded_line(&mut reader, &mut req_line).await?;
+        if n == 0 {
+            return Ok(None);
         }
-        let line = std::str::from_utf8(&hdr)
+        let req_str = std::str::from_utf8(&req_line)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             .trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            saw_blank = true;
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let key = name.trim();
-            let value = val.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = value
-                    .parse::<usize>()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                if content_length > MAX_FRAME_BYTES {
-                    return write_http_response(
-                        &mut writer_half,
-                        "413 Payload Too Large",
-                        "text/plain",
-                        b"payload exceeds 16 MiB",
-                    )
-                    .await;
+        let method = req_str
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+
+        let mut content_length: usize = 0;
+        let mut content_type: Option<String> = None;
+        let mut origin: Option<String> = None;
+        let mut host: Option<String> = None;
+        let mut authorization: Option<String> = None;
+        let mut saw_blank = false;
+
+        for _ in 0..MAX_HEADER_LINES {
+            let mut hdr = Vec::new();
+            let hn = read_bounded_line(&mut reader, &mut hdr).await?;
+            if hn == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP headers",
+                ));
+            }
+            let line = std::str::from_utf8(&hdr)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                saw_blank = true;
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                let key = name.trim();
+                let value = val.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = value
+                        .parse::<usize>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                } else if key.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(value.to_owned());
+                } else if key.eq_ignore_ascii_case("origin") {
+                    origin = Some(value.to_owned());
+                } else if key.eq_ignore_ascii_case("host") {
+                    host = Some(value.to_owned());
+                } else if key.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(value.to_owned());
                 }
-            } else if key.eq_ignore_ascii_case("content-type") {
-                content_type = Some(value.to_owned());
-            } else if key.eq_ignore_ascii_case("origin") {
-                origin = Some(value.to_owned());
-            } else if key.eq_ignore_ascii_case("host") {
-                host = Some(value.to_owned());
-            } else if key.eq_ignore_ascii_case("authorization") {
-                authorization = Some(value.to_owned());
             }
         }
+        Ok(Some((
+            method,
+            content_length,
+            content_type,
+            origin,
+            host,
+            authorization,
+            saw_blank,
+        )))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP header read timed out"))??;
+
+    let Some((method, content_length, content_type, origin, host, authorization, saw_blank)) =
+        read_req
+    else {
+        return Ok(());
+    };
+
+    if content_length > MAX_FRAME_BYTES {
+        return write_http_response(
+            &mut writer_half,
+            "413 Payload Too Large",
+            "text/plain",
+            b"payload exceeds 16 MiB",
+        )
+        .await;
     }
     if !saw_blank {
         return write_http_response(
@@ -255,16 +345,26 @@ where
         )
         .await;
     }
-    if let Some(ref h) = host
-        && !is_loopback_host(h)
-    {
-        return write_http_response(
-            &mut writer_half,
-            "403 Forbidden",
-            "text/plain",
-            b"forbidden Host",
-        )
-        .await;
+    match host.as_deref() {
+        None => {
+            return write_http_response(
+                &mut writer_half,
+                "400 Bad Request",
+                "text/plain",
+                b"Host header required",
+            )
+            .await;
+        }
+        Some(h) if !is_loopback_host(h) => {
+            return write_http_response(
+                &mut writer_half,
+                "403 Forbidden",
+                "text/plain",
+                b"forbidden Host",
+            )
+            .await;
+        }
+        Some(_) => {}
     }
     if let Some(ref expected) = server.http_token {
         let ok = authorization
@@ -302,7 +402,9 @@ where
     }
 
     let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).await?;
+    tokio::time::timeout(HTTP_READ_TIMEOUT, reader.read_exact(&mut body))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP body read timed out"))??;
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -327,17 +429,6 @@ where
             write_http_response(&mut writer_half, "202 Accepted", "application/json", b"").await
         }
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 async fn write_http_response<W: AsyncWrite + Unpin>(
@@ -400,24 +491,27 @@ fn parse_rpc_message(msg: Value) -> ParsedRpc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_single_stream_msg<C>(
     server: &Arc<McpServer<C>>,
     msg: Value,
-    out_tx: &mpsc::UnboundedSender<Value>,
+    mode: Framing,
+    out_tx: &mpsc::UnboundedSender<OutMsg>,
     subscriptions: &mut HashMap<String, AbortHandle>,
     in_flight_ids: &mut HashMap<String, AbortHandle>,
+    task_to_key: &mut HashMap<tokio::task::Id, String>,
     rpc_tasks: &mut JoinSet<(Option<String>, tokio::task::Id)>,
 ) where
     C: Client + Clone + 'static,
 {
     let (id, method, params) = match parse_rpc_message(msg) {
         ParsedRpc::Invalid(err) => {
-            let _ = out_tx.send(err);
+            let _ = out_tx.send(OutMsg::Reply(err, mode));
             return;
         }
         ParsedRpc::Notification { method, params } => {
             if let Some(p) = &params {
-                handle_notification(&method, p, in_flight_ids);
+                handle_notification(&method, p, in_flight_ids, task_to_key);
             }
             return;
         }
@@ -430,21 +524,33 @@ async fn dispatch_single_stream_msg<C>(
         let srv = server.clone();
         let tx = out_tx.clone();
         let abort = rpc_tasks.spawn(async move {
-            let resp = execute_request_inline(&srv, id, &method, params, None).await;
-            let _ = tx.send(resp);
+            let resp =
+                execute_request_inline(&srv, id, &method, params, RpcSession::Stateless).await;
+            let _ = tx.send(OutMsg::Reply(resp, mode));
             (req_key, tokio::task::id())
         });
-        if let Some(key) = reg_key
-            && let Some(prev) = in_flight_ids.insert(key, abort)
-        {
-            prev.abort();
+        if let Some(key) = reg_key {
+            task_to_key.insert(abort.id(), key.clone());
+            if let Some(prev) = in_flight_ids.insert(key, abort) {
+                task_to_key.remove(&prev.id());
+                prev.abort();
+            }
         }
         return;
     }
 
-    let resp =
-        execute_request_inline(server, id, &method, params, Some((out_tx, subscriptions))).await;
-    let _ = out_tx.send(resp);
+    let resp = execute_request_inline(
+        server,
+        id,
+        &method,
+        params,
+        RpcSession::Streaming {
+            out_tx,
+            subscriptions,
+        },
+    )
+    .await;
+    let _ = out_tx.send(OutMsg::Reply(resp, mode));
 }
 
 async fn handle_stateless_payload<C>(server: &Arc<McpServer<C>>, payload: Value) -> Option<Value>
@@ -455,7 +561,7 @@ where
         ParsedRpc::Invalid(err) => Some(err),
         ParsedRpc::Notification { .. } => None,
         ParsedRpc::Request { id, method, params } => {
-            Some(execute_request_inline(server, id, &method, params, None).await)
+            Some(execute_request_inline(server, id, &method, params, RpcSession::Stateless).await)
         }
     }
 }
@@ -464,11 +570,13 @@ fn handle_notification(
     method: &str,
     params: &Value,
     in_flight_ids: &mut HashMap<String, AbortHandle>,
+    task_to_key: &mut HashMap<tokio::task::Id, String>,
 ) {
     if method == "notifications/cancelled"
         && let Some(key) = request_key_ref(params.get("requestId"))
         && let Some(handle) = in_flight_ids.remove(&key)
     {
+        task_to_key.remove(&handle.id());
         handle.abort();
     }
 }
@@ -478,10 +586,7 @@ async fn execute_request_inline<C>(
     id: Value,
     method: &str,
     params: Value,
-    mut sub_ctx: Option<(
-        &mpsc::UnboundedSender<Value>,
-        &mut HashMap<String, AbortHandle>,
-    )>,
+    mut session: RpcSession<'_>,
 ) -> Value
 where
     C: Client,
@@ -494,7 +599,7 @@ where
                 "capabilities": {
                     "tools": { "listChanged": false },
                     "resources": {
-                        "subscribe": sub_ctx.is_some(),
+                        "subscribe": matches!(session, RpcSession::Streaming { .. }),
                         "listChanged": false,
                     }
                 },
@@ -542,7 +647,11 @@ where
             }
         }
         "resources/subscribe" => {
-            let Some((out_tx, subscriptions)) = sub_ctx.as_mut() else {
+            let RpcSession::Streaming {
+                out_tx,
+                subscriptions,
+            } = &mut session
+            else {
                 return rpc_error(
                     id,
                     METHOD_NOT_FOUND,
@@ -570,7 +679,7 @@ where
             }
         }
         "resources/unsubscribe" => {
-            let Some((_, subscriptions)) = sub_ctx.as_mut() else {
+            let RpcSession::Streaming { subscriptions, .. } = &mut session else {
                 return rpc_error(
                     id,
                     METHOD_NOT_FOUND,
@@ -642,7 +751,7 @@ fn request_key_ref(id: Option<&Value>) -> Option<String> {
 
 async fn read_next_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-) -> io::Result<Option<(FrameInput, u8)>> {
+) -> io::Result<Option<(FrameInput, Framing)>> {
     let mut line_buf = Vec::new();
     loop {
         line_buf.clear();
@@ -699,14 +808,14 @@ async fn read_next_frame<R: AsyncBufRead + Unpin>(
                 Ok(v) => FrameInput::Json(v),
                 Err(e) => FrameInput::ParseError(e.to_string()),
             };
-            return Ok(Some((parsed, FORMAT_CONTENT_LENGTH)));
+            return Ok(Some((parsed, Framing::ContentLength)));
         }
 
         let parsed = match serde_json::from_str::<Value>(line) {
             Ok(v) => FrameInput::Json(v),
             Err(e) => FrameInput::ParseError(e.to_string()),
         };
-        return Ok(Some((parsed, FORMAT_LINE)));
+        return Ok(Some((parsed, Framing::Line)));
     }
 }
 
@@ -748,17 +857,20 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 async fn write_framed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &Value,
-    mode: u8,
+    mode: Framing,
 ) -> io::Result<()> {
     let bytes =
         serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if mode == FORMAT_CONTENT_LENGTH {
-        let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
-        writer.write_all(header.as_bytes()).await?;
-        writer.write_all(&bytes).await?;
-    } else {
-        writer.write_all(&bytes).await?;
-        writer.write_all(b"\n").await?;
+    match mode {
+        Framing::ContentLength => {
+            let header = format!("Content-Length: {}\r\n\r\n", bytes.len());
+            writer.write_all(header.as_bytes()).await?;
+            writer.write_all(&bytes).await?;
+        }
+        Framing::Line => {
+            writer.write_all(&bytes).await?;
+            writer.write_all(b"\n").await?;
+        }
     }
     writer.flush().await
 }
