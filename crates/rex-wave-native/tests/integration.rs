@@ -148,12 +148,10 @@ impl TestHarness {
             wave: wave_svc.clone(),
             board: Registry::<Board>::new(journal.clone(), hub.clone()),
             inbox: Registry::<Inbox>::new(journal.clone(), hub.clone()),
-            mail: Arc::new(MailBridge::with_hub(
-                sandbox,
-                journal.clone(),
-                mail_writer,
-                hub.clone(),
-            )),
+            mail: Arc::new(
+                MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+                    .unwrap(),
+            ),
             presence: Presence::new().registry(journal.clone(), hub.clone()),
             config: config_svc,
             read: Arc::new(ReadSide {

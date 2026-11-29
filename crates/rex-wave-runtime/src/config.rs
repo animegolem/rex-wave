@@ -76,7 +76,12 @@ impl Decider for ConfigDecider {
         state.config = event.config().clone();
     }
 
-    fn reply(state: &ConfigState, cmd: ConfigCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &ConfigState,
+        cmd: ConfigCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         let mk_snapshot = || ConfigSnapshot {
             head: state.head,
             config: state.config.clone(),

@@ -1216,7 +1216,12 @@ impl Decider for Waves {
         }
     }
 
-    fn reply(state: &WaveState, cmd: WaveCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &WaveState,
+        cmd: WaveCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             WaveCommand::WaveStart(c) => {
                 let room = state
@@ -2276,7 +2281,7 @@ mod tests {
                 event: Event::Wave(ev),
             });
         }
-        let reply = Waves::reply(state, cmd, &committed);
+        let reply = Waves::reply(state, cmd, &committed, &ctx);
         Ok((committed, reply))
     }
 
@@ -2881,7 +2886,7 @@ mod tests {
                             committed.push(env);
                         }
                         let st = g.wave_states.get(wave).unwrap();
-                        Ok(Waves::reply(st, wc, &committed))
+                        Ok(Waves::reply(st, wc, &committed, &ctx))
                     }
                     Routed::Room(rc) => match rc {
                         RoomCommand::RoomEnsure(c) => {

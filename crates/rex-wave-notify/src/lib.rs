@@ -2345,7 +2345,12 @@ impl Decider for Inbox {
         }
     }
 
-    fn reply(state: &InboxState, cmd: InboxCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &InboxState,
+        cmd: InboxCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             InboxCommand::InboxList(q) => {
                 let unread = state

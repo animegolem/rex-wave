@@ -143,7 +143,12 @@ pub trait Decider: Send + Sync + 'static {
     fn evolve(state: &mut Self::State, event: &Self::Event, meta: &EntryMeta);
     /// Build the reply from post-commit state and the committed envelopes
     /// (or the earlier ones, for an idempotent retry).
-    fn reply(state: &Self::State, cmd: Self::Cmd, committed: &[Envelope]) -> WireReply;
+    fn reply(
+        state: &Self::State,
+        cmd: Self::Cmd,
+        committed: &[Envelope],
+        ctx: &DecideCtx,
+    ) -> WireReply;
 
     fn wrap(event: Self::Event) -> Event;
     fn unwrap(event: &Event) -> Option<&Self::Event>;

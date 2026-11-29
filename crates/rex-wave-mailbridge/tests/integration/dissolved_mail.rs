@@ -62,7 +62,7 @@ async fn planted_crash_before_export_recovers_on_startup_reconcile() {
     let (sent_sha, sent_path) = {
         let journal = Journal::open(&journal_path).expect("open journal");
         let writer = journal.claim(StreamId::Mail).expect("claim mail");
-        let bridge = MailBridge::new(sandbox.clone(), journal, writer);
+        let bridge = MailBridge::open(sandbox.clone(), journal, writer).expect("open mail bridge");
         bridge.set_export_enabled(false);
 
         let WireReply::MailSend(sent) = bridge
@@ -139,7 +139,7 @@ async fn planted_crash_before_export_recovers_on_startup_reconcile() {
     // 2. Restart fresh MailBridge over the same journal.sqlite3 and run startup reconcile!
     let journal2 = Journal::open(&journal_path).expect("reopen journal");
     let writer2 = journal2.claim(StreamId::Mail).expect("claim mail 2");
-    let bridge2 = MailBridge::new(sandbox.clone(), journal2, writer2);
+    let bridge2 = MailBridge::open(sandbox.clone(), journal2, writer2).expect("open mail bridge");
     let report = bridge2.reconcile().await.expect("startup reconcile");
 
     assert_eq!(report.blobs_exported, 1);
@@ -186,7 +186,8 @@ async fn dissolved_mail_projects_1to1_dms_to_sidebar_multi_seat_channels_and_fts
     let presence_svc = Presence::default().registry(journal.clone(), hub.clone());
     let mail_writer = journal.claim(StreamId::Mail).expect("claim mail");
     let mail_svc = Arc::new(
-        MailBridge::with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+        MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone()),
     );
     let router = Arc::new(Router {
@@ -547,7 +548,8 @@ async fn drop_folder_emacs_lock_symlink_post_ack_edit_herald_and_lossless_rebuil
     let room_svc = Registry::<Rooms>::new(journal.clone(), hub.clone());
     let mail_writer = journal.claim(StreamId::Mail).expect("claim mail");
     let mail_svc = Arc::new(
-        MailBridge::with_hub(sandbox.clone(), journal.clone(), mail_writer, hub.clone())
+        MailBridge::open_with_hub(sandbox.clone(), journal.clone(), mail_writer, hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone())
             .with_drop_dir(Some(drop_dir.clone())),
     );

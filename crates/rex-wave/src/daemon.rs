@@ -11,7 +11,7 @@ use crate::config_file::{TomlConfigHook, daemon_config_file_path, reconcile_star
 use crate::http::{HttpConfig, bind_http, serve_http_listener};
 use rex_wave_acp::{AcpBridge, AcpConfig, AcpFeed, AcpHost};
 use rex_wave_api::config::RunnerRoute;
-use rex_wave_api::presence::{BindingStatus, PresenceList, PresenceUnbind, TransportEndpoint};
+use rex_wave_api::presence::{PresenceList, PresenceUnbind, TransportEndpoint};
 use rex_wave_api::wave::{Observation, WaveEvent};
 use rex_wave_api::*;
 use rex_wave_bb::{BbBridge, BbHost, BridgeConfig};
@@ -444,10 +444,7 @@ async fn unbind_uds_sessions(monitor: &LocalClient, scope: UdsUnbindScope<'_>) {
     };
     for seat_view in snap.seats {
         for binding in seat_view.bindings {
-            if !matches!(
-                binding.status,
-                BindingStatus::PendingCanary | BindingStatus::Live | BindingStatus::TransportDown
-            ) {
+            if !binding.status.is_active() {
                 continue;
             }
             let TransportEndpoint::UdsSession { conn_id, .. } = binding.endpoint else {

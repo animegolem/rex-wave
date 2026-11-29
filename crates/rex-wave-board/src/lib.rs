@@ -134,7 +134,12 @@ impl Decider for Board {
         state.inner.evolve(event);
     }
 
-    fn reply(state: &BoardActorState, cmd: BoardCommand, committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &BoardActorState,
+        cmd: BoardCommand,
+        committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             BoardCommand::BoardEnsure(c) => WireReply::BoardEnsure(BoardInfo {
                 board: c.board,

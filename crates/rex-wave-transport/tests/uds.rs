@@ -91,7 +91,12 @@ impl Decider for ToyRooms {
         state.head = meta.seq;
     }
 
-    fn reply(_: &ToyState, cmd: RoomCommand, committed: &[Envelope]) -> WireReply {
+    fn reply(
+        _: &ToyState,
+        cmd: RoomCommand,
+        committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             RoomCommand::RoomPost(_) => {
                 let last = committed.last().unwrap();

@@ -437,12 +437,15 @@ async fn promote_banks_before_announce_enforces_box_monotone_confines_symlinks_a
     let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
-    let mail_service = Arc::new(MailBridge::with_hub(
-        sandbox.clone(),
-        journal.clone(),
-        journal.claim(StreamId::Mail).unwrap(),
-        hub.clone(),
-    ));
+    let mail_service = Arc::new(
+        MailBridge::open_with_hub(
+            sandbox.clone(),
+            journal.clone(),
+            journal.claim(StreamId::Mail).unwrap(),
+            hub.clone(),
+        )
+        .unwrap(),
+    );
     let router = Arc::new(Router {
         room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
         mail: mail_service.clone(),
@@ -708,6 +711,8 @@ async fn promote_banks_before_announce_enforces_box_monotone_confines_symlinks_a
     let reprojected = project(&sandbox, &on_disk_path, &on_disk_bytes).unwrap();
     assert_eq!(reprojected.state, "acked");
 
+    mail_service.reconcile().await.unwrap();
+
     let drop_dir = sandbox.path().join("to-alice");
     fs::create_dir_all(&drop_dir).unwrap();
     fs::write(
@@ -715,11 +720,11 @@ async fn promote_banks_before_announce_enforces_box_monotone_confines_symlinks_a
         b"---\nfrom: tessa\nto: alice\nsubject: External drop\ntopic: external\nround: 1\n---\n\nbody\n",
     )
     .unwrap();
-    assert_eq!(mail_service.rescan().await.unwrap(), 1);
+    assert_eq!(mail_service.reconcile().await.unwrap().files_ingested, 1);
     assert_eq!(
-        mail_service.rescan().await.unwrap(),
+        mail_service.reconcile().await.unwrap().files_ingested,
         0,
-        "rescan deduplicates already-projected letters"
+        "reconcile deduplicates already-ingested letters"
     );
 }
 
@@ -727,22 +732,26 @@ async fn promote_banks_before_announce_enforces_box_monotone_confines_symlinks_a
 async fn wake_bell_deduplicates_schedule_mark_hardens_http_and_delivers_seat_dm() {
     let (_compat_guard, compat_sandbox) = TempSandbox::marked();
     let compat_journal = Journal::in_memory().unwrap();
-    let _compat = MailBridge::new(
+    let _compat = MailBridge::open(
         compat_sandbox,
         compat_journal.clone(),
         compat_journal.claim(StreamId::Mail).unwrap(),
-    );
+    )
+    .unwrap();
 
     let (_guard, sandbox) = TempSandbox::marked();
     let journal = Journal::open(&sandbox.path().join("bell.sqlite3")).unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
-    let mail_service = Arc::new(MailBridge::with_hub(
-        sandbox.clone(),
-        journal.clone(),
-        journal.claim(StreamId::Mail).unwrap(),
-        hub.clone(),
-    ));
+    let mail_service = Arc::new(
+        MailBridge::open_with_hub(
+            sandbox.clone(),
+            journal.clone(),
+            journal.claim(StreamId::Mail).unwrap(),
+            hub.clone(),
+        )
+        .unwrap(),
+    );
     let router = Arc::new(Router {
         room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
         mail: mail_service,
@@ -921,12 +930,15 @@ async fn promote_refuses_letters_exceeding_read_limit_and_ack_propagates_ledger_
     let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
-    let mail_service = Arc::new(MailBridge::with_hub(
-        sandbox.clone(),
-        journal.clone(),
-        journal.claim(StreamId::Mail).unwrap(),
-        hub.clone(),
-    ));
+    let mail_service = Arc::new(
+        MailBridge::open_with_hub(
+            sandbox.clone(),
+            journal.clone(),
+            journal.claim(StreamId::Mail).unwrap(),
+            hub.clone(),
+        )
+        .unwrap(),
+    );
     let router = Arc::new(Router {
         room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
         mail: mail_service,

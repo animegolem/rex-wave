@@ -117,7 +117,7 @@ fn apply_presence_with_probe<F: Fn(u32, &str) -> bool>(
             event: Event::Presence(ev),
         });
     }
-    Ok(Presence::reply(state, cmd, &committed))
+    Ok(Presence::reply(state, cmd, &committed, &ctx))
 }
 
 fn claude_endpoint(
@@ -1666,12 +1666,15 @@ fn gate1_case_10_bank_before_ring() {
             let mail_writer = journal.claim(StreamId::Mail).unwrap();
             let router = Arc::new(Router {
                 room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
-                mail: Arc::new(MailBridge::with_hub(
-                    sandbox.clone(),
-                    journal.clone(),
-                    mail_writer,
-                    hub.clone(),
-                )),
+                mail: Arc::new(
+                    MailBridge::open_with_hub(
+                        sandbox.clone(),
+                        journal.clone(),
+                        mail_writer,
+                        hub.clone(),
+                    )
+                    .unwrap(),
+                ),
                 presence: Registry::<Presence>::new(journal.clone(), hub.clone()),
                 ..Router::unavailable_with(Arc::new(ReadSide {
                     journal,

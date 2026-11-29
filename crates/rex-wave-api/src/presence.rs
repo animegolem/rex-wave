@@ -337,7 +337,7 @@ pub enum TransportKind {
 }
 
 /// How one live seat incarnation can be reached.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum TransportEndpoint {
     UdsSession {
@@ -425,6 +425,13 @@ pub enum BindingStatus {
     Unbound,
 }
 
+impl BindingStatus {
+    /// Returns `true` when the binding has not been unbound or expired.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::PendingCanary | Self::Live | Self::TransportDown)
+    }
+}
+
 /// Ephemeral session binding attached to a durable [`SeatRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SeatBinding {
@@ -445,6 +452,31 @@ pub struct SeatBinding {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub canary_verified: bool,
     pub status: BindingStatus,
+}
+
+impl SeatBinding {
+    /// Returns `true` when the binding is currently `Live`, its lease has not
+    /// elapsed by `now`, and its transport kind is not marked down.
+    pub fn is_live_at(
+        &self,
+        now: UnixMs,
+        down_transports: &std::collections::BTreeSet<TransportKind>,
+    ) -> bool {
+        self.status == BindingStatus::Live
+            && self.expires_at.is_none_or(|exp| exp > now)
+            && !down_transports.contains(&self.endpoint.kind())
+    }
+
+    /// Returns a copy with any secret `canary_token` stripped for external replies.
+    pub fn redacted(&self) -> Self {
+        self.clone().into_redacted()
+    }
+
+    /// Strips any secret `canary_token` in place before returning on a reply.
+    pub fn into_redacted(mut self) -> Self {
+        self.canary_token = None;
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

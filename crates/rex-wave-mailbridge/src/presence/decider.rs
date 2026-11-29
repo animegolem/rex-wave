@@ -1,1158 +1,35 @@
-//! `Family::Presence` decider (`StreamId::Presence`), explicit opt-in Claude
-//! session hook parser, safe `ps`-backed process liveness verification,
-//! `in_reply_to` incarnation affinity, and sender-first delivery notices.
+//! Pure `StreamId::Presence` state machine (`Presence`, `PresenceState`) and
+//! async `PresenceService` boundary that runs OS process liveness probes off-thread
+//! via `spawn_blocking` so `Decider::decide` stays 100% pure and deterministic.
 
+use super::proc_probe::{is_process_alive, proc_start_matches, validate_claude_kind_and_fork};
+use super::{
+    DEFAULT_LEASE_TTL_MS, DEFAULT_MACHINE_ID, invalid, mint_canary_token, sanitize_machine_id,
+    validate_machine_id,
+};
+use rex_wave_api::http_guard::constant_time_eq;
 use rex_wave_api::presence::*;
 use rex_wave_api::*;
-use rex_wave_runtime::{DecideCtx, Decider, EntryMeta};
+use rex_wave_runtime::{BoxFut, DecideCtx, Decider, EntryMeta, Registry, Service};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Default lease TTL (10 minutes) for `ProcessAndLease` and `LeaseOnly` bindings
-/// when `PresenceBind.ttl_ms` or `PresenceHeartbeat.ttl_ms` is omitted.
-pub const DEFAULT_LEASE_TTL_MS: u64 = 600_000;
-
-/// Fallback machine identifier used when neither `REX_WAVE_MACHINE_ID` nor the
-/// host name resolves to a non-empty valid identifier.
-pub const DEFAULT_MACHINE_ID: &str = "local";
-
-/// Threshold distinguishing real Unix-epoch timestamps from synthetic unit-test clocks.
-const REAL_EPOCH_FLOOR_MS: u64 = 1_500_000_000_000;
-
-/// Sanitizes an arbitrary host or env string into a bounded machine identifier
-/// (`1..=64` ASCII `[A-Za-z0-9._-]`).
-pub fn sanitize_machine_id(raw: &str) -> Option<String> {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            out.push(ch);
-            if out.len() >= 64 {
-                break;
-            }
-        }
-    }
-    let trimmed = out.trim_matches(|c| c == '.' || c == '-');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+/// Records when a seat lost its last live binding and whether that drop came
+/// from a reconnectable transport (`SocketLifetime`, UDS, BB, or T3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropRecord {
+    pub at: UnixMs,
+    pub reconnectable: bool,
 }
 
-/// Resolves the local machine identifier (`REX_WAVE_MACHINE_ID`, then `HOSTNAME`,
-/// then `hostname -s`, falling back to [`DEFAULT_MACHINE_ID`]).
-pub fn default_machine_id() -> String {
-    if let Ok(env_id) = std::env::var("REX_WAVE_MACHINE_ID")
-        && let Some(clean) = sanitize_machine_id(&env_id)
-    {
-        return clean;
-    }
-    if let Ok(env_host) = std::env::var("HOSTNAME")
-        && let Some(clean) = sanitize_machine_id(&env_host)
-    {
-        return clean;
-    }
-    if let Ok(out) = Command::new("hostname").arg("-s").output()
-        && out.status.success()
-        && let Ok(text) = String::from_utf8(out.stdout)
-        && let Some(clean) = sanitize_machine_id(&text)
-    {
-        return clean;
-    }
-    DEFAULT_MACHINE_ID.to_owned()
-}
-
-fn validate_machine_id(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(invalid(
-            "machine_id",
-            "must be 1..=64 printable non-whitespace characters",
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn mint_canary_token() -> Result<String, ApiError> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| ApiError::Internal(format!("mint canary token: {e}")))?;
-    let mut out = String::with_capacity(4 + 32);
-    out.push_str("rwc_");
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    Ok(out)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Collapses ASCII whitespace runs so single-digit day padding (`Nov  6` vs
-/// `Nov 6`) compares identically across `ps` and Claude session files.
-pub fn normalize_proc_start(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub fn proc_start_matches(expected: &str, actual: &str) -> bool {
-    let e = normalize_proc_start(expected);
-    let a = normalize_proc_start(actual);
-    !e.is_empty() && e == a
-}
-
-fn try_query_process_start_with_bin(bin: &str, pid: u32) -> std::io::Result<Option<String>> {
-    if pid == 0 {
-        return Ok(None);
-    }
-    let output = Command::new(bin)
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
-        .env("TZ", "UTC")
-        .env("LC_ALL", "C")
-        .output()?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let Ok(text) = String::from_utf8(output.stdout) else {
-        return Ok(None);
-    };
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-    Ok(line.map(str::to_owned))
-}
-
-/// Queries the OS process start time in UTC (`TZ=UTC LC_ALL=C ps -p <pid> -o lstart=`)
-/// without `unsafe`, distinguishing probe execution failure (`Err`) from a dead
-/// process (`Ok(None)`).
-pub fn try_query_process_start(pid: u32) -> std::io::Result<Option<String>> {
-    try_query_process_start_with_bin("ps", pid)
-}
-
-/// Queries the OS process start time in UTC (`TZ=UTC LC_ALL=C ps -p <pid> -o lstart=`)
-/// without `unsafe`, matching Claude Code's UTC `procStart` field verbatim.
-pub fn query_process_start(pid: u32) -> Option<String> {
-    try_query_process_start(pid).ok().flatten()
-}
-
-fn is_process_alive_with_bin(bin: &str, pid: u32, expected_proc_start: &str) -> bool {
-    if pid == 0 || expected_proc_start.trim().is_empty() {
-        return false;
-    }
-    match try_query_process_start_with_bin(bin, pid) {
-        Ok(Some(actual)) => proc_start_matches(expected_proc_start, &actual),
-        Ok(None) => false,
-        Err(_) => true,
-    }
-}
-
-/// Returns `true` when `pid` is currently running and its UTC `lstart` matches
-/// `expected_proc_start`. Fails closed (`true`) if `ps` itself cannot execute so
-/// a live session is never silently superseded on probe failure.
-pub fn is_process_alive(pid: u32, expected_proc_start: &str) -> bool {
-    is_process_alive_with_bin("ps", pid, expected_proc_start)
-}
-
-fn probe_process_alive(pid: u32, expected_proc_start: &str) -> bool {
-    if let Ok(handle) = tokio::runtime::Handle::try_current()
-        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    {
-        tokio::task::block_in_place(|| is_process_alive(pid, expected_proc_start))
-    } else {
-        is_process_alive(pid, expected_proc_start)
-    }
-}
-
-/// Returns the current process's UTC `lstart`, useful for hooks and tests.
-pub fn current_process_start() -> Option<String> {
-    query_process_start(std::process::id())
-}
-
-/// Parsed `~/.claude/sessions/<pid>.json` payload loaded explicitly on opt-in
-/// hook invocation (never scanned passively).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaudeSessionFile {
-    pub pid: u32,
-    pub proc_start: String,
-    pub started_at_ms: u64,
-    pub session_id: String,
-    pub messaging_socket: PathBuf,
-    pub kind: String,
-    pub name: Option<String>,
-    pub name_source: Option<String>,
-    pub former_names: Vec<String>,
-    pub cwd: Option<PathBuf>,
-    pub status: Option<String>,
-}
-
-fn invalid(what: &str, reason: impl Into<String>) -> ApiError {
-    ApiError::Invalid(InvalidId {
-        what: what.into(),
-        reason: reason.into(),
-    })
-}
-
-fn json_str<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    keys: &[&str],
-) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-/// Parses one Claude Code session JSON document into [`ClaudeSessionFile`].
-pub fn parse_claude_session_json(raw: &str) -> Result<ClaudeSessionFile, ApiError> {
-    let value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| invalid("claude_session", format!("invalid JSON: {e}")))?;
-    let obj = value
-        .as_object()
-        .ok_or_else(|| invalid("claude_session", "session file must be a JSON object"))?;
-
-    let pid_u64 = obj
-        .get("pid")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| invalid("claude_session.pid", "missing integer pid"))?;
-    let pid = u32::try_from(pid_u64)
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| invalid("claude_session.pid", "pid must be a positive u32"))?;
-
-    let proc_start = json_str(obj, &["procStart", "proc_start"])
-        .ok_or_else(|| invalid("claude_session.procStart", "missing procStart"))?
-        .to_owned();
-
-    let started_at_ms = obj
-        .get("startedAt")
-        .or_else(|| obj.get("started_at_ms"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-
-    let session_id = json_str(obj, &["sessionId", "session_id"])
-        .ok_or_else(|| invalid("claude_session.sessionId", "missing sessionId"))?
-        .to_owned();
-
-    let messaging_socket = json_str(obj, &["messagingSocketPath", "messaging_socket"])
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            invalid(
-                "claude_session.messagingSocketPath",
-                "missing messagingSocketPath",
-            )
-        })?;
-
-    let kind = json_str(obj, &["kind"])
-        .ok_or_else(|| invalid("claude_session.kind", "missing session kind"))?
-        .to_owned();
-
-    let name = json_str(obj, &["name", "display_name"]).map(str::to_owned);
-    let name_source = json_str(obj, &["nameSource", "name_source"]).map(str::to_owned);
-    let former_names = obj
-        .get("formerNames")
-        .or_else(|| obj.get("former_names"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let cwd = json_str(obj, &["cwd"]).map(PathBuf::from);
-    let status = json_str(obj, &["status"]).map(str::to_owned);
-
-    Ok(ClaudeSessionFile {
-        pid,
-        proc_start,
-        started_at_ms,
-        session_id,
-        messaging_socket,
-        kind,
-        name,
-        name_source,
-        former_names,
-        cwd,
-        status,
-    })
-}
-
-/// Reads and parses `<sessions_dir>/<pid>.json` for an explicit hook call.
-/// Never scans the directory.
-pub fn load_claude_session_file_from(
-    sessions_dir: &Path,
-    pid: u32,
-) -> Result<ClaudeSessionFile, ApiError> {
-    if pid == 0 {
-        return Err(invalid("pid", "pid must be positive"));
-    }
-    let path = sessions_dir.join(format!("{pid}.json"));
-    let raw = read_text_nofollow(
-        &path,
-        MAX_SESSION_FILE_BYTES,
-        "claude_session",
-        "session file",
-    )?
-    .ok_or_else(|| ApiError::NotFound {
-        what: format!("claude session file {}", path.display()),
-    })?;
-    let parsed = parse_claude_session_json(&raw)?;
-    if parsed.pid != pid {
-        return Err(invalid(
-            "claude_session.pid",
-            format!("file {pid}.json declared mismatched pid {}", parsed.pid),
-        ));
-    }
-    Ok(parsed)
-}
-
-/// Reads and parses `$HOME/.claude/sessions/<pid>.json` on explicit
-/// `--from-claude-session` hook invocation. Never scans `~/.claude/sessions/`.
-pub fn load_claude_session_file(pid: u32) -> Result<ClaudeSessionFile, ApiError> {
-    let home = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| invalid("HOME", "HOME is not set"))?;
-    load_claude_session_file_from(&home.join(".claude").join("sessions"), pid)
-}
-
-impl ClaudeSessionFile {
-    /// Enforces Claude session binding guardrails:
-    /// `kind` must be `"interactive"` or `"bg"`, and `⑂` forks are rejected
-    /// unless `allow_fork` is explicitly set.
-    pub fn validate_for_bind(&self, allow_fork: bool) -> Result<(), ApiError> {
-        if !TransportEndpoint::is_allowed_claude_kind(&self.kind) {
-            return Err(invalid(
-                "claude_session.kind",
-                format!(
-                    "session kind '{}' is not allowed (only 'interactive' and 'bg' may bind)",
-                    self.kind
-                ),
-            ));
-        }
-        if !allow_fork
-            && self
-                .name
-                .as_deref()
-                .is_some_and(TransportEndpoint::is_fork_display_name)
-        {
-            return Err(invalid(
-                "claude_session.display_name",
-                "fork session ('⑂') is refused unless allow_fork is explicitly set",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Converts a validated session file into a [`TransportEndpoint::ClaudeSession`].
-    pub fn into_endpoint(&self, allow_fork: bool) -> Result<TransportEndpoint, ApiError> {
-        self.validate_for_bind(allow_fork)?;
-        Ok(TransportEndpoint::ClaudeSession {
-            pid: self.pid,
-            proc_start: self.proc_start.clone(),
-            started_at_ms: self.started_at_ms,
-            session_id: self.session_id.clone(),
-            messaging_socket: self.messaging_socket.clone(),
-            kind: self.kind.clone(),
-            name_source: self.name_source.clone(),
-            display_name: self.name.clone(),
-        })
-    }
-
-    /// Returns `true` when the harness derived the session's display name
-    /// (`nameSource == "derived"`). Seat identity is always passed explicitly to
-    /// [`Self::into_bind_command`] and is never derived from a session display name.
-    pub fn is_derived_name(&self) -> bool {
-        TransportEndpoint::is_derived_name_source(self.name_source.as_deref())
-    }
-
-    /// Builds a [`PresenceBind`] command for an explicitly supplied `seat`.
-    pub fn into_bind_command(
-        &self,
-        seat: SeatName,
-        lane: Option<String>,
-        ttl_ms: Option<u64>,
-        takeover: bool,
-        allow_fork: bool,
-    ) -> Result<PresenceBind, ApiError> {
-        let endpoint = self.into_endpoint(allow_fork)?;
-        Ok(PresenceBind {
-            seat,
-            incarnation_id: None,
-            machine_id: None,
-            lane,
-            endpoint,
-            liveness: LivenessMode::ProcessAndLease,
-            ttl_ms,
-            takeover,
-            allow_fork,
-            require_canary: false,
-            mail_horizon_at: None,
-            idem: None,
-        })
-    }
-}
-
-/// Largest `house.json` the loader accepts. A house profile is a handful of
-/// names; anything bigger is a mistake, not a configuration.
-pub const HOUSE_PROFILE_MAX_BYTES: u64 = 64 * 1024;
-
-/// Resolves the optional house profile path:
-/// `$XDG_CONFIG_HOME/rex-wave/house.json` when `XDG_CONFIG_HOME` is absolute,
-/// otherwise `$HOME/.config/rex-wave/house.json`. Relative `XDG_CONFIG_HOME`
-/// values are ignored per the XDG base directory spec.
-pub fn house_profile_path_from(
-    xdg_config_home: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let base = xdg_config_home
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            home.filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("rex-wave").join("house.json"))
-}
-
-/// Reads one house profile file. `NotFound` yields [`HouseProfile::default`];
-/// a symlink, non-regular file, oversized file, malformed JSON, unknown field,
-/// invalid seat name, or out-of-bounds list fails closed.
-pub fn load_house_profile_from(path: &Path) -> Result<HouseProfile, ApiError> {
-    let Some(raw) = read_text_nofollow(
-        path,
-        HOUSE_PROFILE_MAX_BYTES,
-        "house_profile",
-        "house profile",
-    )?
-    else {
-        return Ok(HouseProfile::default());
-    };
-    let house: HouseProfile = serde_json::from_str(&raw)
-        .map_err(|e| invalid("house_profile", format!("{}: {e}", path.display())))?;
-    house
-        .validate()
-        .map_err(|e| invalid("house_profile", format!("{}: {e}", path.display())))?;
-    Ok(house)
-}
-
-/// Loads the optional house profile from the environment-resolved path (see
-/// [`house_profile_path_from`]). With no resolvable path or no file, returns
-/// [`HouseProfile::default`].
-pub fn load_house_profile() -> Result<HouseProfile, ApiError> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME");
-    let home = std::env::var_os("HOME");
-    match house_profile_path_from(xdg.as_deref(), home.as_deref()) {
-        Some(path) => load_house_profile_from(&path),
-        None => Ok(HouseProfile::default()),
-    }
-}
-
-/// Output of [`seed_records_from_interchange`]: durable [`PresenceClaim`]s ready
-/// to apply (or preview under `--dry-run`) before seats run live `presence bind`.
-#[derive(Clone, Debug)]
-pub struct SeedInterchangePlan {
-    pub claims: Vec<PresenceClaim>,
-    pub sources_read: Vec<PathBuf>,
-    pub skipped_targets: Vec<String>,
-}
-
-impl SeedInterchangePlan {
-    pub fn to_json_value(&self) -> serde_json::Value {
-        serde_json::json!({
-            "sources_read": self
-                .sources_read
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            "skipped_targets": self.skipped_targets,
-            "seat_count": self.claims.len(),
-            "claims": self.claims,
-        })
-    }
-}
-
-/// The largest Claude session file read.
-const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
-/// The largest interchange seed file read.
-const MAX_SEED_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Read a UTF-8 regular file of at most `max_bytes` through an `O_NOFOLLOW`
-/// handle. Missing is `None`; a symlink or non-regular file is `Denied`; an
-/// oversized or non-UTF-8 file is invalid `what`.
-fn read_text_nofollow(
-    path: &Path,
-    max_bytes: u64,
-    what: &str,
-    label: &str,
-) -> Result<Option<String>, ApiError> {
-    match rex_wave_fs::read_regular_string(path, max_bytes) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(ApiError::Denied {
-            principal: "presence".into(),
-            action: format!("read non-regular {label} {}", path.display()),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(invalid(what, e.to_string())),
-        Err(e) => Err(ApiError::Internal(format!("read {}: {e}", path.display()))),
-    }
-}
-
-fn read_regular_text_if_present(path: &Path) -> Result<Option<String>, ApiError> {
-    read_text_nofollow(path, MAX_SEED_FILE_BYTES, "seed_file", "seed file")
-}
-
-fn read_regular_json_if_present(path: &Path) -> Result<Option<serde_json::Value>, ApiError> {
-    let Some(raw) = read_regular_text_if_present(path)? else {
-        return Ok(None);
-    };
-    let val = serde_json::from_str(&raw).map_err(|e| {
-        invalid(
-            "seed_json",
-            format!("{}: invalid JSON: {e}", path.display()),
-        )
-    })?;
-    Ok(Some(val))
-}
-
-fn resolve_local_or_parent(canon_dir: &Path, rel: &str) -> Option<PathBuf> {
-    let local = canon_dir.join(rel);
-    if rex_wave_fs::entry_exists(&local) {
-        Some(local)
-    } else {
-        canon_dir
-            .parent()
-            .map(|p| p.join(rel))
-            .filter(|p| rex_wave_fs::entry_exists(p))
-    }
-}
-
-fn parse_seat_slug(raw: &str) -> Option<SeatName> {
-    let norm = raw.trim().trim_start_matches('@').to_ascii_lowercase();
-    if norm.is_empty() {
-        return None;
-    }
-    SeatName::parse(norm).ok()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn register_seed_seat<'a>(
-    house: &HouseProfile,
-    raw_name: &str,
-    machine_checked: bool,
-    canonical_fold: &BTreeMap<String, SeatName>,
-    skipped_targets: &mut BTreeSet<String>,
-    machine_checked_seats: &mut BTreeSet<SeatName>,
-    seat_aliases: &'a mut BTreeMap<SeatName, BTreeSet<SeatName>>,
-) -> Option<(SeatName, &'a mut BTreeSet<SeatName>)> {
-    if house.is_operator_seat(raw_name) || is_non_seat_target(raw_name) {
-        skipped_targets.insert(raw_name.trim().to_ascii_lowercase());
-        return None;
-    }
-    let raw_slug = parse_seat_slug(raw_name)?;
-    let canon = canonical_fold
-        .get(raw_slug.as_str())
-        .cloned()
-        .unwrap_or_else(|| raw_slug.clone());
-    if machine_checked {
-        machine_checked_seats.insert(canon.clone());
-    }
-    let set = seat_aliases.entry(canon.clone()).or_default();
-    if raw_slug != canon {
-        set.insert(raw_slug);
-    }
-    Some((canon, set))
-}
-
-/// Pure read-only helper that derives durable [`PresenceClaim`]s with aliases
-/// and provenance from an interchange directory's `postmaster/state/roster.json`,
-/// `.watchers/mailwatch-routes.json`, `tooling/t3-doorbell/targets.json`,
-/// `state/bb-knock-routes.tsv`,
-/// `state/codex-knock-routes.tsv`, `herdr-registry.tsv` (in `<dir>` or its
-/// parent house root), `state/ledger.md`, and `house`'s canonical alias folds.
-///
-/// Never writes to disk and never emits `Active` claims for the house's
-/// operator surface seat or non-seat pseudo-targets (`cc`, `desk`, etc.).
-pub fn seed_records_from_interchange_with_profile(
-    interchange_dir: &Path,
-    house: &HouseProfile,
-) -> Result<SeedInterchangePlan, ApiError> {
-    seed_records_from_interchange_with_options(interchange_dir, None, house)
-}
-
-/// Extended variant of [`seed_records_from_interchange_with_profile`] that
-/// also ingests an optional external `seats.tsv`
-/// (`session_name\tseat\troom_path`) file when supplied.
-pub fn seed_records_from_interchange_with_options(
-    interchange_dir: &Path,
-    seats_tsv: Option<&Path>,
-    house: &HouseProfile,
-) -> Result<SeedInterchangePlan, ApiError> {
-    let interchange = rex_wave_fs::ConfinedDir::open(interchange_dir)
-        .map_err(|e| invalid("interchange", format!("{}: {e}", interchange_dir.display())))?;
-    let canon_dir = interchange.path().to_path_buf();
-
-    let mut sources_read = Vec::new();
-    let mut skipped_targets = BTreeSet::new();
-    let mut seat_aliases: BTreeMap<SeatName, BTreeSet<SeatName>> = BTreeMap::new();
-    let mut machine_checked_seats: BTreeSet<SeatName> = BTreeSet::new();
-
-    // Reverse lookup for canonical pairs so roster/route entries under an alias
-    // name fold into their canonical seat (e.g., `alice_old` -> `alice`).
-    let mut canonical_fold: BTreeMap<String, SeatName> = BTreeMap::new();
-    for (canon_seat, alias_list) in &house.aliases {
-        canonical_fold.insert(canon_seat.as_str().to_owned(), canon_seat.clone());
-        for alias_seat in alias_list {
-            canonical_fold.insert(alias_seat.as_str().to_owned(), canon_seat.clone());
-        }
-    }
-
-    let roster_path = canon_dir.join("postmaster/state/roster.json");
-    if let Some(roster_val) = read_regular_json_if_present(&roster_path)? {
-        sources_read.push(roster_path);
-        if let Some(seats_obj) = roster_val.get("seats").and_then(|v| v.as_object()) {
-            for entry in seats_obj.values() {
-                let Some(raw_name) = entry.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some((canon, set)) = register_seed_seat(
-                    house,
-                    raw_name,
-                    true,
-                    &canonical_fold,
-                    &mut skipped_targets,
-                    &mut machine_checked_seats,
-                    &mut seat_aliases,
-                ) else {
-                    continue;
-                };
-                // If `box` points to `.../interchange/to-<alias>`, register `<alias>` as an alias
-                // when distinct from the canonical seat (e.g. `alice` -> `to-alice-desk`).
-                if let Some(box_str) = entry.get("box").and_then(|v| v.as_str())
-                    && let Some(last_seg) = box_str.trim_end_matches('/').rsplit('/').next()
-                    && let Some(box_alias) = last_seg.strip_prefix("to-")
-                    && let Some(alias_slug) = parse_seat_slug(box_alias)
-                    && alias_slug != canon
-                    && !house.is_operator_seat(alias_slug.as_str())
-                    && !is_non_seat_target(alias_slug.as_str())
-                {
-                    set.insert(alias_slug);
-                }
-            }
-        }
-    }
-
-    // `.watchers/mailwatch-routes.json` and the T3 doorbell's
-    // `tooling/t3-doorbell/targets.json` both map `<seat>` -> `{.., "aliases": [..]}`.
-    for rel in [
-        ".watchers/mailwatch-routes.json",
-        "tooling/t3-doorbell/targets.json",
-    ] {
-        let Some(routes_path) = resolve_local_or_parent(&canon_dir, rel) else {
-            continue;
-        };
-        let Some(routes_val) = read_regular_json_if_present(&routes_path)? else {
-            continue;
-        };
-        sources_read.push(routes_path);
-        let Some(map) = routes_val.as_object() else {
-            continue;
-        };
-        for (raw_key, entry) in map {
-            // `_comment`, `_meta`, ... are annotations, never seats.
-            if raw_key.starts_with('_') || !entry.is_object() {
-                continue;
-            }
-            let Some((canon, set)) = register_seed_seat(
-                house,
-                raw_key,
-                true,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            ) else {
-                continue;
-            };
-            let Some(arr) = entry.get("aliases").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for raw_alias in arr.iter().filter_map(|v| v.as_str()) {
-                let cleaned = raw_alias
-                    .trim()
-                    .strip_prefix("to-")
-                    .unwrap_or(raw_alias.trim());
-                if let Some(alias_slug) = parse_seat_slug(cleaned)
-                    && alias_slug != canon
-                    && !house.is_operator_seat(alias_slug.as_str())
-                    && !is_non_seat_target(alias_slug.as_str())
-                {
-                    set.insert(alias_slug);
-                }
-            }
-        }
-    }
-
-    let bb_routes_path = canon_dir.join("state/bb-knock-routes.tsv");
-    if let Some(raw) = read_regular_text_if_present(&bb_routes_path)? {
-        sources_read.push(bb_routes_path);
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut cols = line.split('\t');
-            let Some(raw_seat) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let col1 = cols.next().map(str::trim).unwrap_or("");
-            if raw_seat.eq_ignore_ascii_case("seat")
-                && matches!(
-                    col1.to_ascii_lowercase().as_str(),
-                    "bb_thread_id" | "thread_id" | "thread"
-                )
-            {
-                continue;
-            }
-            let _ = register_seed_seat(
-                house,
-                raw_seat,
-                true,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            );
-        }
-    }
-
-    let codex_routes_path = canon_dir.join("state/codex-knock-routes.tsv");
-    if let Some(raw) = read_regular_text_if_present(&codex_routes_path)? {
-        sources_read.push(codex_routes_path);
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut cols = line.split('\t');
-            let Some(raw_seat) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let col1 = cols.next().map(str::trim).unwrap_or("");
-            if raw_seat.eq_ignore_ascii_case("seat")
-                && matches!(
-                    col1.to_ascii_lowercase().as_str(),
-                    "hostid" | "host_id" | "threadid" | "thread_id"
-                )
-            {
-                continue;
-            }
-            let _ = register_seed_seat(
-                house,
-                raw_seat,
-                true,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            );
-        }
-    }
-
-    if let Some(herdr_path) = resolve_local_or_parent(&canon_dir, "herdr-registry.tsv")
-        && let Some(raw) = read_regular_text_if_present(&herdr_path)?
-    {
-        sources_read.push(herdr_path);
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut cols = line.split('\t');
-            let Some(raw_seat) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let col1 = cols.next().map(str::trim).unwrap_or("");
-            if raw_seat.eq_ignore_ascii_case("seat")
-                && matches!(
-                    col1.to_ascii_lowercase().as_str(),
-                    "target" | "pane" | "pane_id"
-                )
-            {
-                continue;
-            }
-            if house.is_excluded_herdr_target(col1) {
-                continue;
-            }
-            let _ = register_seed_seat(
-                house,
-                raw_seat,
-                true,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            );
-        }
-    }
-
-    let ledger_path = canon_dir.join("state/ledger.md");
-    if let Some(raw) = read_regular_text_if_present(&ledger_path)? {
-        sources_read.push(ledger_path);
-        for line in raw.lines() {
-            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
-            if parts.len() < 3 || parts[1] != "CLAIM" {
-                continue;
-            }
-            let raw_name = parts[2];
-            if raw_name.is_empty() || raw_name.contains('/') {
-                continue;
-            }
-            let _ = register_seed_seat(
-                house,
-                raw_name,
-                false,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            );
-        }
-    }
-
-    // An explicitly supplied `seats.tsv` surfaces `NotFound` rather than
-    // silently dropping a mistyped `--seats-tsv` flag.
-    if let Some(seats_path) = seats_tsv {
-        let Some(raw) = read_regular_text_if_present(seats_path)? else {
-            return Err(ApiError::NotFound {
-                what: format!("seats tsv {}", seats_path.display()),
-            });
-        };
-        sources_read.push(seats_path.to_path_buf());
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut cols = line.split('\t');
-            let Some(raw_session) = cols.next().map(str::trim) else {
-                continue;
-            };
-            let Some(raw_seat) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if raw_session.eq_ignore_ascii_case("session_name")
-                || raw_seat.eq_ignore_ascii_case("seat")
-            {
-                continue;
-            }
-            let Some((canon, set)) = register_seed_seat(
-                house,
-                raw_seat,
-                true,
-                &canonical_fold,
-                &mut skipped_targets,
-                &mut machine_checked_seats,
-                &mut seat_aliases,
-            ) else {
-                continue;
-            };
-            let session_lower = raw_session.to_ascii_lowercase();
-            let has_noise = session_lower.contains("fork")
-                || session_lower.contains("attachment")
-                || raw_session.contains('⑂');
-            if !has_noise
-                && let Some(alias_slug) = parse_seat_slug(raw_session)
-                && alias_slug != canon
-                && !house.is_operator_seat(alias_slug.as_str())
-                && !is_non_seat_target(alias_slug.as_str())
-            {
-                set.insert(alias_slug);
-            }
-        }
-    }
-
-    for (canon, alias_list) in &house.aliases {
-        let set = seat_aliases.entry(canon.clone()).or_default();
-        for alias_slug in alias_list {
-            if alias_slug != canon {
-                set.insert(alias_slug.clone());
-            }
-        }
-    }
-
-    // An alias that collides with a canonical seat or an earlier seat's alias is dropped.
-    let canonical_seats: BTreeSet<SeatName> = seat_aliases.keys().cloned().collect();
-    let mut claimed_aliases: BTreeSet<SeatName> = BTreeSet::new();
-    let witness = &house.witness_seat;
-    let mut claims = Vec::with_capacity(seat_aliases.len());
-
-    for (seat, raw_aliases) in seat_aliases {
-        if house.is_operator_seat(seat.as_str()) || is_non_seat_target(seat.as_str()) {
-            skipped_targets.insert(seat.as_str().to_owned());
-            continue;
-        }
-        let mut final_aliases = Vec::new();
-        for alias in raw_aliases {
-            if alias == seat
-                || canonical_seats.contains(&alias)
-                || house.is_operator_seat(alias.as_str())
-                || is_non_seat_target(alias.as_str())
-            {
-                continue;
-            }
-            if claimed_aliases.insert(alias.clone()) {
-                final_aliases.push(alias);
-            }
-        }
-        let verified_how = if machine_checked_seats.contains(&seat) {
-            Some(VerificationKind::MachineChecked)
-        } else {
-            Some(VerificationKind::WitnessedBy {
-                seat: witness.clone(),
-            })
-        };
-        claims.push(PresenceClaim {
-            seat,
-            status: Some(SeatStatus::Active),
-            role: None,
-            projects: Vec::new(),
-            aliases: final_aliases,
-            home_room: None,
-            mail_horizon_at: None,
-            work_class: None,
-            avatar: None,
-            home_dir: None,
-            start_cmd: None,
-            resume_cmd: None,
-            rex_target: None,
-            verified_how,
-            replace: None,
-            idem: None,
-        });
-    }
-
-    Ok(SeedInterchangePlan {
-        claims,
-        sources_read,
-        skipped_targets: skipped_targets.into_iter().collect(),
-    })
-}
-
-/// Tracks which seat incarnation authored each letter id so replies carrying
-/// `in_reply_to` ring the originating session when multiple lanes are live.
-#[derive(Clone, Debug, Default)]
-pub struct IncarnationAffinity {
-    by_letter_id: BTreeMap<String, (SeatName, IncarnationId)>,
-}
-
-impl IncarnationAffinity {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn record_authored(
-        &mut self,
-        letter_id: impl Into<String>,
-        seat: SeatName,
-        incarnation_id: IncarnationId,
-    ) {
-        let key = letter_id.into();
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            self.by_letter_id
-                .insert(trimmed.to_owned(), (seat, incarnation_id));
-        }
-    }
-
-    pub fn lookup(&self, in_reply_to: &str) -> Option<(&SeatName, &IncarnationId)> {
-        let trimmed = in_reply_to.trim();
-        self.by_letter_id
-            .get(trimmed)
-            .map(|(seat, inc)| (seat, inc))
-    }
-}
-
-/// Synchronous sender-first delivery verdict returned when banking or posting to a seat.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeliveryStatus {
-    Live {
-        binding: SeatBinding,
-    },
-    Dormant {
-        seat: SeatName,
-        notice: String,
-    },
-    Retired {
-        seat: SeatName,
-        notice: String,
-    },
-    Offline {
-        seat: SeatName,
-        since: Option<UnixMs>,
-        notice: String,
-    },
-}
-
-/// Evaluates whether a seat can be rung now or what synchronous notice the
-/// sender should receive immediately after banking.
-pub fn format_delivery_status(
-    state: &PresenceState,
-    seat: &SeatName,
-    now: UnixMs,
-) -> DeliveryStatus {
-    if let Some(binding) = select_binding_for_delivery(
-        state,
-        seat,
-        None,
-        None,
-        &IncarnationAffinity::default(),
-        now,
-    ) {
-        return DeliveryStatus::Live {
-            binding: binding.clone(),
-        };
-    }
-
-    let status = state
-        .seat(seat)
-        .map_or(SeatStatus::Active, |record| record.status);
-    match status {
-        SeatStatus::Retired => DeliveryStatus::Retired {
-            seat: seat.clone(),
-            notice: format!("banked; {seat} is retired; no ring scheduled"),
-        },
-        SeatStatus::Dormant => DeliveryStatus::Dormant {
-            seat: seat.clone(),
-            notice: format!("banked; no live binding for {seat} (dormant); will ring on rebind"),
-        },
-        SeatStatus::Active => {
-            let since = state.last_live_at(seat);
-            let since_str = match since {
-                Some(ts) => ts.to_rfc3339_sec(),
-                None => "never".to_owned(),
-            };
-            DeliveryStatus::Offline {
-                seat: seat.clone(),
-                since,
-                notice: format!(
-                    "banked; no live binding for {seat} since {since_str}; will ring on rebind"
-                ),
-            }
-        }
-    }
-}
-
-/// Returns `Some(notice)` for the sender when `seat` cannot be rung immediately,
-/// or `None` when a live binding is reachable.
-pub fn sender_delivery_notice(
-    state: &PresenceState,
-    seat: &SeatName,
-    now: UnixMs,
-) -> Option<String> {
-    match format_delivery_status(state, seat, now) {
-        DeliveryStatus::Live { .. } => None,
-        DeliveryStatus::Dormant { notice, .. }
-        | DeliveryStatus::Retired { notice, .. }
-        | DeliveryStatus::Offline { notice, .. } => Some(notice),
-    }
-}
-
-/// Chooses the target live binding for a delivery to `seat`, honoring
-/// `in_reply_to` incarnation affinity first, then explicit `lane`, then the
-/// default lane, then the highest binding epoch.
-/// Selects the preferred live binding for `seat` across all machines and lanes:
-/// 1. Thread-affinity match (`in_reply_to` authored by a still-live incarnation of `seat`).
-/// 2. Explicit `lane` filter (when requested).
-/// 3. Unlaned (`lane == None`) primary binding, breaking ties deterministically by
-///    `(epoch, bound_at, machine_id, incarnation_id)`.
-/// 4. Highest `(epoch, bound_at, machine_id, incarnation_id)` live binding on any lane.
-///
-/// Never selects [`BindingStatus::PendingCanary`] bindings (`RightSeat` / `MailHub.tla`).
-pub fn select_binding_for_delivery<'a>(
-    state: &'a PresenceState,
-    seat: &SeatName,
-    lane: Option<&str>,
-    in_reply_to: Option<&str>,
-    affinity: &IncarnationAffinity,
-    now: UnixMs,
-) -> Option<&'a SeatBinding> {
-    let live = state.live_bindings_for_machine(seat, None, None, now);
-    if live.is_empty() {
-        return None;
-    }
-
-    let order_key = |b: &SeatBinding| {
-        (
-            b.epoch,
-            b.bound_at,
-            b.machine_id
-                .as_deref()
-                .unwrap_or(&state.local_machine_id)
-                .to_owned(),
-            b.incarnation_id.clone(),
-        )
-    };
-
-    if let Some(parent_id) = in_reply_to
-        && let Some((aff_seat, aff_inc)) = affinity.lookup(parent_id)
-        && aff_seat == seat
-        && let Some(found) = live.iter().find(|b| &b.incarnation_id == aff_inc)
-    {
-        return Some(*found);
-    }
-
-    if let Some(want_lane) = lane {
-        return live
-            .iter()
-            .filter(|b| b.lane.as_deref() == Some(want_lane))
-            .max_by_key(|b| order_key(b))
-            .copied();
-    }
-
-    live.iter()
-        .filter(|b| b.lane.is_none())
-        .max_by_key(|b| order_key(b))
-        .copied()
-        .or_else(|| live.iter().max_by_key(|b| order_key(b)).copied())
-}
-
-/// Machine-scoped variant of [`select_binding_for_delivery`] enforcing `MailMachines.tla`
-/// `OneMachineRings`: resolves the single global winning binding across ALL machines and lanes
-/// first, then returns `Some(winner)` only when `winner`'s effective `machine_id` matches
-/// `local_machine_id`. Two hubs consuming the same `Presence` log can therefore never both ring
-/// the same seat. Never selects [`BindingStatus::PendingCanary`] bindings.
-pub fn select_binding_for_delivery_on_machine<'a>(
-    state: &'a PresenceState,
-    seat: &SeatName,
-    lane: Option<&str>,
-    in_reply_to: Option<&str>,
-    affinity: &IncarnationAffinity,
-    local_machine_id: Option<&str>,
-    now: UnixMs,
-) -> Option<&'a SeatBinding> {
-    let winner = select_binding_for_delivery(state, seat, lane, in_reply_to, affinity, now)?;
-    if let Some(want_machine) = local_machine_id {
-        let actual_machine = winner
-            .machine_id
-            .as_deref()
-            .unwrap_or(&state.local_machine_id);
-        if actual_machine != want_machine {
-            return None;
-        }
-    }
-    Some(winner)
+/// Matched existing binding on the same `(seat, lane)` when a bind refreshes
+/// the same process or incarnation rather than taking over.
+struct RefreshTarget {
+    incarnation_id: IncarnationId,
+    epoch: u64,
+    same_endpoint: bool,
+    was_confirmed: bool,
 }
 
 fn process_identity(endpoint: &TransportEndpoint) -> Option<(u32, &str)> {
@@ -1252,25 +129,7 @@ fn validate_endpoint(endpoint: &TransportEndpoint, allow_fork: bool) -> Result<(
                     "messaging_socket must not be empty",
                 ));
             }
-            if !TransportEndpoint::is_allowed_claude_kind(kind) {
-                return Err(invalid(
-                    "claude_session.kind",
-                    format!(
-                        "session kind '{kind}' is not allowed (only 'interactive' and 'bg' may bind)"
-                    ),
-                ));
-            }
-            if !allow_fork
-                && display_name
-                    .as_deref()
-                    .is_some_and(TransportEndpoint::is_fork_display_name)
-            {
-                return Err(invalid(
-                    "claude_session.display_name",
-                    "fork session ('⑂') is refused unless allow_fork is explicitly set",
-                ));
-            }
-            Ok(())
+            validate_claude_kind_and_fork(kind, display_name.as_deref(), allow_fork)
         }
         TransportEndpoint::UdsSession { client, .. } => {
             if client.trim().is_empty() {
@@ -1328,8 +187,37 @@ fn validate_resident_field(what: &str, raw: &Option<String>) -> Result<Option<St
     Ok(Some(trimmed.to_owned()))
 }
 
-fn binding_is_live_at(binding: &SeatBinding, now: UnixMs) -> bool {
-    binding.status == BindingStatus::Live && binding.expires_at.is_none_or(|exp| exp > now)
+fn merge_resident_field(
+    what: &str,
+    incoming: &Option<String>,
+    existing: Option<&Option<String>>,
+    replacing_self: bool,
+) -> Result<Option<String>, ApiError> {
+    Ok(match validate_resident_field(what, incoming)? {
+        Some(v) => Some(v),
+        None if replacing_self => None,
+        None => existing.and_then(|v| v.clone()),
+    })
+}
+
+fn push_unbind_active_bindings(
+    state: &PresenceState,
+    seat: &SeatName,
+    reason: String,
+    events: &mut Vec<PresenceEvent>,
+) {
+    if let Some(bindings) = state.bindings.get(seat) {
+        for b in bindings.values() {
+            if b.status.is_active() {
+                events.push(PresenceEvent::Unbound {
+                    seat: seat.clone(),
+                    incarnation_id: b.incarnation_id.clone(),
+                    status: BindingStatus::Unbound,
+                    reason: Some(reason.clone()),
+                });
+            }
+        }
+    }
 }
 
 /// Materialized projection of `StreamId::Presence`.
@@ -1341,14 +229,14 @@ pub struct PresenceState {
     /// Local machine identifier stamped on bindings that omit `machine_id`.
     local_machine_id: String,
     /// Live operator policy (`mail.require_canary`) consulted at `PresenceBind` decision time.
-    require_canary_policy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    require_canary_policy: Arc<AtomicBool>,
     head: Seq,
     latest_at: UnixMs,
     seats: BTreeMap<SeatName, SeatRecord>,
     bindings: BTreeMap<SeatName, BTreeMap<IncarnationId, SeatBinding>>,
     max_epoch: BTreeMap<SeatName, u64>,
     last_live_at: BTreeMap<SeatName, UnixMs>,
-    last_drop: BTreeMap<SeatName, (UnixMs, bool)>,
+    last_drop: BTreeMap<SeatName, DropRecord>,
     ever_bound: BTreeSet<SeatName>,
     down_transports: BTreeSet<TransportKind>,
     down_transport_details: BTreeMap<TransportKind, Option<String>>,
@@ -1359,7 +247,7 @@ impl Default for PresenceState {
         Self {
             house: HouseProfile::default(),
             local_machine_id: DEFAULT_MACHINE_ID.to_owned(),
-            require_canary_policy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            require_canary_policy: Arc::new(AtomicBool::new(false)),
             head: Seq::ORIGIN,
             latest_at: UnixMs(0),
             seats: BTreeMap::new(),
@@ -1392,17 +280,13 @@ impl PresenceState {
         self
     }
 
-    pub fn with_require_canary_flag(
-        mut self,
-        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
+    pub fn with_require_canary_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.require_canary_policy = flag;
         self
     }
 
     pub fn require_canary_policy(&self) -> bool {
-        self.require_canary_policy
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.require_canary_policy.load(Ordering::Acquire)
     }
 
     pub fn local_machine_id(&self) -> &str {
@@ -1460,8 +344,7 @@ impl PresenceState {
         let mut out: Vec<&SeatBinding> = map
             .values()
             .filter(|b| {
-                binding_is_live_at(b, now)
-                    && !self.down_transports.contains(&b.endpoint.kind())
+                b.is_live_at(now, &self.down_transports)
                     && lane.is_none_or(|want| b.lane.as_deref() == Some(want))
                     && machine_id.is_none_or(|want| {
                         b.machine_id.as_deref().unwrap_or(&self.local_machine_id) == want
@@ -1500,6 +383,10 @@ impl PresenceState {
     }
 
     pub fn last_drop_info(&self, seat: &SeatName) -> Option<(UnixMs, bool)> {
+        self.last_drop.get(seat).map(|d| (d.at, d.reconnectable))
+    }
+
+    pub fn last_drop(&self, seat: &SeatName) -> Option<DropRecord> {
         self.last_drop.get(seat).copied()
     }
 
@@ -1609,17 +496,8 @@ impl PresenceState {
         out
     }
 
-    fn effective_reply_now(&self) -> UnixMs {
-        if self.latest_at.0 >= REAL_EPOCH_FLOOR_MS {
-            self.latest_at.max(rex_wave_runtime::now())
-        } else {
-            self.latest_at
-        }
-    }
-
     fn effective_binding_view(&self, binding: &SeatBinding, now: UnixMs) -> SeatBinding {
-        let mut out = binding.clone();
-        out.canary_token = None;
+        let mut out = binding.redacted();
         if out.status == BindingStatus::Live {
             if self.down_transports.contains(&out.endpoint.kind()) {
                 out.status = BindingStatus::TransportDown;
@@ -1776,7 +654,7 @@ impl PresenceState {
         let live_bindings = self
             .live_bindings_for(&record.seat, lane, now)
             .into_iter()
-            .cloned()
+            .map(SeatBinding::redacted)
             .collect();
         PresenceResolution {
             record: record.clone(),
@@ -1802,25 +680,129 @@ impl PresenceState {
     }
 }
 
+/// Async `Service<PresenceCommand>` boundary around [`Registry<Presence>`] that
+/// performs OS process liveness probes off-thread via `spawn_blocking` before
+/// forwarding `PresenceBind` into the pure [`Presence`] decider.
+pub struct PresenceService {
+    inner: Arc<Registry<Presence>>,
+    house: HouseProfile,
+}
+
+impl PresenceService {
+    async fn expire_dead_conflicting_processes(
+        &self,
+        cmd: &PresenceBind,
+        ctx: &DecideCtx,
+    ) -> Result<(), ApiError> {
+        if cmd.takeover || self.house.is_operator_seat(cmd.seat.as_str()) {
+            return Ok(());
+        }
+        let Ok(lane) = normalize_lane(&cmd.lane) else {
+            return Ok(());
+        };
+        let WireReply::PresenceList(snap) = self
+            .inner
+            .dispatch(
+                PresenceCommand::PresenceList(PresenceList {
+                    project: None,
+                    live_only: false,
+                    include_retired: true,
+                }),
+                ctx.clone(),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some(seat_view) = snap.seats.into_iter().find(|s| s.record.seat == cmd.seat) else {
+            return Ok(());
+        };
+        if !can_manage_seat(ctx.by(), &cmd.seat, Some(&seat_view.record))
+            || seat_view.record.status == SeatStatus::Retired
+        {
+            return Ok(());
+        }
+        let mut to_probe: Vec<(IncarnationId, u64, u32, String)> = Vec::new();
+        for b in seat_view.bindings {
+            if !b.status.is_active() || b.status == BindingStatus::PendingCanary {
+                continue;
+            }
+            if b.lane != lane || b.expires_at.is_some_and(|exp| exp <= ctx.at()) {
+                continue;
+            }
+            if same_process_identity(&b.endpoint, &cmd.endpoint)
+                || cmd
+                    .incarnation_id
+                    .as_ref()
+                    .is_some_and(|id| id == &b.incarnation_id)
+            {
+                continue;
+            }
+            if let Some((old_pid, old_proc_start)) = process_identity(&b.endpoint) {
+                to_probe.push((
+                    b.incarnation_id,
+                    b.epoch,
+                    old_pid,
+                    old_proc_start.to_owned(),
+                ));
+            }
+        }
+        for (incarnation_id, epoch, old_pid, old_proc_start) in to_probe {
+            let alive =
+                tokio::task::spawn_blocking(move || is_process_alive(old_pid, &old_proc_start))
+                    .await
+                    .unwrap_or(true);
+            if !alive {
+                let _ = self
+                    .inner
+                    .dispatch(
+                        PresenceCommand::PresenceExpire(PresenceExpire {
+                            seat: cmd.seat.clone(),
+                            incarnation_id,
+                            expected_epoch: Some(epoch),
+                            lease_expires_at: None,
+                            only_if_pending_canary: false,
+                            reason: format!("process pid={old_pid} no longer matches proc_start"),
+                        }),
+                        ctx.clone(),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Service<PresenceCommand> for PresenceService {
+    fn dispatch(
+        &self,
+        cmd: PresenceCommand,
+        ctx: DecideCtx,
+    ) -> BoxFut<'_, Result<WireReply, ApiError>> {
+        Box::pin(async move {
+            if let PresenceCommand::PresenceBind(ref bind) = cmd {
+                self.expire_dead_conflicting_processes(bind, &ctx).await?;
+            }
+            self.inner.dispatch(cmd, ctx).await
+        })
+    }
+}
+
 /// Pure `StreamId::Presence` decider wired into `rex_wave_runtime::Registry<Presence>`.
 ///
 /// `Decider` is static, so the [`HouseProfile`] held here reaches `decide`
 /// through the seeded [`PresenceState`] ([`Presence::registry`]); `decide`
-/// itself never reads disk.
+/// itself never reads disk or spawns subprocesses.
 #[derive(Clone, Debug)]
 pub struct Presence {
     house: HouseProfile,
     local_machine_id: String,
-    require_canary_policy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    require_canary_policy: Arc<AtomicBool>,
 }
 
 impl Default for Presence {
     fn default() -> Self {
-        Self {
-            house: HouseProfile::default(),
-            local_machine_id: DEFAULT_MACHINE_ID.to_owned(),
-            require_canary_policy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
+        Self::with_house_profile(HouseProfile::default())
     }
 }
 
@@ -1835,7 +817,7 @@ impl Presence {
         Self {
             house,
             local_machine_id: DEFAULT_MACHINE_ID.to_owned(),
-            require_canary_policy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            require_canary_policy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1849,7 +831,7 @@ impl Presence {
 
     pub fn set_require_canary_policy(&self, required: bool) {
         self.require_canary_policy
-            .store(required, std::sync::atomic::Ordering::Release);
+            .store(required, Ordering::Release);
     }
 
     /// Keeps `require_canary_policy` synchronized with live `RexConfig.mail.require_canary`.
@@ -1860,12 +842,12 @@ impl Presence {
         let flag = self.require_canary_policy.clone();
         flag.store(
             rx.borrow_and_update().mail.require_canary,
-            std::sync::atomic::Ordering::Release,
+            Ordering::Release,
         );
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 let req = rx.borrow_and_update().mail.require_canary;
-                flag.store(req, std::sync::atomic::Ordering::Release);
+                flag.store(req, Ordering::Release);
             }
         })
     }
@@ -1885,18 +867,18 @@ impl Presence {
             .with_require_canary_flag(self.require_canary_policy.clone())
     }
 
-    /// A Presence registry whose actors (including rehydrated ones) are seeded
-    /// with this decider's [`HouseProfile`].
+    /// A Presence service whose actors (including rehydrated ones) are seeded
+    /// with this decider's [`HouseProfile`] and whose async edge handles OS
+    /// process liveness probes off-thread.
     pub fn registry(
         &self,
         journal: rex_wave_store::Journal,
         hub: rex_wave_runtime::Hub,
-    ) -> std::sync::Arc<rex_wave_runtime::Registry<Presence>> {
-        rex_wave_runtime::Registry::<Presence>::with_initial_state(
-            journal,
-            hub,
-            self.initial_state(),
-        )
+    ) -> Arc<PresenceService> {
+        Arc::new(PresenceService {
+            inner: Registry::<Presence>::with_initial_state(journal, hub, self.initial_state()),
+            house: self.house.clone(),
+        })
     }
 
     /// Policy evaluation with an injectable process liveness probe for
@@ -2061,23 +1043,12 @@ impl Presence {
                 provenance: prov.clone(),
                 reason: Some(format!("replaced by {}", c.seat)),
             });
-            if let Some(old_bindings) = state.bindings.get(old_seat) {
-                for b in old_bindings.values() {
-                    if matches!(
-                        b.status,
-                        BindingStatus::PendingCanary
-                            | BindingStatus::Live
-                            | BindingStatus::TransportDown
-                    ) {
-                        events.push(PresenceEvent::Unbound {
-                            seat: old_seat.clone(),
-                            incarnation_id: b.incarnation_id.clone(),
-                            status: BindingStatus::Unbound,
-                            reason: Some(format!("seat replaced by {}", c.seat)),
-                        });
-                    }
-                }
-            }
+            push_unbind_active_bindings(
+                state,
+                old_seat,
+                format!("seat replaced by {}", c.seat),
+                &mut events,
+            );
         }
 
         let status_provenance = if c.status.is_some() || existing.is_none() || replacing_self {
@@ -2167,31 +1138,36 @@ impl Presence {
             None if replacing_self => None,
             None => existing.and_then(|r| r.work_class),
         };
-        let avatar = match validate_resident_field("avatar", &c.avatar)? {
-            Some(v) => Some(v),
-            None if replacing_self => None,
-            None => existing.and_then(|r| r.avatar.clone()),
-        };
-        let home_dir = match validate_resident_field("home_dir", &c.home_dir)? {
-            Some(v) => Some(v),
-            None if replacing_self => None,
-            None => existing.and_then(|r| r.home_dir.clone()),
-        };
-        let start_cmd = match validate_resident_field("start_cmd", &c.start_cmd)? {
-            Some(v) => Some(v),
-            None if replacing_self => None,
-            None => existing.and_then(|r| r.start_cmd.clone()),
-        };
-        let resume_cmd = match validate_resident_field("resume_cmd", &c.resume_cmd)? {
-            Some(v) => Some(v),
-            None if replacing_self => None,
-            None => existing.and_then(|r| r.resume_cmd.clone()),
-        };
-        let rex_target = match validate_resident_field("rex_target", &c.rex_target)? {
-            Some(v) => Some(v),
-            None if replacing_self => None,
-            None => existing.and_then(|r| r.rex_target.clone()),
-        };
+        let avatar = merge_resident_field(
+            "avatar",
+            &c.avatar,
+            existing.map(|r| &r.avatar),
+            replacing_self,
+        )?;
+        let home_dir = merge_resident_field(
+            "home_dir",
+            &c.home_dir,
+            existing.map(|r| &r.home_dir),
+            replacing_self,
+        )?;
+        let start_cmd = merge_resident_field(
+            "start_cmd",
+            &c.start_cmd,
+            existing.map(|r| &r.start_cmd),
+            replacing_self,
+        )?;
+        let resume_cmd = merge_resident_field(
+            "resume_cmd",
+            &c.resume_cmd,
+            existing.map(|r| &r.resume_cmd),
+            replacing_self,
+        )?;
+        let rex_target = merge_resident_field(
+            "rex_target",
+            &c.rex_target,
+            existing.map(|r| &r.rex_target),
+            replacing_self,
+        )?;
 
         let can_reassign_owner = ctx.by().is_operator_or_system();
         let (claimed_by, claimed_at) = match existing {
@@ -2256,24 +1232,8 @@ impl Presence {
             provenance,
             reason: c.reason.clone(),
         }];
-        if c.status == SeatStatus::Retired
-            && let Some(bindings) = state.bindings.get(&c.seat)
-        {
-            for b in bindings.values() {
-                if matches!(
-                    b.status,
-                    BindingStatus::PendingCanary
-                        | BindingStatus::Live
-                        | BindingStatus::TransportDown
-                ) {
-                    events.push(PresenceEvent::Unbound {
-                        seat: c.seat.clone(),
-                        incarnation_id: b.incarnation_id.clone(),
-                        status: BindingStatus::Unbound,
-                        reason: Some("seat retired".into()),
-                    });
-                }
-            }
+        if c.status == SeatStatus::Retired {
+            push_unbind_active_bindings(state, &c.seat, "seat retired".into(), &mut events);
         }
         Ok(events)
     }
@@ -2348,19 +1308,11 @@ impl Presence {
         };
 
         let mut superseded: Vec<IncarnationId> = Vec::new();
-        let mut refresh_target: Option<(IncarnationId, u64, bool, bool)> = None;
+        let mut refresh_target: Option<RefreshTarget> = None;
 
         if let Some(existing_bindings) = state.bindings.get(&c.seat) {
             for b in existing_bindings.values() {
-                if !matches!(
-                    b.status,
-                    BindingStatus::PendingCanary
-                        | BindingStatus::Live
-                        | BindingStatus::TransportDown
-                ) {
-                    continue;
-                }
-                if b.lane != lane {
+                if !b.status.is_active() || b.lane != lane {
                     continue;
                 }
 
@@ -2389,17 +1341,17 @@ impl Presence {
                         let b_machine = b.machine_id.as_deref().unwrap_or(&state.local_machine_id);
                         let c_machine = machine_id.as_deref().unwrap_or(&state.local_machine_id);
                         let same_endpoint = b.endpoint == c.endpoint && b_machine == c_machine;
-                        let was_canary_confirmed = b.canary_verified
+                        let was_confirmed = b.canary_verified
                             && matches!(
                                 b.status,
                                 BindingStatus::Live | BindingStatus::TransportDown
                             );
-                        refresh_target = Some((
-                            b.incarnation_id.clone(),
-                            b.epoch,
+                        refresh_target = Some(RefreshTarget {
+                            incarnation_id: b.incarnation_id.clone(),
+                            epoch: b.epoch,
                             same_endpoint,
-                            was_canary_confirmed,
-                        ));
+                            was_confirmed,
+                        });
                     } else {
                         superseded.push(b.incarnation_id.clone());
                     }
@@ -2440,30 +1392,27 @@ impl Presence {
             && !matches!(c.endpoint, TransportEndpoint::OperatorToast { .. });
         let effective_require_canary = c.require_canary || policy_requires_canary;
 
-        let (incarnation_id, epoch, preserve_confirmed) =
-            if let Some((existing_id, existing_epoch, same_endpoint, was_confirmed)) =
-                refresh_target
-            {
-                if same_endpoint && was_confirmed {
-                    // Refreshing an already-confirmed identical endpoint keeps it Live without
-                    // demoting a working route back to PendingCanary.
-                    (existing_id, existing_epoch, true)
-                } else {
-                    let epoch = if same_endpoint && !effective_require_canary {
-                        existing_epoch
-                    } else {
-                        state.next_epoch(&c.seat)
-                    };
-                    (existing_id, epoch, false)
-                }
+        let (incarnation_id, epoch, preserve_confirmed) = if let Some(target) = refresh_target {
+            if target.same_endpoint && target.was_confirmed {
+                // Refreshing an already-confirmed identical endpoint keeps it Live without
+                // demoting a working route back to PendingCanary.
+                (target.incarnation_id, target.epoch, true)
             } else {
-                let next_epoch = state.next_epoch(&c.seat);
-                let id = match &c.incarnation_id {
-                    Some(explicit) => explicit.clone(),
-                    None => IncarnationId::parse(format!("inc-{}-{next_epoch}", c.seat))?,
+                let epoch = if target.same_endpoint && !effective_require_canary {
+                    target.epoch
+                } else {
+                    state.next_epoch(&c.seat)
                 };
-                (id, next_epoch, false)
+                (target.incarnation_id, epoch, false)
+            }
+        } else {
+            let next_epoch = state.next_epoch(&c.seat);
+            let id = match &c.incarnation_id {
+                Some(explicit) => explicit.clone(),
+                None => IncarnationId::parse(format!("inc-{}-{next_epoch}", c.seat))?,
             };
+            (id, next_epoch, false)
+        };
 
         let (status, canary_token, canary_verified) =
             if effective_require_canary && !preserve_confirmed {
@@ -2576,7 +1525,7 @@ impl Presence {
                 c.seat, c.incarnation_id
             )));
         };
-        if provided.is_empty() || !ct_eq(provided.as_bytes(), expected.as_bytes()) {
+        if provided.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return Err(ApiError::Denied {
                 principal: ctx.by().to_string(),
                 action: format!(
@@ -2616,10 +1565,7 @@ impl Presence {
                 what: format!("binding '{}/{}'", c.seat, c.incarnation_id),
             });
         };
-        if !matches!(
-            binding.status,
-            BindingStatus::PendingCanary | BindingStatus::Live | BindingStatus::TransportDown
-        ) {
+        if !binding.status.is_active() {
             return Err(ApiError::conflict(format!(
                 "binding '{}/{}' is {:?} and cannot be heartbeated",
                 c.seat, c.incarnation_id, binding.status
@@ -2667,10 +1613,7 @@ impl Presence {
         else {
             return Ok(vec![]);
         };
-        if matches!(
-            binding.status,
-            BindingStatus::Unbound | BindingStatus::Expired
-        ) {
+        if !binding.status.is_active() {
             return Ok(vec![]);
         }
         if let Some(expected) = c.expected_epoch
@@ -2698,10 +1641,7 @@ impl Presence {
         else {
             return Ok(vec![]);
         };
-        if matches!(
-            binding.status,
-            BindingStatus::Unbound | BindingStatus::Expired
-        ) {
+        if !binding.status.is_active() {
             return Ok(vec![]);
         }
         if c.only_if_pending_canary && binding.status != BindingStatus::PendingCanary {
@@ -2767,7 +1707,9 @@ impl Decider for Presence {
         cmd: &PresenceCommand,
         ctx: &DecideCtx,
     ) -> Result<Vec<PresenceEvent>, ApiError> {
-        Self::decide_with_probe(state, cmd, ctx, probe_process_alive)
+        // Pure decision function: live OS process probes happen off-thread in
+        // `PresenceService` before dispatching `PresenceBind`.
+        Self::decide_with_probe(state, cmd, ctx, |_, _| true)
     }
 
     fn evolve(state: &mut PresenceState, event: &PresenceEvent, meta: &EntryMeta) {
@@ -2874,15 +1816,19 @@ impl Decider for Presence {
                         *status == BindingStatus::Unbound && is_reconnectable_binding(binding);
                     binding.status = *status;
                 }
-                let still_live = state
-                    .bindings
-                    .get(seat)
-                    .is_some_and(|m| m.values().any(|b| b.status == BindingStatus::Live));
+                let still_live = state.bindings.get(seat).is_some_and(|m| {
+                    m.values()
+                        .any(|b| b.is_live_at(meta.at, &state.down_transports))
+                });
                 if !still_live {
                     state.last_live_at.entry(seat.clone()).or_insert(meta.at);
-                    state
-                        .last_drop
-                        .insert(seat.clone(), (meta.at, dropped_reconnectable));
+                    state.last_drop.insert(
+                        seat.clone(),
+                        DropRecord {
+                            at: meta.at,
+                            reconnectable: dropped_reconnectable,
+                        },
+                    );
                 }
             }
             PresenceEvent::TransportHealthChanged {
@@ -2919,7 +1865,12 @@ impl Decider for Presence {
         }
     }
 
-    fn reply(state: &PresenceState, cmd: PresenceCommand, committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &PresenceState,
+        cmd: PresenceCommand,
+        committed: &[Envelope],
+        ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             PresenceCommand::PresenceClaim(c) => {
                 let record = committed
@@ -2944,7 +1895,7 @@ impl Decider for Presence {
                 WireReply::PresenceSetStatus(record)
             }
             PresenceCommand::PresenceBind(c) => {
-                let mut binding = committed
+                let binding = committed
                     .iter()
                     .rev()
                     .find_map(|e| match &e.event {
@@ -2960,38 +1911,33 @@ impl Decider for Presence {
                             .cloned()
                     })
                     .expect("bound seat binding exists");
-                binding.canary_token = None;
-                WireReply::PresenceBind(binding)
+                WireReply::PresenceBind(binding.into_redacted())
             }
             PresenceCommand::PresenceConfirmCanary(c) => {
-                let mut binding = state
+                let binding = state
                     .bindings
                     .get(&c.seat)
                     .and_then(|m| m.get(&c.incarnation_id))
-                    .cloned()
                     .expect("confirmed canary binding exists");
-                binding.canary_token = None;
-                WireReply::PresenceConfirmCanary(binding)
+                WireReply::PresenceConfirmCanary(binding.redacted())
             }
             PresenceCommand::PresenceHeartbeat(c) => {
-                let mut binding = state
+                let binding = state
                     .bindings
                     .get(&c.seat)
                     .and_then(|m| m.get(&c.incarnation_id))
-                    .cloned()
                     .expect("heartbeated binding exists");
-                binding.canary_token = None;
-                WireReply::PresenceHeartbeat(binding)
+                WireReply::PresenceHeartbeat(binding.redacted())
             }
             PresenceCommand::PresenceUnbind(_) => WireReply::PresenceUnbind(Ack),
             PresenceCommand::PresenceExpire(_) => WireReply::PresenceExpire(Ack),
             PresenceCommand::PresenceTransportHealth(_) => WireReply::PresenceTransportHealth(Ack),
             PresenceCommand::PresenceList(q) => {
-                let now = state.effective_reply_now();
+                let now = state.latest_at.max(ctx.at());
                 WireReply::PresenceList(state.snapshot_at(&q, now))
             }
             PresenceCommand::PresenceResolve(q) => {
-                let now = state.effective_reply_now();
+                let now = state.latest_at.max(ctx.at());
                 let res = state
                     .resolve_at(&q, now)
                     .expect("PresenceResolve validated in decide");
@@ -3009,22 +1955,5 @@ impl Decider for Presence {
             Event::Presence(e) => Some(e),
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_ps_binary_fails_closed_as_alive() {
-        assert!(
-            is_process_alive_with_bin(
-                "/nonexistent/rex-wave-ps-binary",
-                std::process::id(),
-                "Thu Nov 14 00:00:00 2026",
-            ),
-            "probe spawn failure must fail closed so live sessions are never superseded without takeover"
-        );
     }
 }

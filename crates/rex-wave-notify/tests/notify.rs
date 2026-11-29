@@ -140,7 +140,12 @@ impl Decider for TestWaves {
         }
     }
 
-    fn reply(state: &TestWaveState, cmd: WaveCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &TestWaveState,
+        cmd: WaveCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             WaveCommand::WaveStart(c) => WireReply::WaveStart(WaveStarted {
                 wave: c.spec.slug.clone(),

@@ -482,7 +482,7 @@ impl Client for HarnessClient {
                         committed.push(env);
                     }
                     let st = g.waves.get(wave).unwrap();
-                    Ok(Waves::reply(st, wc, &committed))
+                    Ok(Waves::reply(st, wc, &committed, &ctx))
                 }
                 Routed::Room(rc) => {
                     let mut g = harness.inner.lock().await;

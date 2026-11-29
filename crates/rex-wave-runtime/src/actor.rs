@@ -375,11 +375,11 @@ impl<D: Decider> StreamActor<D> {
         {
             D::authorize_replay(&self.state, &cmd, ctx)?;
             ensure_dm_idem_author(self.writer.stream(), ctx.by(), &prior)?;
-            return Ok(D::reply(&self.state, cmd, &prior));
+            return Ok(D::reply(&self.state, cmd, &prior, ctx));
         }
         let events = D::decide(&self.state, &cmd, ctx)?;
         if events.is_empty() {
-            return Ok(D::reply(&self.state, cmd, &[]));
+            return Ok(D::reply(&self.state, cmd, &[], ctx));
         }
         let events = events.into_iter().map(D::wrap).collect();
         let appended = self
@@ -395,12 +395,12 @@ impl<D: Decider> StreamActor<D> {
                     self.evolve(e);
                 }
                 self.hub.publish(&committed);
-                Ok(D::reply(&self.state, cmd, &committed))
+                Ok(D::reply(&self.state, cmd, &committed, ctx))
             }
             Appended::Replayed(prior) => {
                 D::authorize_replay(&self.state, &cmd, ctx)?;
                 ensure_dm_idem_author(self.writer.stream(), ctx.by(), &prior)?;
-                Ok(D::reply(&self.state, cmd, &prior))
+                Ok(D::reply(&self.state, cmd, &prior, ctx))
             }
         }
     }

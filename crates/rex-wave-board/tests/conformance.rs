@@ -100,14 +100,14 @@ fn apply_board(
     by: &Principal,
     cmd: BoardCommand,
 ) -> Result<(Vec<Envelope>, WireReply), ApiError> {
+    let ctx = DecideCtx::for_test(by.clone(), UnixMs(1_000 + *seq));
     if let Some(key) = Board::idem(&cmd)
         && let Some(earlier) = idem_log.get(&key)
     {
-        let reply = Board::reply(state, cmd, earlier);
+        let reply = Board::reply(state, cmd, earlier, &ctx);
         return Ok((Vec::new(), reply));
     }
     let idem_opt = Board::idem(&cmd);
-    let ctx = DecideCtx::for_test(by.clone(), UnixMs(1_000 + *seq));
     let stream = Board::address(&cmd, &ctx)?;
     let events = Board::decide(state, &cmd, &ctx)?;
     let mut committed = Vec::with_capacity(events.len());
@@ -133,7 +133,7 @@ fn apply_board(
     {
         idem_log.insert(key, committed.clone());
     }
-    let reply = Board::reply(state, cmd, &committed);
+    let reply = Board::reply(state, cmd, &committed, &ctx);
     Ok((committed, reply))
 }
 

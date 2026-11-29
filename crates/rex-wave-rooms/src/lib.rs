@@ -1647,7 +1647,12 @@ impl Decider for Rooms {
         }
     }
 
-    fn reply(state: &RoomState, cmd: RoomCommand, committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &RoomState,
+        cmd: RoomCommand,
+        committed: &[Envelope],
+        ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             RoomCommand::RoomEnsure(_) => {
                 let (id, origin) = state
@@ -1782,10 +1787,7 @@ impl Decider for Rooms {
                         _ => None,
                     })
                     .unwrap_or(c.task);
-                let at = committed
-                    .last()
-                    .map(|e| e.at)
-                    .unwrap_or_else(rex_wave_runtime::now);
+                let at = committed.last().map(|e| e.at).unwrap_or_else(|| ctx.at());
                 WireReply::TaskTransition(
                     state
                         .task_view_at(task_seq, at)
@@ -1800,10 +1802,7 @@ impl Decider for Rooms {
                         _ => None,
                     })
                     .unwrap_or(c.task);
-                let at = committed
-                    .last()
-                    .map(|e| e.at)
-                    .unwrap_or_else(rex_wave_runtime::now);
+                let at = committed.last().map(|e| e.at).unwrap_or_else(|| ctx.at());
                 WireReply::TaskUpdate(
                     state
                         .task_view_at(task_seq, at)
@@ -1812,7 +1811,7 @@ impl Decider for Rooms {
             }
             RoomCommand::RoomTasks(c) => WireReply::RoomTasks(
                 state
-                    .task_list_page_at(c.filter.as_ref(), c.limit, rex_wave_runtime::now())
+                    .task_list_page_at(c.filter.as_ref(), c.limit, ctx.at())
                     .expect("RoomTasks verified room is open"),
             ),
         }

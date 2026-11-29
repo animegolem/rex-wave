@@ -198,7 +198,12 @@ impl Decider for TestRooms {
         }
     }
 
-    fn reply(state: &Self::State, cmd: Self::Cmd, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &Self::State,
+        cmd: Self::Cmd,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             RoomCommand::RoomEnsure(_) => WireReply::RoomEnsure(RoomInfo {
                 id: state.id.clone().expect("room opened"),
@@ -438,7 +443,12 @@ impl Decider for TestBoards {
         }
     }
 
-    fn reply(state: &Self::State, cmd: Self::Cmd, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &Self::State,
+        cmd: Self::Cmd,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         let board = state.board.clone().expect("board exists");
         match cmd {
             BoardCommand::BoardEnsure(_) => WireReply::BoardEnsure(BoardInfo {
@@ -571,7 +581,12 @@ impl Decider for TestWaves {
         }
     }
 
-    fn reply(state: &Self::State, cmd: Self::Cmd, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &Self::State,
+        cmd: Self::Cmd,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             WaveCommand::WaveStart(start) => WireReply::WaveStart(WaveStarted {
                 wave: start.spec.slug,

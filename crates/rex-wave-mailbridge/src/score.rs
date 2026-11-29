@@ -378,30 +378,14 @@ fn extract_referents_shas(
 /// `ShadowPassReport::to_jsonl_with_aliases` into an [`AliasMap`].
 pub fn extract_shadow_aliases(shadow_jsonl: &str) -> Result<AliasMap, String> {
     let mut aliases = AliasMap::empty();
-    for (idx, raw) in shadow_jsonl.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let val: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| format!("shadow line {line_no}: invalid JSON: {e}"))?;
-        let Some(obj) = val.as_object() else {
-            return Err(format!("shadow line {line_no}: expected JSON object"));
-        };
-        if obj.get("meta").and_then(|v| v.as_str()) == Some("aliases") {
-            let map = obj
-                .get("aliases")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| format!("shadow line {line_no}: missing `aliases` object"))?;
-            for (k, v) in map {
-                let canon = v.as_str().ok_or_else(|| {
-                    format!("shadow line {line_no}: alias target for `{k}` must be a string")
-                })?;
-                aliases.insert(k, canon);
+    crate::shadow::for_each_shadow_jsonl_line(shadow_jsonl, |_line_no, entry| {
+        if let crate::shadow::ShadowJsonlLine::Aliases(pairs) = entry {
+            for (k, canon) in pairs {
+                aliases.insert(&k, &canon);
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(aliases)
 }
 
@@ -417,20 +401,10 @@ pub fn score_shadow_jsonl(
 ) -> Result<ShadowScoreReport, String> {
     let mut acc = ScoreAccumulator::new(acks, aliases);
 
-    for (idx, raw) in shadow_jsonl.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let val: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| format!("shadow line {line_no}: invalid JSON: {e}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| format!("shadow line {line_no}: expected JSON object"))?;
-        if obj.get("meta").and_then(|v| v.as_str()) == Some("aliases") {
-            continue;
-        }
+    crate::shadow::for_each_shadow_jsonl_line(shadow_jsonl, |line_no, entry| {
+        let crate::shadow::ShadowJsonlLine::Decision(obj) = entry else {
+            return Ok(());
+        };
         let decision = obj
             .get("decision")
             .and_then(|v| v.as_str())
@@ -475,7 +449,8 @@ pub fn score_shadow_jsonl(
                 ));
             }
         }
-    }
+        Ok(())
+    })?;
 
     Ok(acc.finish())
 }
@@ -739,26 +714,16 @@ pub fn compare_shadow_with_mailwatch_seen(
         }
     };
 
-    for (idx, raw) in shadow_jsonl.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let val: serde_json::Value = serde_json::from_str(line)
-            .map_err(|e| format!("shadow line {line_no}: invalid JSON: {e}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| format!("shadow line {line_no}: expected JSON object"))?;
-        if obj.get("meta").and_then(|v| v.as_str()) == Some("aliases") {
-            continue;
-        }
+    crate::shadow::for_each_shadow_jsonl_line(shadow_jsonl, |line_no, entry| {
+        let crate::shadow::ShadowJsonlLine::Decision(obj) = entry else {
+            return Ok(());
+        };
         let decision = obj
             .get("decision")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("shadow line {line_no}: missing `decision` field"))?;
         if !matches!(decision, "ring" | "ring_digest") {
-            continue;
+            return Ok(());
         }
         let seat_raw = obj
             .get("seat")
@@ -776,7 +741,8 @@ pub fn compare_shadow_with_mailwatch_seen(
                 record(&seat, sha);
             }
         }
-    }
+        Ok(())
+    })?;
 
     Ok(report)
 }

@@ -129,7 +129,7 @@ fn apply_room(
             event: Event::Room(ev),
         });
     }
-    let reply = Rooms::reply(state, cmd, &committed);
+    let reply = Rooms::reply(state, cmd, &committed, &ctx);
     Ok((committed, reply))
 }
 

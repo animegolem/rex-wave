@@ -765,7 +765,7 @@ impl MailMachinesCluster {
                         machine_id: m_id,
                         incarnation_id: None,
                         sha256s: vec![digest],
-                        is_canary: false,
+                        kind: RingKind::Mail,
                         pre_spawn: false,
                         outcome: recorded_outcome,
                         reason: Some("broken".into()),
@@ -781,7 +781,7 @@ impl MailMachinesCluster {
                         machine_id: m_id,
                         incarnation_id: None,
                         sha256s: vec![digest],
-                        is_canary: false,
+                        kind: RingKind::Mail,
                         pre_spawn: false,
                         outcome: CourierOutcome::Rung,
                         reason: None,
@@ -1043,7 +1043,8 @@ impl E2eHarness {
         let room_svc = Registry::<Rooms>::new(journal.clone(), hub.clone());
         let mail_writer = journal.claim(StreamId::Mail).expect("claim mail stream");
         let mail_bridge = Arc::new(
-            MailBridge::with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+            MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+                .expect("open mail bridge")
                 .with_room_service(room_svc.clone())
                 .with_config_watch(cfg_rx.clone())
                 .with_house_profile(house.clone()),
@@ -2637,7 +2638,8 @@ async fn e2e_deferred_backoff_canary_retry_token_redaction_and_restart_crash_rec
     let _presence_sync = presence.spawn_config_sync(cfg_rx.clone());
 
     let mail_bridge = Arc::new(
-        MailBridge::with_hub(sandbox, journal.clone(), mail_writer, pre_hub.clone())
+        MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, pre_hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone())
             .with_config_watch(cfg_rx.clone())
             .with_house_profile(house.clone()),
@@ -2827,7 +2829,7 @@ async fn e2e_deferred_backoff_canary_retry_token_redaction_and_restart_crash_rec
             incarnation_id: Some(inc("inc-erin-crash")),
             expected_epoch: Some(1),
             sha256s: vec![erin_letter.sha256.clone()],
-            is_canary: false,
+            kind: RingKind::Mail,
             pre_spawn: false,
             outcome: CourierOutcome::Refused,
             reason: Some("address-gone".into()),
@@ -3130,7 +3132,8 @@ print(json.dumps({{'outcome': 'rung'}}))
     let room_svc = Registry::<Rooms>::new(journal.clone(), hub.clone());
     let mail_writer = journal.claim(StreamId::Mail).unwrap();
     let mail_bridge = Arc::new(
-        MailBridge::with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+        MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone())
             .with_config_watch(cfg_rx.clone())
             .with_house_profile(house.clone()),
@@ -4415,7 +4418,8 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
     let (cfg_tx, cfg_rx) = watch::channel(cfg);
 
     let mail_bridge = Arc::new(
-        MailBridge::with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+        MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone())
             .with_config_watch(cfg_rx.clone())
             .with_house_profile(house.clone()),
@@ -4490,7 +4494,7 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
             incarnation_id: Some(inc("inc-victim1")),
             expected_epoch: Some(1),
             sha256s: vec![],
-            is_canary: false,
+            kind: RingKind::Mail,
             pre_spawn: false,
             outcome: CourierOutcome::Refused,
             reason: Some("first-of-205".into()),
@@ -4514,7 +4518,7 @@ async fn round3_205_unreconciled_failures_survive_restart_and_pre_spawn_preserve
                 incarnation_id: None,
                 expected_epoch: None,
                 sha256s: vec![],
-                is_canary: false,
+                kind: RingKind::Mail,
                 pre_spawn: false,
                 outcome: CourierOutcome::Refused,
                 reason: Some(format!("filler-{idx}")),

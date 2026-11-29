@@ -244,7 +244,7 @@ fn apply_wave_cmd(
         log.push(env.clone());
         committed.push(env);
     }
-    let reply = Waves::reply(state, cmd, &committed);
+    let reply = Waves::reply(state, cmd, &committed, &ctx);
     Ok((committed, reply))
 }
 
@@ -256,7 +256,7 @@ fn snapshot_of(state: &WaveState, wave: &WaveSlug, op: &Principal) -> WaveSnapsh
             .expect("view ok")
             .is_empty()
     );
-    let WireReply::WaveView(snap) = Waves::reply(state, cmd, &[]) else {
+    let WireReply::WaveView(snap) = Waves::reply(state, cmd, &[], &ctx) else {
         panic!("expected WaveSnapshot");
     };
     snap

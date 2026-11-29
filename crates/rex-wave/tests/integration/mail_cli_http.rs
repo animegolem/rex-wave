@@ -96,7 +96,8 @@ async fn mail_cli_four_verbs_exit_codes_http_routes_and_offline_tools() {
     let presence_svc = Presence::default().registry(journal.clone(), hub.clone());
     let mail_writer = journal.claim(StreamId::Mail).expect("claim mail");
     let mail_svc = Arc::new(
-        MailBridge::with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+        MailBridge::open_with_hub(sandbox, journal.clone(), mail_writer, hub.clone())
+            .expect("open mail bridge")
             .with_room_service(room_svc.clone()),
     );
     let router = Arc::new(Router {

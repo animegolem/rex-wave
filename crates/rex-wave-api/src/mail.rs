@@ -602,6 +602,123 @@ pub struct MailFailureGroup {
     pub sha256s: Vec<Sha256Hex>,
 }
 
+/// Default consecutive-unknown threshold before a courier is marked degraded.
+pub const DEFAULT_COURIER_DEGRADED_THRESHOLD: u32 = 3;
+
+/// Per-courier counters folded deterministically from `MailEvent::RingAttempted`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourierCounterState {
+    pub rung: u64,
+    pub unknown: u64,
+    pub refused: u64,
+    pub consecutive_unknown: u32,
+    pub degraded: bool,
+    pub seat_consecutive_unknown: std::collections::BTreeMap<SeatName, u32>,
+    pub degraded_seats: std::collections::BTreeSet<SeatName>,
+}
+
+/// Transition summary returned by [`CourierCounterState::record_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CourierDegradeTransition {
+    pub consecutive_unknown: u32,
+    pub degraded: bool,
+    pub newly_triggered: bool,
+}
+
+impl CourierCounterState {
+    /// Applies one non-`NoRoute` courier ring outcome and returns the post-update
+    /// degradation transition. Shared across `MailBridge`, `MailState`, and
+    /// `SidebarProjection` so courier-wide and per-seat degradation never drift.
+    pub fn record_outcome(
+        &mut self,
+        seat: &SeatName,
+        outcome: CourierOutcome,
+        threshold: u32,
+    ) -> CourierDegradeTransition {
+        let threshold = threshold.max(1);
+        let mut newly_triggered = false;
+        match outcome {
+            CourierOutcome::Rung => {
+                self.rung = self.rung.saturating_add(1);
+                self.consecutive_unknown = 0;
+                self.seat_consecutive_unknown.insert(seat.clone(), 0);
+                self.degraded_seats.remove(seat);
+                self.degraded = !self.degraded_seats.is_empty();
+            }
+            CourierOutcome::Unknown => {
+                self.unknown = self.unknown.saturating_add(1);
+                self.consecutive_unknown = self.consecutive_unknown.saturating_add(1);
+                let seat_streak = self
+                    .seat_consecutive_unknown
+                    .entry(seat.clone())
+                    .or_insert(0);
+                *seat_streak = seat_streak.saturating_add(1);
+                let newly_seat =
+                    *seat_streak >= threshold && self.degraded_seats.insert(seat.clone());
+                let newly_courier = self.consecutive_unknown >= threshold && !self.degraded;
+                if newly_seat || newly_courier || !self.degraded_seats.is_empty() {
+                    self.degraded = true;
+                }
+                newly_triggered = newly_seat || newly_courier;
+            }
+            CourierOutcome::Refused => {
+                self.refused = self.refused.saturating_add(1);
+            }
+            CourierOutcome::Deferred => {}
+        }
+        CourierDegradeTransition {
+            consecutive_unknown: self.consecutive_unknown,
+            degraded: self.degraded,
+            newly_triggered,
+        }
+    }
+
+    /// Marks the courier degraded on a `DeliveryFailed(AdapterDegraded)` event
+    /// without fabricating a sticky per-seat entry for courier-wide degradation.
+    pub fn mark_adapter_degraded(&mut self) {
+        self.degraded = true;
+    }
+}
+
+/// Classification of a completed courier ring attempt recorded in `StreamId::Mail`.
+/// Replaces the implicit `(is_canary, courier == "route-pending")` matrix with an
+/// explicit enum so canary, mail, and no-route transitions are mutually exclusive.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RingKind {
+    #[default]
+    Mail,
+    Canary,
+    NoRoute,
+}
+
+impl RingKind {
+    pub const fn is_mail(&self) -> bool {
+        matches!(self, Self::Mail)
+    }
+
+    pub const fn is_canary(&self) -> bool {
+        matches!(self, Self::Canary)
+    }
+
+    pub const fn is_no_route(&self) -> bool {
+        matches!(self, Self::NoRoute)
+    }
+}
+
 /// System command issued by `SystemPart::CourierHub` to claim a pre-dispatch ring (`Begin`),
 /// record a completed courier ring outcome and optional loud delivery failures (`Complete`),
 /// or mark durable completion of a delivery failure's side effects (`Reconciled`).
@@ -635,7 +752,7 @@ pub enum MailRecordRing {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sha256s: Vec<Sha256Hex>,
         #[serde(default)]
-        is_canary: bool,
+        kind: RingKind,
         #[serde(default, skip_serializing_if = "is_false")]
         pre_spawn: bool,
         outcome: CourierOutcome,
@@ -748,8 +865,8 @@ pub enum MailEvent {
         incarnation_id: Option<IncarnationId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sha256s: Vec<Sha256Hex>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        is_canary: bool,
+        #[serde(default, skip_serializing_if = "RingKind::is_mail")]
+        kind: RingKind,
         #[serde(default, skip_serializing_if = "is_false")]
         pre_spawn: bool,
         outcome: CourierOutcome,
