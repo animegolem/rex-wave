@@ -4,9 +4,14 @@
 #![allow(dead_code)]
 #![allow(clippy::disallowed_methods)]
 
+use serde_json::Value;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 /// macOS `sockaddr_un.sun_path` holds 104 bytes; keep every test directory
 /// short enough that `<dir>/<name>.sock` always fits, whatever `TMPDIR` says.
@@ -130,4 +135,128 @@ pub fn rex_wave_at(sock: impl AsRef<Path>) -> Command {
 pub fn write_house_profile(root: &Path, profile: &serde_json::Value) {
     let path = config_home(root).join("rex-wave/house.json");
     std::fs::write(&path, serde_json::to_vec_pretty(profile).unwrap()).unwrap();
+}
+
+/// Kills and reaps a spawned child process on drop so test failures never leak
+/// background daemons or helper processes.
+pub struct ChildGuard(pub Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Polls until a Unix domain socket accepts a connection, panicking on timeout.
+pub fn wait_for_socket(sock: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("daemon socket {} never became connectable", sock.display());
+}
+
+/// Allocates an ephemeral loopback TCP port for test listeners.
+pub fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "invalid json (status={}): {e}: {}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+pub fn build_http_request(
+    method: &str,
+    path: &str,
+    addr: SocketAddr,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> String {
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+    for (k, v) in extra_headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        out.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        out.push_str("\r\n");
+        out.push_str(b);
+    } else {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+pub async fn send_raw_http(addr: SocketAddr, raw: &str) -> HttpReply {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header terminator");
+    let head = std::str::from_utf8(&buf[..sep]).unwrap();
+    let body = buf[sep + 4..].to_vec();
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        }
+    }
+    HttpReply {
+        status,
+        headers,
+        body,
+    }
+}
+
+pub async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpReply {
+    let raw = build_http_request(method, path, addr, extra_headers, body);
+    send_raw_http(addr, &raw).await
 }

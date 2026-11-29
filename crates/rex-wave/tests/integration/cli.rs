@@ -10,7 +10,7 @@ use rex_wave_tui::demo::DemoClient;
 use std::sync::Arc;
 
 use crate::common;
-use common::{fresh_dir, rex_wave, rex_wave_at};
+use common::{ChildGuard, fresh_dir, rex_wave, rex_wave_at};
 
 struct DemoForwardService<C>(DemoClient, std::marker::PhantomData<C>);
 
@@ -268,4 +268,148 @@ async fn all_cli_verbs_round_trip_over_real_unix_socket() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cli_watch_streams_live_room_frames_over_uds() {
+    let dir = fresh_dir("cli-watch");
+    let sock = dir.0.join("daemon.sock");
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        room: rex_wave_runtime::Registry::<rex_wave_rooms::Rooms>::new(
+            journal.clone(),
+            hub.clone(),
+        ),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal,
+            hub,
+            sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+
+    let (listener, daemon_uid) = bind_unix(&sock).unwrap();
+    let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
+        operator: SeatName::parse("owner").unwrap(),
+        daemon_uid: Some(daemon_uid),
+        tokens: PrincipalTokenTable::new(),
+    });
+    let server = tokio::spawn(serve_listener(listener, router, auth));
+
+    let mut watcher = rex_wave_at(&sock)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--json",
+            "watch",
+            "#general",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn rex-wave watch");
+    let stdout = watcher.stdout.take().expect("piped stdout");
+    let _guard = ChildGuard(watcher);
+
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait for initial caught_up frame so the live tap is registered.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), line_rx.recv())
+        .await
+        .expect("watch emitted initial frame")
+        .expect("watch stdout remained open");
+    assert!(
+        first.contains("caught_up") || first.contains("frame"),
+        "unexpected initial watch line: {first}"
+    );
+
+    // Post a message over a separate CLI process and verify `watch` streams it live.
+    let sock_post = sock.clone();
+    let post_out = tokio::task::spawn_blocking(move || {
+        rex_wave_at(&sock_post)
+            .args([
+                "--socket",
+                sock_post.to_str().unwrap(),
+                "post",
+                "#general",
+                "hello-from-watch-test",
+            ])
+            .output()
+            .expect("spawn rex-wave post")
+    })
+    .await
+    .unwrap();
+    assert!(
+        post_out.status.success(),
+        "post failed: {}",
+        String::from_utf8_lossy(&post_out.stderr)
+    );
+
+    let live = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(line) = line_rx.recv().await {
+            if line.contains("hello-from-watch-test") {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await
+    .expect("timed out waiting for live room frame")
+    .expect("watch closed before delivering room frame");
+    let parsed: serde_json::Value = serde_json::from_str(&live).expect("valid watch JSON");
+    assert_eq!(parsed["frame"], "committed");
+
+    server.abort();
+}
+
+#[test]
+fn daemon_fails_fast_when_wake_bell_port_is_already_in_use_without_leaving_socket() {
+    let dir = fresh_dir("bell-busy");
+    let sock = dir.0.join("daemon.sock");
+    let sandbox = dir.0.join("sb");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(sandbox.join(".rex-wave-sandbox"), b"ok\n").unwrap();
+
+    // Hold a loopback TCP port open so the daemon's wake-bell pre-bind must fail.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_addr = held.local_addr().unwrap();
+
+    let out = rex_wave(&dir.0)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "daemon",
+            "--mail-sandbox",
+            sandbox.to_str().unwrap(),
+            "--runner",
+            "bb",
+            "--bb-url",
+            "ws://127.0.0.1:1/disabled",
+            "--wake-bell",
+            &busy_addr.to_string(),
+        ])
+        .output()
+        .expect("spawn rex-wave daemon with busy wake-bell port");
+    drop(held);
+
+    assert!(
+        !out.status.success(),
+        "daemon must fail fast when --wake-bell cannot bind"
+    );
+    assert!(
+        !sock.exists(),
+        "failed --wake-bell pre-bind must not leave a stale UDS socket at {}",
+        sock.display()
+    );
 }

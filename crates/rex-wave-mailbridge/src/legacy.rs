@@ -735,21 +735,38 @@ pub(crate) fn atomic_write_if_absent(
     )))
 }
 
-pub async fn serve_wake_bell_sink<C: Client + 'static>(
-    addr: SocketAddr,
-    client: C,
-) -> std::io::Result<()> {
+pub async fn bind_wake_bell_sink(addr: SocketAddr) -> std::io::Result<TcpListener> {
     if !addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "wake-bell sink must bind a loopback address",
         ));
     }
-    let listener = TcpListener::bind(addr).await?;
+    TcpListener::bind(addr).await
+}
+
+pub async fn serve_wake_bell_sink_listener<C: Client + 'static>(
+    listener: TcpListener,
+    client: C,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let client = Arc::new(client);
     let sem = Arc::new(Semaphore::new(MAX_SINK_CONNS));
     loop {
-        let (stream, _) = listener.accept().await?;
+        if *shutdown.borrow() {
+            break;
+        }
+        let accepted = tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            pair = listener.accept() => pair?,
+        };
+        let (stream, _) = accepted;
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
         };
@@ -764,6 +781,15 @@ pub async fn serve_wake_bell_sink<C: Client + 'static>(
         });
     }
     Ok(())
+}
+
+pub async fn serve_wake_bell_sink<C: Client + 'static>(
+    addr: SocketAddr,
+    client: C,
+) -> std::io::Result<()> {
+    let listener = bind_wake_bell_sink(addr).await?;
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_wake_bell_sink_listener(listener, client, rx).await
 }
 
 async fn handle_wake_bell_conn<C: Client>(

@@ -29,6 +29,12 @@ pub fn display_width(s: &str) -> usize {
     Span::raw(s).width()
 }
 
+/// Terminal display width of one character in columns.
+pub fn char_width(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    display_width(c.encode_utf8(&mut buf))
+}
+
 /// Markdown-lite → word-wrapped lines; every returned Line has width() <= max(width,1).
 pub fn markdown_lines(body: &str, width: u16, p: &Palette) -> Vec<Line<'static>> {
     let w = usize::from(width.max(1));
@@ -257,11 +263,6 @@ impl Cluster {
     fn is_space(&self) -> bool {
         self.s == " "
     }
-}
-
-fn char_width(c: char) -> usize {
-    let mut buf = [0u8; 4];
-    display_width(c.encode_utf8(&mut buf))
 }
 
 fn clusters_of(segs: &[(String, Style)]) -> Vec<Cluster> {

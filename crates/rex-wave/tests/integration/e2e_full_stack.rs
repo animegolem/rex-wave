@@ -14,7 +14,7 @@ use rex_wave_transport::{Credential, Endpoint, RemoteClient};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,18 +22,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::common;
-use common::{fresh_dir, rex_wave, rex_wave_at, t3_home};
+use common::{ChildGuard, fresh_dir, rex_wave, rex_wave_at, t3_home};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;

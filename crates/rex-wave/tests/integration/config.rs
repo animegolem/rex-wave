@@ -18,34 +18,17 @@ use rex_wave_transport::{
 };
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::common;
-use common::{config_home, fresh_dir, rex_wave, rex_wave_at};
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+use common::{
+    ChildGuard, config_home, free_loopback_port, fresh_dir, rex_wave, rex_wave_at, send_http,
+};
 
 fn make_sandbox(root: &Path) -> PathBuf {
     let sb = root.join("sb");
@@ -85,65 +68,6 @@ fn spawn_test_daemon(root: &Path, sock: &Path, extra_args: &[&str]) -> ChildGuar
         std::thread::sleep(Duration::from_millis(25));
     }
     ChildGuard(child)
-}
-
-struct HttpReply {
-    status: u16,
-    body: Vec<u8>,
-}
-
-impl HttpReply {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "invalid json (status={}): {e}: {}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
-            )
-        })
-    }
-}
-
-async fn send_http(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> HttpReply {
-    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
-    for (k, v) in headers {
-        raw.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(b) = body {
-        raw.push_str(&format!("Content-Length: {}\r\n\r\n{b}", b.len()));
-    } else {
-        raw.push_str("\r\n");
-    }
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(raw.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http header separator");
-    let head = std::str::from_utf8(&buf[..sep]).unwrap();
-    let status: u16 = head
-        .split("\r\n")
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    HttpReply {
-        status,
-        body: buf[sep + 4..].to_vec(),
-    }
 }
 
 #[test]
@@ -1334,7 +1258,7 @@ async fn non_operator_denied_on_uds_and_masked_404_on_http_while_operator_round_
 #[tokio::test]
 async fn cancelled_writer_cannot_overwrite_newer_export_and_persist_error_sticks_on_show() {
     use rex_wave_api::config::ConfigSnapshot;
-    use rex_wave_runtime::{BoxFut, ConfigHook};
+    use rex_wave_runtime::{BoxFut, ConfigExportPlan, ConfigHook};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
 
@@ -1351,11 +1275,16 @@ async fn cancelled_writer_cannot_overwrite_newer_export_and_persist_error_sticks
             _current: &'a RexConfig,
             _next: &'a RexConfig,
             _will_export: bool,
-        ) -> BoxFut<'a, Result<(), ApiError>> {
-            Box::pin(async { Ok(()) })
+        ) -> BoxFut<'a, Result<Option<ConfigExportPlan>, ApiError>> {
+            Box::pin(async { Ok(None) })
         }
 
-        fn on_committed(&self, head: Seq, config: &RexConfig) -> BoxFut<'_, Result<(), ApiError>> {
+        fn on_committed<'a>(
+            &'a self,
+            head: Seq,
+            config: &'a RexConfig,
+            _plan: Option<ConfigExportPlan>,
+        ) -> BoxFut<'a, Result<(), ApiError>> {
             let runner = config.runners.default_runner;
             let entered = self.entered_seq1.clone();
             let pause = self.pause_seq1.clone();

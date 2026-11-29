@@ -2,23 +2,18 @@
 
 use crate::input::{HelpRow, HitMap, Target, help_rows};
 use crate::kitty::GraphicsMode;
-use crate::richtext::{Palette, display_width, markdown_lines};
+use crate::richtext::{display_width, markdown_lines};
 use crate::scroll::ScrollState;
+use crate::theme::{
+    C_ACCENT, C_AMBER, C_BG, C_DIM, C_LAVENDER, C_TEXT, markdown_palette, truncate_display,
+};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget},
 };
-
-const C_ACCENT: Color = Color::Rgb(86, 194, 255);
-const C_MINT: Color = Color::Rgb(74, 232, 176);
-const C_AMBER: Color = Color::Rgb(255, 190, 74);
-const C_LAVENDER: Color = Color::Rgb(186, 148, 255);
-const C_DIM: Color = Color::Rgb(126, 138, 164);
-const C_TEXT: Color = Color::Rgb(232, 238, 249);
-const C_BG: Color = Color::Rgb(14, 18, 28);
 
 pub enum Overlay {
     Help {
@@ -91,7 +86,7 @@ impl Overlay {
         }
         let lines = match self {
             Self::Help { .. } => help_lines(body.width, graphics),
-            Self::Pager { body: text, .. } => markdown_lines(text, body.width, &pager_palette()),
+            Self::Pager { body: text, .. } => markdown_lines(text, body.width, &markdown_palette()),
         };
         let start = scroll.resolve(lines.len(), body.height);
         let total = lines.len();
@@ -115,21 +110,6 @@ impl Overlay {
     }
 }
 
-fn pager_palette() -> Palette {
-    Palette {
-        text: Style::default().fg(C_TEXT),
-        heading: Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
-        bold: Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-        code: Style::default().fg(C_LAVENDER),
-        code_block: Style::default().fg(C_MINT),
-        fence: Style::default().fg(C_DIM),
-        mention: Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
-        quote: Style::default().fg(C_DIM).add_modifier(Modifier::ITALIC),
-    }
-}
-
 fn render_group_column(rows: &[&HelpRow], col_w: usize) -> Vec<Line<'static>> {
     let key_w = rows
         .iter()
@@ -147,10 +127,10 @@ fn render_group_column(rows: &[&HelpRow], col_w: usize) -> Vec<Line<'static>> {
                 Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
             )));
         }
-        let keys_shown: String = row.keys.chars().take(key_w).collect();
+        let keys_shown = truncate_display(&row.keys, key_w);
         let pad = key_w.saturating_sub(display_width(&keys_shown));
         let help_w = col_w.saturating_sub(key_w + 3);
-        let help: String = row.help.chars().take(help_w).collect();
+        let help = truncate_display(row.help, help_w);
         out.push(Line::from(vec![
             Span::raw(" "),
             Span::styled(

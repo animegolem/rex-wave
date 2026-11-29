@@ -447,6 +447,32 @@ impl MailAck {
             note: None,
         }
     }
+
+    /// Resolve a CLI/HTTP `target` argument (which may be either a 64-hex SHA-256
+    /// digest or a filesystem path) alongside optional explicit `path`/`sha256`.
+    pub fn from_target_parts(
+        target: Option<&str>,
+        mut path: Option<PathBuf>,
+        mut sha256: Option<Sha256Hex>,
+        seat: Option<SeatName>,
+        note: Option<String>,
+    ) -> Self {
+        if let Some(trimmed) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if sha256.is_none()
+                && let Ok(parsed_sha) = Sha256Hex::parse(trimmed.to_ascii_lowercase())
+            {
+                sha256 = Some(parsed_sha);
+            } else if path.is_none() {
+                path = Some(PathBuf::from(trimmed));
+            }
+        }
+        Self {
+            path,
+            sha256,
+            seat,
+            note,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

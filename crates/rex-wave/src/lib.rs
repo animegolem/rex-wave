@@ -1,12 +1,18 @@
 //! Library exports for `rex-wave` daemon composition, loopback HTTP/SSE server,
 //! and shared room/principal boundary parsers.
 
-pub mod config_file;
+pub mod config;
+pub use config as config_file;
 pub mod daemon;
 pub mod http;
 
 use rex_wave_api::room::RoomRef;
 use rex_wave_api::*;
+
+pub fn parse_seat_handle(raw: &str) -> Result<SeatName, InvalidId> {
+    let trimmed = raw.trim();
+    SeatName::parse(trimmed.strip_prefix('@').unwrap_or(trimmed))
+}
 
 pub fn parse_principal_ref(raw: &str) -> Result<Principal, ApiError> {
     Ok(Principal::parse_member_ref(raw)?)

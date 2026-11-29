@@ -21,92 +21,11 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::common;
-use common::fresh_dir;
-
-struct HttpReply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl HttpReply {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "invalid json (status={}): {e}: {}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
-            )
-        })
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-async fn send_raw(addr: SocketAddr, raw: &str) -> HttpReply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(raw.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response header terminator");
-    let head = std::str::from_utf8(&buf[..sep]).unwrap();
-    let body = buf[sep + 4..].to_vec();
-
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap();
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_owned(), v.trim().to_owned()));
-        }
-    }
-    HttpReply {
-        status,
-        headers,
-        body,
-    }
-}
-
-fn build_request(
-    method: &str,
-    path: &str,
-    addr: SocketAddr,
-    extra_headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> String {
-    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
-    for (k, v) in extra_headers {
-        out.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(b) = body {
-        out.push_str(&format!("Content-Length: {}\r\n", b.len()));
-        out.push_str("\r\n");
-        out.push_str(b);
-    } else {
-        out.push_str("\r\n");
-    }
-    out
-}
+use common::{build_http_request as build_request, fresh_dir, send_raw_http as send_raw};
 
 fn real_router() -> Arc<Router> {
     let journal = Journal::in_memory().unwrap();
@@ -1218,6 +1137,102 @@ async fn http_disconnect_cancels_worker_wait_and_restores_working() {
     })
     .await
     .expect("closing HTTP connection cancelled worker Wait and restored Working");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_rejects_auth_security_and_duplicate_headers_before_body_read() {
+    let dir = fresh_dir("prebody");
+    let op = SeatName::parse("owner").unwrap();
+    let auth: Arc<dyn Authenticator> = Arc::new(StateDirAuthenticator::from_state_dir(
+        op.clone(),
+        None,
+        &dir.0,
+    ));
+    let listener = bind_http("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_http_listener(
+        listener,
+        real_router(),
+        auth,
+        op,
+        HttpConfig::default(),
+    ));
+
+    // Send a 1 MiB Content-Length header with zero body bytes and keep the
+    // socket open: invalid auth, bad Host, and unknown route must fail
+    // immediately without waiting for body bytes.
+    let pre_body_cases = [
+        (
+            format!(
+                "POST /v1/rooms/%23general/messages HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Authorization: Bearer not-a-real-token\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: 1048576\r\n\r\n"
+            ),
+            401u16,
+            "invalid bearer token",
+        ),
+        (
+            "POST /v1/rooms/%23general/messages HTTP/1.1\r\n\
+             Host: evil.example:7782\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 1048576\r\n\r\n"
+                .to_owned(),
+            403u16,
+            "bad Host header",
+        ),
+        (
+            format!(
+                "POST /v1/does-not-exist HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: 1048576\r\n\r\n"
+            ),
+            404u16,
+            "unknown route",
+        ),
+    ];
+
+    for (raw, expected_status, label) in pre_body_cases {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut status_line))
+            .await
+            .unwrap_or_else(|_| panic!("{label} timed out waiting for body read"))
+            .unwrap();
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("bad status line for {label}: {status_line:?}"))
+            .parse()
+            .unwrap();
+        assert_eq!(code, expected_status, "{label}: got {status_line:?}");
+    }
+
+    // Duplicate security-sensitive headers must be rejected with 400.
+    let dup_ct = format!(
+        "POST /v1/rooms/%23general/messages HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    );
+    assert_eq!(send_raw(addr, &dup_ct).await.status, 400);
+
+    let dup_csrf = format!(
+        "POST /v1/rooms/%23general/messages HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         X-Rex-Wave: 1\r\n\
+         X-Rex-Wave: 1\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    );
+    assert_eq!(send_raw(addr, &dup_csrf).await.status, 400);
 
     server.abort();
 }

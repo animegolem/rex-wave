@@ -7,61 +7,42 @@ pub mod input;
 pub mod kitty;
 pub mod overlay;
 pub mod richtext;
+mod runtime;
 pub mod scroll;
 pub mod sidebar;
 pub mod stage;
+pub mod theme;
+
+pub use runtime::{
+    StageLoader, load_stage_target, poll_connection, poll_watch_slot, run, run_with_connection,
+};
 
 use composer::Composer;
-use crossterm::{
-    event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event as CtEvent, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
-    },
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
 use input::{Action, Dir, EditOp, HitMap, Pane, Target};
-use kitty::{
-    CardPlacement, CellPx, GraphicsMode, KittyCompositor, Osc7501, TermOut, encode, program_status,
-};
+use kitty::{CardPlacement, GraphicsMode, Osc7501, TermOut};
 use overlay::Overlay;
-use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Position, Rect},
-};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use rex_wave_api::{
-    board::{BoardEnsure, BoardId, CardPatch, CardUpsert, LaneName, Title, project_board},
+    board::{BoardId, CardPatch, CardUpsert, LaneName, Title, project_board},
     config::ConfigSet,
     mail::{LetterPriority, MailPromote},
     notify::{InboxAck, InboxMarkRead, NotifyKind, NotifyState},
-    read::{Page, SidebarTreeSnapshot},
+    read::SidebarTreeSnapshot,
     room::{Body, RoomId, RoomPost, RoomRef},
     wave::{InteractionResolution, SteerDeliveryMode, WaveResolve, WaveTell},
     *,
 };
 use sidebar::{NodeKey, Sidebar};
 use stage::{
-    AgentInspector, HOVER_DEBOUNCE, INBOX_CARD_HEIGHT, INBOX_CARD_STRIDE, InboxView, KanbanView,
-    RoomView, SettingsView, Stage, StageRenderCtx, StageTarget, find_blocked_worker_for_room,
-    plan_for, target_for,
+    AgentInspector, INBOX_CARD_HEIGHT, INBOX_CARD_STRIDE, InboxView, KanbanView, RoomView,
+    SettingsView, Stage, StageRenderCtx, StageTarget, find_blocked_worker_for_room, plan_for,
+    target_for,
 };
-use std::{
-    cell::Cell,
-    collections::BTreeMap,
-    fmt,
-    io::{self, Write as _},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
-use tokio::sync::{mpsc, watch};
+use std::{cell::Cell, collections::BTreeMap, fmt};
 
-const ROOM_PAGE_LIMIT: u32 = 200;
+pub(crate) const ROOM_PAGE_LIMIT: u32 = 200;
 const DEFAULT_SIDEBAR_WIDTH: u16 = 38;
-const MIN_SIDEBAR_WIDTH: u16 = 18;
+pub(crate) const MIN_SIDEBAR_WIDTH: u16 = 18;
 const MAX_SIDEBAR_WIDTH: u16 = 80;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +170,9 @@ pub enum WatchSlot {
 pub enum ReplyTag {
     Sidebar,
     StageInitial(u64),
+    StageRefresh(u64),
     UserCommand,
+    SettingsCommand,
 }
 
 #[derive(Debug)]
@@ -207,7 +190,7 @@ fn inbox_viewport_rows(term_rows: u16) -> u16 {
     term_rows.saturating_sub(3).max(INBOX_CARD_HEIGHT)
 }
 
-fn max_sidebar_width(term_cols: u16) -> u16 {
+pub(crate) fn max_sidebar_width(term_cols: u16) -> u16 {
     term_cols
         .saturating_sub(24)
         .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
@@ -235,8 +218,22 @@ fn remember_project(model: &mut Model, key: &NodeKey) {
     }
 }
 
-fn is_transport_error(err: &ApiError) -> bool {
+pub(crate) fn is_transport_error(err: &ApiError) -> bool {
     matches!(err, ApiError::Transport(_))
+}
+
+fn is_settings_refresh_frame(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::Committed(env)
+            if matches!(
+                &env.event,
+                Event::Config(_)
+                    | Event::Presence(
+                        presence::PresenceEvent::TransportHealthChanged { .. }
+                    )
+            )
+    )
 }
 
 fn mark_transport_drop(model: &mut Model) {
@@ -331,7 +328,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 && model.connection == ConnectionState::Connected
             {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::StageInitial(model.stage_req_seq),
+                    tag: ReplyTag::StageRefresh(model.stage_req_seq),
                     cmd: WireCommand::ConfigShow(rex_wave_api::config::ConfigShow {}),
                 });
             }
@@ -350,7 +347,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
             }
             if mail_health_changed && matches!(model.active_target, StageTarget::Settings) {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::StageInitial(model.stage_req_seq),
+                    tag: ReplyTag::StageRefresh(model.stage_req_seq),
                     cmd: WireCommand::ConfigShow(rex_wave_api::config::ConfigShow {}),
                 });
             }
@@ -373,14 +370,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                         model.active_generation = generation;
                         model.has_focused_watch = true;
                         if matches!(model.stage, Stage::Settings(_))
-                            && let Frame::Committed(ref env) = *inner
-                            && matches!(
-                                &env.event,
-                                Event::Config(_)
-                                    | Event::Presence(
-                                        presence::PresenceEvent::TransportHealthChanged { .. }
-                                    )
-                            )
+                            && is_settings_refresh_frame(&inner)
                         {
                             should_refresh_settings = true;
                         }
@@ -390,14 +380,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
                 }
                 other => {
                     if matches!(model.stage, Stage::Settings(_))
-                        && let Frame::Committed(ref env) = other
-                        && matches!(
-                            &env.event,
-                            Event::Config(_)
-                                | Event::Presence(
-                                    presence::PresenceEvent::TransportHealthChanged { .. }
-                                )
-                        )
+                        && is_settings_refresh_frame(&other)
                     {
                         should_refresh_settings = true;
                     }
@@ -407,7 +390,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
             }
             if should_refresh_settings {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::StageInitial(model.stage_req_seq),
+                    tag: ReplyTag::StageRefresh(model.stage_req_seq),
                     cmd: WireCommand::ConfigShow(rex_wave_api::config::ConfigShow {}),
                 });
             }
@@ -417,12 +400,21 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
         }
         Msg::WatchClosed { watch, error } => match watch {
             WatchSlot::Tree => {
-                model.connection = ConnectionState::Disconnected;
-                let detail = match error {
-                    Some(e) => format!("daemon disconnected: {e}"),
-                    None => "daemon disconnected".to_owned(),
-                };
-                model.last_error = Some(detail);
+                if !model.has_connection_watch {
+                    model.connection = ConnectionState::Disconnected;
+                    let detail = match error {
+                        Some(e) => format!("daemon disconnected: {e}"),
+                        None => "daemon disconnected".to_owned(),
+                    };
+                    model.last_error = Some(detail);
+                } else if model.connection == ConnectionState::Connected {
+                    let detail = match error {
+                        Some(e) => format!("sidebar watch closed: {e}"),
+                        None => "sidebar watch closed".to_owned(),
+                    };
+                    model.last_error = Some(detail);
+                    effects.push(Effect::EnsureTreeWatch);
+                }
             }
             WatchSlot::Stage => match error {
                 Some(err) => {
@@ -482,26 +474,41 @@ pub fn update(model: &mut Model, msg: Msg) -> Vec<Effect> {
     effects
 }
 
+fn resolve_visible_pane(model: &Model, pane: Pane) -> Pane {
+    if model.sidebar_hidden && pane == Pane::Sidebar {
+        Pane::Stage
+    } else {
+        pane
+    }
+}
+
+fn leave_composer(model: &mut Model, next_focus: Pane) {
+    if matches!(
+        model.composer_target,
+        Some(ComposerTarget::ConfigKey { .. })
+    ) && let Stage::Settings(s) = &mut model.stage
+    {
+        let _ = s.composer.take();
+    }
+    model.composer_target = None;
+    model.focus = resolve_visible_pane(model, next_focus);
+}
+
 fn open_overlay(model: &mut Model, overlay: Overlay) {
     if model.focus != Pane::Overlay {
         model.prev_focus = if model.focus == Pane::Composer {
             Pane::Stage
         } else {
-            model.focus
+            resolve_visible_pane(model, model.focus)
         };
     }
-    model.composer_target = None;
+    leave_composer(model, Pane::Overlay);
     model.overlay = Some(overlay);
-    model.focus = Pane::Overlay;
 }
 
 fn close_overlay(model: &mut Model) {
     model.overlay = None;
-    model.focus = if model.sidebar_hidden && model.prev_focus == Pane::Sidebar {
-        Pane::Stage
-    } else {
-        model.prev_focus
-    };
+    model.focus = resolve_visible_pane(model, model.prev_focus);
 }
 
 fn open_composer(model: &mut Model) {
@@ -556,7 +563,7 @@ fn cycle_selected_setting(s: &SettingsView, effects: &mut Vec<Effect>) -> bool {
     match s.snapshot.config.next_cycled_value(spec.key) {
         Ok(rex_wave_api::config::CycleAction::Set(next_val)) => {
             effects.push(Effect::Call {
-                tag: ReplyTag::UserCommand,
+                tag: ReplyTag::SettingsCommand,
                 cmd: WireCommand::ConfigSet(ConfigSet {
                     key: spec.key.to_owned(),
                     value: next_val,
@@ -615,13 +622,16 @@ fn handle_action(model: &mut Model, action: Action, effects: &mut Vec<Effect>) {
         }
         Action::FocusPane(pane) => {
             model.overlay = None;
-            if pane != Pane::Composer {
-                model.composer_target = None;
-            }
             if pane == Pane::Sidebar && model.sidebar_hidden {
                 model.sidebar_hidden = false;
             }
-            model.focus = pane;
+            if pane != Pane::Composer {
+                leave_composer(model, pane);
+            } else if model.composer_target.is_some() {
+                model.focus = Pane::Composer;
+            } else {
+                open_composer(model);
+            }
         }
         Action::ToggleFold(key) => {
             let prev = model.sidebar.cursor.clone();
@@ -692,7 +702,7 @@ fn handle_action(model: &mut Model, action: Action, effects: &mut Vec<Effect>) {
         }
         Action::OpenSettings => {
             model.overlay = None;
-            model.composer_target = None;
+            leave_composer(model, Pane::Stage);
             model.sidebar.cursor = NodeKey::Settings;
             model.sidebar.hover = None;
             retarget_if_changed(model, StageTarget::Settings, effects);
@@ -847,18 +857,8 @@ fn handle_action(model: &mut Model, action: Action, effects: &mut Vec<Effect>) {
             }
         }
         Action::NewTask => {
-            if let Stage::Kanban(k) = &model.stage {
-                let lane = k
-                    .snapshot
-                    .lanes
-                    .get(k.cursor.0)
-                    .map(|l| l.lane.clone())
-                    .unwrap_or_else(|| LaneName::parse("todo").expect("valid lane"));
-                model.composer_target = Some(ComposerTarget::NewTask {
-                    board: k.snapshot.board.clone(),
-                    lane,
-                });
-                model.focus = Pane::Composer;
+            if matches!(model.stage, Stage::Kanban(_)) {
+                open_composer(model);
             }
         }
         Action::Open => handle_stage_open(model, effects),
@@ -909,15 +909,7 @@ fn handle_action(model: &mut Model, action: Action, effects: &mut Vec<Effect>) {
             if model.focus == Pane::Overlay {
                 close_overlay(model);
             } else if model.focus == Pane::Composer {
-                if matches!(
-                    model.composer_target,
-                    Some(ComposerTarget::ConfigKey { .. })
-                ) && let Some(buf) = active_composer_mut(&mut model.stage)
-                {
-                    let _ = buf.take();
-                }
-                model.composer_target = None;
-                model.focus = Pane::Stage;
+                leave_composer(model, Pane::Stage);
             } else {
                 match &mut model.stage {
                     Stage::Room(r) => {
@@ -998,13 +990,17 @@ fn handle_action(model: &mut Model, action: Action, effects: &mut Vec<Effect>) {
                 }
             }
             Pane::Sidebar => {
-                if lines < 0 {
-                    model.sidebar.scroll = model.sidebar.scroll.saturating_sub((-lines) as u16);
-                } else {
-                    model.sidebar.scroll = model.sidebar.scroll.saturating_add(lines as u16);
-                }
+                model
+                    .sidebar
+                    .scroll_by(lines, model.term_rows.saturating_sub(2));
             }
-            Pane::Stage | Pane::Composer => scroll_stage(&mut model.stage, lines),
+            Pane::Stage | Pane::Composer => {
+                scroll_stage(
+                    &mut model.stage,
+                    lines,
+                    inbox_viewport_rows(model.term_rows),
+                );
+            }
         },
     }
 }
@@ -1189,7 +1185,7 @@ fn handle_accelerator(model: &mut Model, key_ch: char, effects: &mut Vec<Effect>
                 && let Some(spec) = s.selected_spec()
             {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::UserCommand,
+                    tag: ReplyTag::SettingsCommand,
                     cmd: WireCommand::ConfigSet(ConfigSet {
                         key: spec.key.to_owned(),
                         value: None,
@@ -1198,7 +1194,7 @@ fn handle_accelerator(model: &mut Model, key_ch: char, effects: &mut Vec<Effect>
                 });
             } else if key_ch == 'r' {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::StageInitial(model.stage_req_seq),
+                    tag: ReplyTag::StageRefresh(model.stage_req_seq),
                     cmd: WireCommand::ConfigShow(rex_wave_api::config::ConfigShow {}),
                 });
             }
@@ -1243,7 +1239,7 @@ fn submit_composer(model: &mut Model, effects: &mut Vec<Effect>) {
         }
         let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         effects.push(Effect::Call {
-            tag: ReplyTag::UserCommand,
+            tag: ReplyTag::SettingsCommand,
             cmd: WireCommand::ConfigSet(ConfigSet {
                 key,
                 value,
@@ -1334,7 +1330,11 @@ fn handle_reply(
             };
         }
         (ReplyTag::StageInitial(_), Err(_)) => {}
-        (ReplyTag::UserCommand, Err(err)) => {
+        (ReplyTag::StageRefresh(seq), Err(err)) if seq == model.stage_req_seq => {
+            model.last_error = Some(err.to_string());
+        }
+        (ReplyTag::StageRefresh(_), Err(_)) => {}
+        (ReplyTag::SettingsCommand, Err(err)) => {
             let msg = err.to_string();
             if let Stage::Settings(existing) = &mut model.stage {
                 existing.status_banner = Some(format!("Error: {msg}"));
@@ -1345,6 +1345,9 @@ fn handle_reply(
                 }
             }
             model.last_error = Some(msg);
+        }
+        (ReplyTag::UserCommand, Err(err)) => {
+            model.last_error = Some(err.to_string());
         }
         (_, Err(err)) => {
             model.last_error = Some(err.to_string());
@@ -1357,7 +1360,9 @@ fn handle_reply(
                 effects.push(Effect::DebounceHover(model.sidebar.cursor.clone()));
             }
         }
-        (ReplyTag::StageInitial(seq), Ok(reply)) if seq == model.stage_req_seq => {
+        (ReplyTag::StageInitial(seq) | ReplyTag::StageRefresh(seq), Ok(reply))
+            if seq == model.stage_req_seq =>
+        {
             apply_stage_snapshot(model, reply);
         }
         (ReplyTag::UserCommand, Ok(WireReply::SetArchived(_))) => {
@@ -1372,7 +1377,7 @@ fn handle_reply(
                 r.selection = None;
             }
         }
-        (ReplyTag::UserCommand, Ok(WireReply::ConfigSet(snap))) => {
+        (ReplyTag::SettingsCommand | ReplyTag::UserCommand, Ok(WireReply::ConfigSet(snap))) => {
             if let Stage::Settings(existing) = &mut model.stage {
                 existing.pending_draft = None;
                 existing.update_snapshot(snap);
@@ -1406,7 +1411,7 @@ fn handle_reply(
             };
             if let Some(cmd) = refresh_cmd {
                 effects.push(Effect::Call {
-                    tag: ReplyTag::StageInitial(model.stage_req_seq),
+                    tag: ReplyTag::StageRefresh(model.stage_req_seq),
                     cmd,
                 });
             }
@@ -1454,7 +1459,7 @@ fn apply_stage_snapshot(model: &mut Model, reply: WireReply) {
                     && &existing.wave == wave
                     && &existing.role == role
                 {
-                    existing.page = tp;
+                    existing.replace_page(tp);
                 } else {
                     model.stage = Stage::Agent(AgentInspector::new(wave.clone(), role.clone(), tp));
                 }
@@ -1484,9 +1489,16 @@ fn retarget_if_changed(model: &mut Model, next: StageTarget, effects: &mut Vec<E
         model.active_generation = model.active_generation.next();
         model.has_focused_watch = false;
     }
-    model.composer_target = None;
+    if model.focus == Pane::Overlay {
+        close_overlay(model);
+    } else {
+        model.overlay = None;
+    }
     if model.focus == Pane::Composer {
-        model.focus = Pane::Sidebar;
+        leave_composer(model, Pane::Sidebar);
+    } else {
+        model.composer_target = None;
+        model.focus = resolve_visible_pane(model, model.focus);
     }
     model.stage = match &next {
         StageTarget::Summary { key } => Stage::Summary(key.clone()),
@@ -1644,15 +1656,9 @@ fn move_in_stage(
     }
 }
 
-fn scroll_stage(stage: &mut Stage, lines: i16) {
+fn scroll_stage(stage: &mut Stage, lines: i16, inbox_vp_rows: u16) {
     match stage {
-        Stage::Inbox(v) => {
-            if lines < 0 {
-                v.scroll = v.scroll.saturating_sub((-lines) as u16);
-            } else {
-                v.scroll = v.scroll.saturating_add(lines as u16);
-            }
-        }
+        Stage::Inbox(v) => v.scroll_by(lines, inbox_vp_rows),
         Stage::Room(v) => v.scroll.by(i32::from(lines)),
         Stage::Agent(v) => v.scroll.by(i32::from(lines)),
         Stage::Settings(v) => v.scroll.by(i32::from(lines)),
@@ -1755,546 +1761,5 @@ pub fn view(
         && let Some((cx, cy)) = cursor_out.get()
     {
         frame.set_cursor_position(Position::new(cx, cy));
-    }
-}
-
-/// Polls an active `FrameStream` slot, clearing `*slot = None` immediately on
-/// `None` or `Err` so a completed `Unfold` stream is never polled a second time.
-pub async fn poll_watch_slot(slot: &mut Option<FrameStream>, watch: WatchSlot) -> Msg {
-    let Some(stream) = slot.as_mut() else {
-        return std::future::pending().await;
-    };
-    match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        Some(Ok(frame)) => Msg::Frame { watch, frame },
-        Some(Err(err)) => {
-            *slot = None;
-            Msg::WatchClosed {
-                watch,
-                error: Some(err),
-            }
-        }
-        None => {
-            *slot = None;
-            Msg::WatchClosed { watch, error: None }
-        }
-    }
-}
-
-type StageLoadRequest = (u64, SidebarTreeSnapshot, StageTarget);
-
-/// Serialized, preemptible background stage loader. Because the daemon owns one
-/// `Interest::Stage` watch slot per session, running at most one `load_stage_target`
-/// at a time and cancelling an in-flight load as soon as `retarget` publishes a newer
-/// `seq` keeps the UI loop non-blocking without letting an older slow open steal the
-/// server's stage watch slot after a newer target has settled.
-pub struct StageLoader {
-    tx: watch::Sender<Option<StageLoadRequest>>,
-    latest_seq: Arc<AtomicU64>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl StageLoader {
-    pub fn new<C: Client + Clone + 'static>(client: C, msg_tx: mpsc::UnboundedSender<Msg>) -> Self {
-        let (tx, mut rx) = watch::channel::<Option<StageLoadRequest>>(None);
-        let latest_seq = Arc::new(AtomicU64::new(0));
-        let seq_ref = latest_seq.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-                loop {
-                    let Some((seq, overview, target)) = rx.borrow_and_update().clone() else {
-                        break;
-                    };
-                    if matches!(target, StageTarget::Summary { .. })
-                        || seq_ref.load(Ordering::Acquire) != seq
-                    {
-                        break;
-                    }
-                    let outcome = tokio::select! {
-                        biased;
-                        changed = rx.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                        out = load_stage_target_checked(&client, &overview, &target, &seq_ref, seq) => out,
-                    };
-                    if let Some((initial_res, watch_res)) = outcome
-                        && seq_ref.load(Ordering::Acquire) == seq
-                    {
-                        let _ = msg_tx.send(Msg::StageWatchOpened {
-                            seq,
-                            watch: watch_res.map(|opt| opt.map(OpenedWatch)),
-                        });
-                        if let Some(result) = initial_res {
-                            let _ = msg_tx.send(Msg::Reply {
-                                tag: ReplyTag::StageInitial(seq),
-                                result,
-                            });
-                        }
-                    }
-                    break;
-                }
-            }
-        });
-        Self {
-            tx,
-            latest_seq,
-            handle,
-        }
-    }
-
-    pub fn retarget(&self, seq: u64, overview: SidebarTreeSnapshot, target: StageTarget) {
-        self.latest_seq.store(seq, Ordering::Release);
-        let _ = self.tx.send(Some((seq, overview, target)));
-    }
-}
-
-impl Drop for StageLoader {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
-
-async fn load_stage_target_checked<C: Client>(
-    client: &C,
-    overview: &SidebarTreeSnapshot,
-    target: &StageTarget,
-    latest_seq: &AtomicU64,
-    seq: u64,
-) -> Option<(
-    Option<Result<WireReply, ApiError>>,
-    Result<Option<FrameStream>, ApiError>,
-)> {
-    if latest_seq.load(Ordering::Acquire) != seq {
-        return None;
-    }
-    let out = load_stage_target_with_guard(client, overview, target, || {
-        latest_seq.load(Ordering::Acquire) == seq
-    })
-    .await;
-    (latest_seq.load(Ordering::Acquire) == seq).then_some(out)
-}
-
-/// Loads initial stage data and opens the matching server `Interest::Stage` watch.
-/// For rooms, pages `Read` forward to the current head first and starts the watch
-/// from the returned `Cursor` so rooms longer than one page never skip entries.
-pub async fn load_stage_target<C: Client>(
-    client: &C,
-    overview: &SidebarTreeSnapshot,
-    target: &StageTarget,
-) -> (
-    Option<Result<WireReply, ApiError>>,
-    Result<Option<FrameStream>, ApiError>,
-) {
-    load_stage_target_with_guard(client, overview, target, || true).await
-}
-
-async fn load_stage_target_with_guard<C: Client, F: Fn() -> bool>(
-    client: &C,
-    overview: &SidebarTreeSnapshot,
-    target: &StageTarget,
-    still_current: F,
-) -> (
-    Option<Result<WireReply, ApiError>>,
-    Result<Option<FrameStream>, ApiError>,
-) {
-    if let StageTarget::Room { room } = target {
-        let stream_id = StreamId::Room { room: room.clone() };
-        let mut after = Seq::ORIGIN;
-        let mut all_entries = Vec::new();
-        let mut cursor = Cursor::default();
-
-        loop {
-            if !still_current() {
-                return (None, Ok(None));
-            }
-            let res = client
-                .call_wire(WireCommand::Read(read::Read::stream(
-                    stream_id.clone(),
-                    after,
-                    Some(ROOM_PAGE_LIMIT),
-                )))
-                .await;
-            match res {
-                Ok(WireReply::Read(page)) => {
-                    let count = page.entries.len();
-                    if let Some(last) = page.entries.last() {
-                        after = last.seq;
-                    }
-                    cursor.advance(&stream_id, after);
-                    all_entries.extend(page.entries);
-                    if count < ROOM_PAGE_LIMIT as usize {
-                        break;
-                    }
-                }
-                Ok(other) => {
-                    return (
-                        Some(Err(ApiError::ReplyMismatch {
-                            expected: "read".to_owned(),
-                            got: format!("{other:?}"),
-                        })),
-                        Ok(None),
-                    );
-                }
-                Err(e) => return (Some(Err(e)), Ok(None)),
-            }
-        }
-
-        if !still_current() {
-            return (None, Ok(None));
-        }
-        let watch_interest = target
-            .to_watch_interest(overview, client.me())
-            .expect("StageTarget::Room produces a stage watch interest");
-        let watch_res = client.watch(watch_interest, cursor.clone()).await.map(Some);
-        let total_count = all_entries.len();
-        let initial = WireReply::Read(Page {
-            entries: all_entries,
-            cursor,
-            timed_out: false,
-            total_count,
-            truncated: false,
-        });
-        return (Some(Ok(initial)), watch_res);
-    }
-
-    let plan = plan_for(target, overview, client.me());
-    if !still_current() {
-        return (None, Ok(None));
-    }
-    let watch_res = match plan.watch {
-        Some((interest, cursor)) => client.watch(interest, cursor).await.map(Some),
-        None => Ok(None),
-    };
-    if !still_current() {
-        return (None, Ok(None));
-    }
-    let initial_res = match plan.initial {
-        Some(WireCommand::BoardView(bv)) => {
-            match client.call_wire(WireCommand::BoardView(bv.clone())).await {
-                Err(ApiError::NotFound { .. }) => {
-                    let _ = client
-                        .call_wire(WireCommand::BoardEnsure(BoardEnsure {
-                            board: bv.board.clone(),
-                            lanes: None,
-                        }))
-                        .await;
-                    Some(client.call_wire(WireCommand::BoardView(bv)).await)
-                }
-                other => Some(other),
-            }
-        }
-        Some(cmd) => Some(client.call_wire(cmd).await),
-        None => None,
-    };
-    (initial_res, watch_res)
-}
-
-/// Polls a transport connection watch receiver, clearing `*rx = None` once the
-/// channel closes so the event loop never busy-spins on a closed watch.
-pub async fn poll_connection(rx: &mut Option<watch::Receiver<bool>>) -> Msg {
-    let Some(sub) = rx.as_mut() else {
-        return std::future::pending().await;
-    };
-    match sub.changed().await {
-        Ok(()) => Msg::ConnectionChanged(*sub.borrow_and_update()),
-        Err(_) => {
-            *rx = None;
-            Msg::ConnectionClosed
-        }
-    }
-}
-
-pub async fn run<C: Client + Clone + 'static>(client: C) -> io::Result<()> {
-    run_inner(client, None).await
-}
-
-pub async fn run_with_connection<C: Client + Clone + 'static>(
-    client: C,
-    connection: watch::Receiver<bool>,
-) -> io::Result<()> {
-    run_inner(client, Some(connection)).await
-}
-
-async fn run_inner<C: Client + Clone + 'static>(
-    client: C,
-    connection: Option<watch::Receiver<bool>>,
-) -> io::Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
-    let _ = execute!(
-        stdout,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let compositor = KittyCompositor::new(CellPx::default());
-    let res = run_loop(&mut terminal, client, connection, compositor).await;
-
-    let shutdown = KittyCompositor::new(CellPx::default()).shutdown_bytes();
-    let out = terminal.backend_mut();
-    let _ = out.write_all(&shutdown);
-    let _ = execute!(out, PopKeyboardEnhancementFlags);
-    let _ = execute!(
-        out,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    );
-    let _ = out.flush();
-    let _ = disable_raw_mode();
-
-    res
-}
-
-async fn run_loop<C: Client + Clone + 'static>(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    client: C,
-    mut conn_rx: Option<watch::Receiver<bool>>,
-    mut compositor: KittyCompositor,
-) -> io::Result<()> {
-    let initial_overview = match client
-        .call_wire(WireCommand::Sidebar(read::Sidebar::default()))
-        .await
-    {
-        Ok(WireReply::Sidebar(s)) => s,
-        _ => SidebarTreeSnapshot::default(),
-    };
-
-    let mut model = Model::new(client.me().clone(), initial_overview);
-    if let Some(rx) = conn_rx.as_mut() {
-        model.has_connection_watch = true;
-        model.connection = if *rx.borrow_and_update() {
-            ConnectionState::Connected
-        } else {
-            ConnectionState::Reconnecting
-        };
-    }
-    if let Ok(sz) = terminal.size() {
-        model.term_cols = sz.width;
-        model.term_rows = sz.height;
-        model.sidebar_width = model
-            .sidebar_width
-            .clamp(MIN_SIDEBAR_WIDTH, max_sidebar_width(sz.width));
-    }
-    let mut hits = HitMap::default();
-    let mut cards = Vec::new();
-
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<CtEvent>();
-    std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if ev_tx.send(ev).is_err() {
-                break;
-            }
-        }
-    });
-
-    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Msg>();
-    let stage_loader = StageLoader::new(client.clone(), msg_tx.clone());
-
-    let mut tree_watch = match client.watch(Interest::Sidebar, Cursor::live()).await {
-        Ok(s) => Some(s),
-        Err(e) => {
-            if !model.has_connection_watch {
-                model.connection = if is_transport_error(&e) {
-                    ConnectionState::Reconnecting
-                } else {
-                    ConnectionState::Disconnected
-                };
-            }
-            model.last_error = Some(format!("sidebar watch: {e}"));
-            None
-        }
-    };
-    let mut opening_tree_watch = false;
-    let mut stage_watch: Option<FrameStream> = None;
-    let mut hover_deadline: Option<(tokio::time::Instant, NodeKey)> = None;
-    let mut settings_poll_deadline: Option<tokio::time::Instant> = None;
-
-    stage_loader.retarget(
-        model.stage_req_seq,
-        model.sidebar_snapshot.clone(),
-        model.active_target.clone(),
-    );
-
-    loop {
-        let usage_bar = if model.overlay.is_some() {
-            None
-        } else {
-            model.stage.active_usage_bar()
-        };
-        let pre = compositor.prepare_pre_draw(model.graphics, usage_bar);
-        terminal.backend_mut().write_all(&pre)?;
-        terminal.draw(|frame| view(&model, frame, &mut hits, &mut cards))?;
-        let post = compositor.finish_post_draw(
-            model.graphics,
-            &cards,
-            &program_status(&model.sidebar_snapshot),
-        );
-        terminal.backend_mut().write_all(&post)?;
-        terminal.backend_mut().flush()?;
-
-        if model.quit {
-            break;
-        }
-
-        let in_settings = matches!(model.stage, Stage::Settings(_))
-            && model.connection == ConnectionState::Connected;
-        if in_settings {
-            if settings_poll_deadline.is_none() {
-                settings_poll_deadline =
-                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
-            }
-        } else {
-            settings_poll_deadline = None;
-        }
-
-        let incoming: Option<Msg> = tokio::select! {
-            biased;
-            m = poll_connection(&mut conn_rx) => Some(m),
-            Some(ct_ev) = ev_rx.recv() => match ct_ev {
-                CtEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                    input::key_action(k, model.focus, &model.sidebar.cursor).map(Msg::Action)
-                }
-                CtEvent::Paste(text) if model.focus == Pane::Composer => {
-                    Some(Msg::Action(Action::Paste(text)))
-                }
-                CtEvent::Mouse(m) => input::mouse_action(m, &hits).map(Msg::Action),
-                CtEvent::Resize(cols, rows) => {
-                    compositor.invalidate_textures();
-                    Some(Msg::Resize { cols, rows })
-                }
-                _ => None,
-            },
-            Some(m) = msg_rx.recv() => Some(m),
-            m = poll_watch_slot(&mut tree_watch, WatchSlot::Tree) => Some(m),
-            m = poll_watch_slot(&mut stage_watch, WatchSlot::Stage) => Some(m),
-            key = wait_hover(&mut hover_deadline) => Some(Msg::HoverSettled(key)),
-            () = wait_settings_poll(&mut settings_poll_deadline) => Some(Msg::SettingsPoll),
-        };
-
-        if let Some(msg) = incoming {
-            let msg = match msg {
-                Msg::StageWatchOpened {
-                    seq,
-                    watch: Ok(stream_opt),
-                } => {
-                    if seq == model.stage_req_seq {
-                        stage_watch = stream_opt.map(|w| w.0);
-                    }
-                    continue;
-                }
-                Msg::TreeWatchOpened(res) => {
-                    opening_tree_watch = false;
-                    match res {
-                        Ok(w) => {
-                            tree_watch = Some(w.0);
-                            continue;
-                        }
-                        Err(err) => Msg::TreeWatchOpened(Err(err)),
-                    }
-                }
-                other => other,
-            };
-            let effects = update(&mut model, msg);
-            for effect in effects {
-                match effect {
-                    Effect::Call { tag, cmd } => {
-                        let c = client.clone();
-                        let tx = msg_tx.clone();
-                        tokio::spawn(async move {
-                            let result = c.call_wire(cmd).await;
-                            let _ = tx.send(Msg::Reply { tag, result });
-                        });
-                    }
-                    Effect::CallBatch { cmds } => {
-                        let c = client.clone();
-                        let tx = msg_tx.clone();
-                        tokio::spawn(async move {
-                            let mut last = None;
-                            for cmd in cmds {
-                                let res = c.call_wire(cmd).await;
-                                let failed = res.is_err();
-                                last = Some(res);
-                                if failed {
-                                    break;
-                                }
-                            }
-                            if let Some(result) = last {
-                                let _ = tx.send(Msg::Reply {
-                                    tag: ReplyTag::UserCommand,
-                                    result,
-                                });
-                            }
-                        });
-                    }
-                    Effect::EnsureTreeWatch => {
-                        if tree_watch.is_none() && !opening_tree_watch {
-                            opening_tree_watch = true;
-                            let c = client.clone();
-                            let tx = msg_tx.clone();
-                            tokio::spawn(async move {
-                                let res = c.watch(Interest::Sidebar, Cursor::live()).await;
-                                let _ = tx.send(Msg::TreeWatchOpened(res.map(OpenedWatch)));
-                            });
-                        }
-                    }
-                    Effect::Retarget(target) => {
-                        stage_watch = None;
-                        stage_loader.retarget(
-                            model.stage_req_seq,
-                            model.sidebar_snapshot.clone(),
-                            target,
-                        );
-                    }
-                    Effect::DebounceHover(key) => {
-                        hover_deadline = Some((tokio::time::Instant::now() + HOVER_DEBOUNCE, key));
-                    }
-                    Effect::Terminal(term_out) => {
-                        let bytes = encode(&term_out, CellPx::default(), None);
-                        terminal.backend_mut().write_all(&bytes)?;
-                    }
-                    Effect::Quit => {
-                        model.quit = true;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-async fn wait_hover(hover: &mut Option<(tokio::time::Instant, NodeKey)>) -> NodeKey {
-    match *hover {
-        Some((deadline, ref key)) => {
-            let k = key.clone();
-            tokio::time::sleep_until(deadline).await;
-            *hover = None;
-            k
-        }
-        None => std::future::pending().await,
-    }
-}
-
-async fn wait_settings_poll(deadline: &mut Option<tokio::time::Instant>) {
-    match *deadline {
-        Some(target) => {
-            tokio::time::sleep_until(target).await;
-            *deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
-        }
-        None => std::future::pending().await,
     }
 }

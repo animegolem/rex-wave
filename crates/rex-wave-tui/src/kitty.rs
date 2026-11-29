@@ -619,6 +619,15 @@ pub fn program_status(sidebar: &SidebarTreeSnapshot) -> Osc7501 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContextBarSig {
+    cols: u16,
+    used_tokens: u64,
+    model_context_window: u64,
+    auto_compact_at_tokens: Option<u64>,
+    categories: Vec<(ContextCategoryKind, u64)>,
+}
+
 /// Tracks uploaded GPU textures and active `z=-1` placements across frames so
 /// scrolling or switching stages emits minimal `a=p` crops and `a=d,d=i` unplaces.
 #[derive(Default)]
@@ -626,7 +635,7 @@ pub struct KittyCompositor {
     cell: CellPx,
     uploaded_cards: BTreeMap<CardTone, (u32, u32)>,
     placed_cards: BTreeMap<(ImageId, u32), (CardPlacement, Clip)>,
-    uploaded_bar: Option<(u16, u64, u64, Option<u64>, usize)>,
+    uploaded_bar: Option<ContextBarSig>,
     last_osc: Option<Osc7501>,
 }
 
@@ -654,14 +663,18 @@ impl KittyCompositor {
             && let Some((cols, usage)) = usage_bar
             && cols > 0
         {
-            let sig = (
+            let sig = ContextBarSig {
                 cols,
-                usage.used_tokens,
-                usage.model_context_window,
-                usage.auto_compact_at_tokens,
-                usage.categories.len(),
-            );
-            if self.uploaded_bar != Some(sig) {
+                used_tokens: usage.used_tokens,
+                model_context_window: usage.model_context_window,
+                auto_compact_at_tokens: usage.auto_compact_at_tokens,
+                categories: usage
+                    .categories
+                    .iter()
+                    .map(|c| (c.kind, c.tokens))
+                    .collect(),
+            };
+            if self.uploaded_bar.as_ref() != Some(&sig) {
                 let w_px = u32::from(cols) * u32::from(self.cell.w.max(1));
                 let h_px = u32::from(self.cell.h.max(1));
                 let rgba = render_context_bar_rgba(w_px, h_px, usage);

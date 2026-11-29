@@ -2,10 +2,9 @@
 
 use crate::common;
 
-use common::{fresh_dir, rex_wave_at};
+use common::{ChildGuard, fresh_dir, rex_wave_at, wait_for_socket};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const DAEMON_MOCK_ACP: &str = r##"#!/usr/bin/env python3
@@ -76,26 +75,6 @@ for raw in sys.stdin:
         })
 "##;
 
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for_socket(sock: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if std::os::unix::net::UnixStream::connect(sock).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("daemon socket {} never became connectable", sock.display());
-}
-
 #[test]
 fn daemon_runner_acp_spawns_authenticates_worker_and_retires() {
     let dir = fresh_dir("acp-e2e");
@@ -135,7 +114,7 @@ fn daemon_runner_acp_spawns_authenticates_worker_and_retires() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let _daemon = KillOnDrop(daemon_cmd.spawn().expect("spawn daemon"));
+    let _daemon = ChildGuard(daemon_cmd.spawn().expect("spawn daemon"));
     wait_for_socket(&sock, Duration::from_secs(10));
 
     let start = rex_wave_at(&sock)
@@ -412,7 +391,7 @@ fn daemon_bb_mode_still_routes_explicit_acp_opencode_workers() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let _daemon = KillOnDrop(daemon_cmd.spawn().expect("spawn daemon"));
+    let _daemon = ChildGuard(daemon_cmd.spawn().expect("spawn daemon"));
     wait_for_socket(&sock, Duration::from_secs(10));
 
     let start = rex_wave_at(&sock)

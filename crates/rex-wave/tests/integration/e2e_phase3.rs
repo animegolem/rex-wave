@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader as StdBufReader};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -15,15 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::common;
-use common::{DirGuard, fresh_dir, rex_wave, rex_wave_at, t3_home, write_house_profile};
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use common::{
+    ChildGuard, DirGuard, fresh_dir, rex_wave, rex_wave_at, send_http as http_request, t3_home,
+    write_house_profile,
+};
 
 /// The house profile the seeding soaks run under: a seat witness, one
 /// permanently excluded pane, and canonical alias folds.
@@ -534,66 +529,6 @@ impl IsolatedDaemon {
                 String::from_utf8_lossy(&out.stdout)
             )
         })
-    }
-}
-
-struct HttpReply {
-    status: u16,
-    body: Vec<u8>,
-}
-
-impl HttpReply {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
-            panic!(
-                "invalid http json (status={}): {e}: {}",
-                self.status,
-                String::from_utf8_lossy(&self.body)
-            )
-        })
-    }
-}
-
-async fn http_request(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    extra_headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> HttpReply {
-    let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
-    for (k, v) in extra_headers {
-        raw.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(b) = body {
-        raw.push_str(&format!("Content-Length: {}\r\n\r\n{b}", b.len()));
-    } else {
-        raw.push_str("\r\n");
-    }
-
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(raw.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response header boundary");
-    let head = std::str::from_utf8(&buf[..sep]).unwrap();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    HttpReply {
-        status,
-        body: buf[sep + 4..].to_vec(),
     }
 }
 
@@ -2794,7 +2729,11 @@ fn shadow_watch_refuses_a_log_swapped_for_a_symlink_mid_run() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(!status.success(), "append through a symlink must fail");
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "append through a symlink must refuse with exit code 2"
+    );
     assert_eq!(
         std::fs::read_to_string(&victim).unwrap(),
         "keep\n",

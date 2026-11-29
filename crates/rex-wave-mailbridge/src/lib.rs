@@ -38,7 +38,8 @@ pub use frontmatter::{
     yaml_quote, yaml_quote_if_needed, yaml_quote_inline,
 };
 pub use legacy::{
-    BellCourier, SandboxRoot, bell_meta, project, render_letter, serve_wake_bell_sink, wake_id,
+    BellCourier, SandboxRoot, bell_meta, bind_wake_bell_sink, project, render_letter,
+    serve_wake_bell_sink, serve_wake_bell_sink_listener, wake_id,
 };
 pub use mail::{
     AckTargetResolution, ClaimedDropFile, CommittedAckRecord, CommittedMailEntry,

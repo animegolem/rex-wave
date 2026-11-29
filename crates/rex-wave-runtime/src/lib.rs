@@ -40,7 +40,8 @@ mod sidebar;
 
 pub use actor::Registry;
 pub use config::{
-    ConfigDecider, ConfigHook, ConfigService, ConfigState, replay_config_from_journal,
+    ConfigDecider, ConfigExportPlan, ConfigHook, ConfigService, ConfigState,
+    replay_config_from_journal,
 };
 pub use feed_router::{FeedRouter, ThreadIdResolver, fallback_parked_room_and_since};
 pub use hub::Hub;
@@ -422,14 +423,15 @@ mod tests {
                 _current: &'a RexConfig,
                 _next: &'a RexConfig,
                 _will_export: bool,
-            ) -> BoxFut<'a, Result<(), ApiError>> {
-                Box::pin(async { Ok(()) })
+            ) -> BoxFut<'a, Result<Option<ConfigExportPlan>, ApiError>> {
+                Box::pin(async { Ok(None) })
             }
-            fn on_committed(
-                &self,
+            fn on_committed<'a>(
+                &'a self,
                 _head: Seq,
-                _config: &RexConfig,
-            ) -> BoxFut<'_, Result<(), ApiError>> {
+                _config: &'a RexConfig,
+                _plan: Option<ConfigExportPlan>,
+            ) -> BoxFut<'a, Result<(), ApiError>> {
                 let fail = self.fail_commit.load(Ordering::SeqCst);
                 Box::pin(async move {
                     if fail {
