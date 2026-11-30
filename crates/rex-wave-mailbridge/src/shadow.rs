@@ -3,9 +3,7 @@
 //! `run_shadow_pass`). Zero write paths exist in this module.
 
 use crate::acks::{AckIndex, AcksParseReport, AliasMap, parse_acks_jsonl};
-use crate::frontmatter::{
-    FrontmatterDoc, RecipientCandidate, is_receipt_only_entry, parse_recipient_list,
-};
+use crate::frontmatter::ParsedLetterHeaders;
 use crate::presence::{
     IncarnationAffinity, PresenceState, select_binding_for_delivery, sender_delivery_notice,
 };
@@ -571,58 +569,6 @@ impl ScannedLetter {
     }
 }
 
-#[derive(Default)]
-struct ShadowFrontmatter {
-    from: Option<String>,
-    authors: Vec<RecipientCandidate>,
-    to: Vec<RecipientCandidate>,
-    cc: Vec<RecipientCandidate>,
-    subject: Option<String>,
-    id: Option<String>,
-    date_ms: Option<String>,
-    date: Option<String>,
-    ts: Option<String>,
-    in_reply_to: Option<String>,
-    receipt_only: bool,
-}
-
-fn parse_shadow_frontmatter(text: &str) -> ShadowFrontmatter {
-    let mut fm = ShadowFrontmatter::default();
-    let entries = FrontmatterDoc::parse_headers_lenient(text);
-    if entries.is_empty() {
-        return fm;
-    }
-
-    for entry in entries {
-        let key = entry.key.to_ascii_lowercase();
-        let val = entry.value;
-        if val.is_empty() {
-            continue;
-        }
-        match key.as_str() {
-            "from" | "author" => {
-                fm.authors.extend(parse_recipient_list(&val));
-                if fm.from.is_none() || key == "from" {
-                    fm.from = Some(val);
-                }
-            }
-            "to" => fm.to.extend(parse_recipient_list(&val)),
-            "cc" => fm.cc.extend(parse_recipient_list(&val)),
-            "subject" => fm.subject = Some(val),
-            "id" => fm.id = Some(val),
-            "date_ms" => fm.date_ms = Some(val),
-            "date" => fm.date = Some(val),
-            "ts" => fm.ts = Some(val),
-            "in_reply_to" => fm.in_reply_to = Some(val),
-            other if is_receipt_only_entry(other, &val) => {
-                fm.receipt_only = true;
-            }
-            _ => {}
-        }
-    }
-    fm
-}
-
 fn read_scanned_letter_raw(
     path: &Path,
     rel_path: &str,
@@ -640,7 +586,7 @@ fn read_scanned_letter_raw(
         .map(|d| UnixMs(d.as_millis() as u64));
 
     let text = String::from_utf8_lossy(&bytes);
-    let fm = parse_shadow_frontmatter(&text);
+    let fm = ParsedLetterHeaders::parse_lenient(&text);
     let parsed_time = extract_letter_timestamp_detailed(
         rel_path,
         fm.id.as_deref(),

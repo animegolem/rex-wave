@@ -416,6 +416,80 @@ pub fn is_receipt_only_entry(key_lower: &str, val: &str) -> bool {
     }
 }
 
+/// Leniently parsed frontmatter headers shared by legacy sandbox projection
+/// and read-only shadow interchange scanning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedLetterHeaders {
+    pub from: Option<String>,
+    pub authors: Vec<RecipientCandidate>,
+    pub to_first: Option<String>,
+    pub to: Vec<RecipientCandidate>,
+    pub cc: Vec<RecipientCandidate>,
+    pub subject: Option<String>,
+    pub topic: Option<String>,
+    pub round: Option<u32>,
+    pub priority: Option<String>,
+    pub id: Option<String>,
+    pub date_ms: Option<String>,
+    pub date: Option<String>,
+    pub ts: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub receipt_only: bool,
+}
+
+impl ParsedLetterHeaders {
+    pub fn parse_lenient(text: &str) -> Self {
+        let mut fm = Self::default();
+        let entries = FrontmatterDoc::parse_headers_lenient(text);
+        if entries.is_empty() {
+            return fm;
+        }
+        for entry in entries {
+            let key = entry.key.to_ascii_lowercase();
+            let val = entry.value;
+            if val.is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "from" | "author" => {
+                    fm.authors.extend(parse_recipient_list(&val));
+                    if fm.from.is_none() || key == "from" {
+                        fm.from = Some(val);
+                    }
+                }
+                "to" => {
+                    let first = val
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .split(',')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !first.is_empty() {
+                        fm.to_first = Some(unquote_yaml(first));
+                    }
+                    fm.to.extend(parse_recipient_list(&val));
+                }
+                "cc" => fm.cc.extend(parse_recipient_list(&val)),
+                "subject" => fm.subject = Some(val),
+                "topic" => fm.topic = Some(val),
+                "round" => fm.round = val.parse::<u32>().ok(),
+                "priority" => fm.priority = Some(val.to_ascii_lowercase()),
+                "id" => fm.id = Some(val),
+                "date_ms" => fm.date_ms = Some(val),
+                "date" => fm.date = Some(val),
+                "ts" => fm.ts = Some(val),
+                "in_reply_to" => fm.in_reply_to = Some(val),
+                other if is_receipt_only_entry(other, &val) => {
+                    fm.receipt_only = true;
+                }
+                _ => {}
+            }
+        }
+        fm
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

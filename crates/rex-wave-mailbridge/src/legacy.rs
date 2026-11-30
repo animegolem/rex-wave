@@ -4,7 +4,7 @@
 
 use crate::acks;
 use crate::bridge::bell_digest16;
-use crate::frontmatter::{FrontmatterDoc, unquote_yaml, yaml_quote_inline};
+use crate::frontmatter::yaml_quote_inline;
 use crate::shadow;
 use crate::{
     MARKER_FILE, MAX_ACK_LINE_BYTES, MAX_BELL_FILE_BYTES, MAX_HTTP_BODY, MAX_HTTP_HEADER,
@@ -441,67 +441,6 @@ pub fn render_letter(req: &MailPromote, by: &Principal, entries: &[Envelope]) ->
     (file_name, out.into_bytes())
 }
 
-#[derive(Default)]
-struct Frontmatter {
-    from: Option<String>,
-    to: Option<String>,
-    subject: Option<String>,
-    topic: Option<String>,
-    round: Option<u32>,
-    priority: Option<String>,
-    id: Option<String>,
-    date_ms: Option<String>,
-    date: Option<String>,
-    ts: Option<String>,
-    in_reply_to: Option<String>,
-}
-
-fn parse_frontmatter(text: &str) -> Frontmatter {
-    let mut fm = Frontmatter::default();
-    let entries = FrontmatterDoc::parse_headers_lenient(text);
-    if entries.is_empty() {
-        return fm;
-    }
-
-    for entry in entries {
-        let key = entry.key.to_ascii_lowercase();
-        let val = entry.value;
-        if val.is_empty() {
-            continue;
-        }
-        match key.as_str() {
-            "from" | "author" => {
-                if fm.from.is_none() || key == "from" {
-                    fm.from = Some(val);
-                }
-            }
-            "to" => {
-                let first = val
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !first.is_empty() {
-                    fm.to = Some(unquote_yaml(first));
-                }
-            }
-            "subject" => fm.subject = Some(val),
-            "topic" => fm.topic = Some(val),
-            "round" => fm.round = val.parse::<u32>().ok(),
-            "priority" => fm.priority = Some(val.to_ascii_lowercase()),
-            "id" => fm.id = Some(val),
-            "date_ms" => fm.date_ms = Some(val),
-            "date" => fm.date = Some(val),
-            "ts" => fm.ts = Some(val),
-            "in_reply_to" => fm.in_reply_to = Some(val),
-            _ => {}
-        }
-    }
-    fm
-}
-
 fn truncate_label(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (idx, ch) in raw.chars().filter(|c| !c.is_control()).enumerate() {
@@ -627,7 +566,7 @@ pub fn project(root: &SandboxRoot, path: &Path, bytes: &[u8]) -> Result<MailboxI
     let (abs_path, rel_path, exists) = root.confine(path)?;
     let sha256 = sha256_bytes(bytes);
     let text = String::from_utf8_lossy(bytes);
-    let fm = parse_frontmatter(&text);
+    let fm = crate::frontmatter::ParsedLetterHeaders::parse_lenient(&text);
 
     let box_seat = rel_path
         .split_once('/')
@@ -637,7 +576,7 @@ pub fn project(root: &SandboxRoot, path: &Path, bytes: &[u8]) -> Result<MailboxI
 
     let to = box_seat
         .or_else(|| {
-            fm.to
+            fm.to_first
                 .as_deref()
                 .map(|s| s.trim_start_matches('@').to_ascii_lowercase())
                 .filter(|s| is_valid_address(s))
