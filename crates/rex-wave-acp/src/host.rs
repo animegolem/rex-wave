@@ -20,11 +20,13 @@ use rex_wave_api::wave::{Activity, InteractionResolution, Observation, SteerDeli
 use rex_wave_api::*;
 pub use rex_wave_host_common::SCRUBBED_DAEMON_ENV;
 use rex_wave_host_common::{
-    BoundedLine, ErasedBackend, LiveChild, MAX_STDOUT_LINE_BYTES, PgidSlot, ThreadEventLog,
-    WorkerRegistry, claim_and_kill_pgid, claim_pgid_slot, deliver_observation,
-    kill_process_group_now, new_pgid_slot, process_group_alive, provision_worker_token,
-    read_bounded_line, resolve_worker_workspace_with_title, revoke_worker_token, scrub_daemon_env,
-    spawn_in_process_group, terminate_process_group,
+    ErasedBackend, LiveChild, MAX_STDOUT_LINE_BYTES, PgidSlot, StderrTail,
+    StdoutLineMsg as ReaderMsg, ThreadEventLog, WorkerRegistry, claim_and_kill_pgid,
+    claim_pgid_slot, deliver_observation, kill_process_group_now, new_pgid_slot,
+    process_group_alive, provision_worker_token, resolve_worker_workspace_with_title,
+    revoke_worker_token, scrub_daemon_env, spawn_bounded_stdout_reader, spawn_in_process_group,
+    spawn_stderr_tail_drainer, terminate_process_group,
+    write_json_line_bounded as write_host_json_line_bounded,
 };
 pub use rex_wave_runtime::BridgeBackend;
 use rex_wave_runtime::{AgentFeed, BoxFut, Router};
@@ -37,7 +39,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -46,87 +47,16 @@ const READER_CHANNEL_CAP: usize = 512;
 const RETIRE_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const PROMPT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Default)]
-struct StderrTail {
-    buf: Vec<u8>,
-}
-
-impl StderrTail {
-    fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-        if self.buf.len() > MAX_STDERR_BYTES {
-            let excess = self.buf.len() - MAX_STDERR_BYTES;
-            self.buf.drain(..excess);
-        }
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.buf).into_owned()
-    }
-}
-
-enum ReaderMsg {
-    Line(String),
-    OversizedLine,
-    Eof,
-}
-
 fn spawn_stdout_reader(
     stdout: tokio::process::ChildStdout,
 ) -> (mpsc::Receiver<ReaderMsg>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = mpsc::channel(READER_CHANNEL_CAP);
-    let handle = tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut scratch = Vec::new();
-        loop {
-            match read_bounded_line(&mut reader, &mut scratch, MAX_STDOUT_LINE_BYTES).await {
-                Ok(None) | Err(_) => {
-                    let _ = tx.send(ReaderMsg::Eof).await;
-                    break;
-                }
-                Ok(Some(BoundedLine::Oversized(_))) => {
-                    if tx.send(ReaderMsg::OversizedLine).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Some(BoundedLine::Line(line))) => {
-                    if tx.send(ReaderMsg::Line(line)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    (rx, handle)
+    spawn_bounded_stdout_reader(stdout, READER_CHANNEL_CAP, MAX_STDOUT_LINE_BYTES)
 }
 
 fn spawn_stderr_drainer(
-    mut stderr: tokio::process::ChildStderr,
+    stderr: tokio::process::ChildStderr,
 ) -> (Arc<Mutex<StderrTail>>, tokio::task::JoinHandle<()>) {
-    let tail = Arc::new(Mutex::new(StderrTail::default()));
-    let tail_bg = tail.clone();
-    let handle = tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        loop {
-            match stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if let Ok(mut guard) = tail_bg.lock() {
-                        guard.push(&buf[..n]);
-                    }
-                }
-            }
-        }
-    });
-    (tail, handle)
-}
-
-async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> io::Result<()> {
-    let mut encoded =
-        serde_json::to_vec(payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    encoded.push(b'\n');
-    stdin.write_all(&encoded).await?;
-    stdin.flush().await
+    spawn_stderr_tail_drainer(stderr, MAX_STDERR_BYTES)
 }
 
 async fn write_json_line_bounded(
@@ -134,9 +64,7 @@ async fn write_json_line_bounded(
     payload: &Value,
     timeout: Duration,
 ) -> io::Result<()> {
-    tokio::time::timeout(timeout, write_json_line(stdin, payload))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP stdin write timed out"))?
+    write_host_json_line_bounded(stdin, payload, timeout, "ACP").await
 }
 
 async fn wait_for_rpc_response(

@@ -1,11 +1,14 @@
 //! Safe process-group spawn and cancellation-safe single-use SIGTERM -> SIGKILL reaping via `rustix`.
 
+use crate::backend::{BoundedLine, read_bounded_line};
 use rex_wave_waves::HostError;
+use serde_json::Value;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
 
 pub const DEFAULT_RETIRE_GRACE: Duration = Duration::from_secs(2);
 const POLL_STEP: Duration = Duration::from_millis(20);
@@ -227,4 +230,112 @@ pub fn spawn_stderr_drainer(
         }
         String::from_utf8_lossy(&tail).trim().to_owned()
     })
+}
+
+/// Rolling UTF-8 tail buffer for live child `stderr` inspection while the child
+/// is still running (e.g. for handshake/RPC timeout diagnostics).
+#[derive(Default)]
+pub struct StderrTail {
+    buf: Vec<u8>,
+}
+
+impl StderrTail {
+    pub fn push(&mut self, bytes: &[u8], max_bytes: usize) {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() > max_bytes {
+            let excess = self.buf.len() - max_bytes;
+            self.buf.drain(..excess);
+        }
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf).into_owned()
+    }
+}
+
+/// Drains `stderr` continuously into a shared [`StderrTail`] capped at `max_bytes`.
+pub fn spawn_stderr_tail_drainer(
+    mut stderr: ChildStderr,
+    max_bytes: usize,
+) -> (Arc<Mutex<StderrTail>>, tokio::task::JoinHandle<()>) {
+    let tail = Arc::new(Mutex::new(StderrTail::default()));
+    let tail_bg = tail.clone();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = tail_bg.lock() {
+                        guard.push(&buf[..n], max_bytes);
+                    }
+                }
+            }
+        }
+    });
+    (tail, handle)
+}
+
+/// Event emitted by [`spawn_bounded_stdout_reader`].
+pub enum StdoutLineMsg {
+    Line(String),
+    OversizedLine,
+    Eof,
+}
+
+/// Reads newline-delimited stdout frames with a per-line byte bound onto an
+/// `mpsc` channel, guaranteeing `StdoutLineMsg::Eof` on stream closure or error.
+pub fn spawn_bounded_stdout_reader(
+    stdout: ChildStdout,
+    channel_cap: usize,
+    max_line_bytes: usize,
+) -> (mpsc::Receiver<StdoutLineMsg>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(channel_cap);
+    let handle = tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        let mut scratch = Vec::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut scratch, max_line_bytes).await {
+                Ok(None) | Err(_) => {
+                    let _ = tx.send(StdoutLineMsg::Eof).await;
+                    break;
+                }
+                Ok(Some(BoundedLine::Oversized(_))) => {
+                    if tx.send(StdoutLineMsg::OversizedLine).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(BoundedLine::Line(line))) => {
+                    if tx.send(StdoutLineMsg::Line(line)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+/// Serializes `payload` as a single NDJSON line and writes+flushes it to `stdin`
+/// within `timeout`.
+pub async fn write_json_line_bounded(
+    stdin: &mut ChildStdin,
+    payload: &Value,
+    timeout: Duration,
+    label: &str,
+) -> io::Result<()> {
+    let mut encoded =
+        serde_json::to_vec(payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push(b'\n');
+    tokio::time::timeout(timeout, async {
+        stdin.write_all(&encoded).await?;
+        stdin.flush().await
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{label} stdin write timed out"),
+        )
+    })?
 }

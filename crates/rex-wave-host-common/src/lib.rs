@@ -20,8 +20,10 @@ pub use env::{SCRUBBED_DAEMON_ENV, scrub_daemon_env};
 pub use feed::ThreadEventLog;
 pub use pins::BoundedPinStore;
 pub use process::{
-    DEFAULT_RETIRE_GRACE, LiveChild, PgidSlot, claim_and_kill_pgid, claim_pgid_slot,
-    kill_process_group_now, new_pgid_slot, process_group_alive, signal_process_group,
-    spawn_in_process_group, spawn_stderr_drainer, terminate_process_group,
+    DEFAULT_RETIRE_GRACE, LiveChild, PgidSlot, StderrTail, StdoutLineMsg, claim_and_kill_pgid,
+    claim_pgid_slot, kill_process_group_now, new_pgid_slot, process_group_alive,
+    signal_process_group, spawn_bounded_stdout_reader, spawn_in_process_group,
+    spawn_stderr_drainer, spawn_stderr_tail_drainer, terminate_process_group,
+    write_json_line_bounded,
 };
 pub use workspace::{resolve_worker_workspace, resolve_worker_workspace_with_title};

@@ -3,8 +3,11 @@
 
 use rex_wave_api::read::AgentEventKind;
 use rex_wave_api::wave::{Activity, Observation, PendingInteraction};
-use rex_wave_api::{HostInteractionId, HostThreadId};
-use std::sync::Mutex;
+use rex_wave_api::{ApiError, HostInteractionId, HostThreadId, RoleName, WaveSlug};
+use rex_wave_host_common::{PgidSlot, claim_and_kill_pgid};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 pub use rex_wave_host_common::backend::{
@@ -148,5 +151,81 @@ pub fn emit_post_resolve_activity(
                 emit_worker_activity(log_lock, observer, thread, Activity::Working, false);
             }
         }
+    }
+}
+
+/// Returns or creates the per-thread async spawn serialization mutex for a
+/// native bridge.
+pub fn thread_spawn_lock(
+    locks: &Mutex<HashMap<HostThreadId, Arc<tokio::sync::Mutex<()>>>>,
+    thread: &HostThreadId,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(thread.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Looks up the active `ThreadEventLog` for `(wave, role)` inside a native
+/// bridge's `WorkerRegistry`.
+pub fn lookup_worker_log<W, F>(
+    registry: &Mutex<WorkerRegistry<W>>,
+    wave: &WaveSlug,
+    role: &RoleName,
+    harness_label: &str,
+    get_log: F,
+) -> Result<Arc<Mutex<ThreadEventLog>>, ApiError>
+where
+    F: FnOnce(&W) -> Arc<Mutex<ThreadEventLog>>,
+{
+    registry
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_role(wave, role)
+        .map(|w| get_log(&w))
+        .ok_or_else(|| ApiError::NotFound {
+            what: format!("{harness_label} worker @{wave}/{role}"),
+        })
+}
+
+/// RAII rollback guard for native worker spawns: if dropped before `disarm()`,
+/// runs the harness-specific core-state teardown callback, kills the spawned
+/// process group, and revokes the provisioned worker capability token.
+pub struct SpawnRollbackGuard<F: FnOnce()> {
+    state_dir: Option<PathBuf>,
+    thread: HostThreadId,
+    pgid_slot: PgidSlot,
+    on_abort: Option<F>,
+}
+
+impl<F: FnOnce()> SpawnRollbackGuard<F> {
+    pub fn new(
+        state_dir: Option<PathBuf>,
+        thread: HostThreadId,
+        pgid_slot: PgidSlot,
+        on_abort: F,
+    ) -> Self {
+        Self {
+            state_dir,
+            thread,
+            pgid_slot,
+            on_abort: Some(on_abort),
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.on_abort = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for SpawnRollbackGuard<F> {
+    fn drop(&mut self) {
+        let Some(on_abort) = self.on_abort.take() else {
+            return;
+        };
+        on_abort();
+        claim_and_kill_pgid(&self.pgid_slot);
+        revoke_native_worker_token(self.state_dir.as_deref(), &self.thread);
     }
 }
