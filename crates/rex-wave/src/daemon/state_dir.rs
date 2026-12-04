@@ -1,10 +1,170 @@
+use super::args::{DEFAULT_BB_URL, DaemonArgs, RunnerMode};
 use rex_wave_api::{HostThreadId, Principal, RoleName, SeatName, WaveSlug};
 use rex_wave_mailbridge::{default_machine_id, sanitize_machine_id};
 use rex_wave_transport::{
     Endpoint, PrincipalTokenTable, is_safe_worker_token_id, mint_random_token, read_private_file,
 };
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+pub const DAEMON_PROFILE_MAX_BYTES: usize = 16 * 1024;
+
+/// Non-secret launch arguments persisted in `<state_dir>/daemon-profile.json` (`0600`)
+/// so `rex-wave tui` auto-restart preserves custom paths, ports, and runner selection
+/// without ever writing bearer tokens to disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedDaemonProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_sandbox: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<RunnerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t3_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bell: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<SocketAddr>,
+}
+
+pub fn absolutize_non_empty_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn strip_url_query_and_fragment(raw: &str) -> String {
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    no_frag.split('?').next().unwrap_or(no_frag).to_owned()
+}
+
+impl PersistedDaemonProfile {
+    pub fn from_daemon_args(args: &DaemonArgs, operator: &SeatName) -> Self {
+        let clean_bb = strip_url_query_and_fragment(&args.bb_url);
+        Self {
+            journal: args.journal.as_deref().map(absolutize_non_empty_path),
+            config: args.config.as_deref().map(absolutize_non_empty_path),
+            mail_sandbox: args.mail_sandbox.as_deref().map(absolutize_non_empty_path),
+            bb_url: (clean_bb != DEFAULT_BB_URL).then_some(clean_bb),
+            runner: args.runner,
+            t3_home: args.t3_home.as_deref().map(absolutize_non_empty_path),
+            t3_url: args
+                .t3_url
+                .as_deref()
+                .map(strip_url_query_and_fragment)
+                .filter(|s| !s.is_empty()),
+            operator: Some(operator.as_str().to_owned()),
+            machine_id: args.machine_id.as_deref().and_then(sanitize_machine_id),
+            wake_bell: args.wake_bell,
+            http: args.http,
+        }
+    }
+}
+
+pub(super) fn daemon_profile_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("daemon-profile.json")
+}
+
+pub(super) fn persist_daemon_profile(
+    state_dir: &Path,
+    profile: &PersistedDaemonProfile,
+) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(profile)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    bytes.push(b'\n');
+    rex_wave_fs::write_atomic_path(&daemon_profile_path(state_dir), &bytes, 0o600, false)
+}
+
+pub fn load_daemon_profile(state_dir: &Path) -> io::Result<Option<PersistedDaemonProfile>> {
+    let path = daemon_profile_path(state_dir);
+    let Some(bytes) = read_private_file(&path, None, "daemon-profile.json")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if bytes.len() > DAEMON_PROFILE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds {DAEMON_PROFILE_MAX_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let profile: PersistedDaemonProfile = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid {}: {e}", path.display()),
+        )
+    })?;
+    Ok(Some(profile))
+}
+
+/// Publishes `<state_dir>/daemon.pid` and `<state_dir>/wake-bell.addr` (`0600`)
+/// once a daemon holds the bound Unix socket, removing both on drop if still
+/// owned by the current process PID.
+pub(super) struct DaemonRuntimeFilesGuard {
+    pid_path: PathBuf,
+    wake_bell_path: PathBuf,
+    pid_text: String,
+}
+
+impl DaemonRuntimeFilesGuard {
+    pub(super) fn publish(
+        state_dir: &Path,
+        wake_bell_addr: Option<SocketAddr>,
+    ) -> io::Result<Self> {
+        let pid_path = state_dir.join("daemon.pid");
+        let wake_bell_path = state_dir.join("wake-bell.addr");
+        let pid_text = std::process::id().to_string();
+        rex_wave_fs::write_atomic_path(
+            &pid_path,
+            format!("{pid_text}\n").as_bytes(),
+            0o600,
+            false,
+        )?;
+        if let Some(addr) = wake_bell_addr {
+            rex_wave_fs::write_atomic_path(
+                &wake_bell_path,
+                format!("{addr}\n").as_bytes(),
+                0o600,
+                false,
+            )?;
+        }
+        Ok(Self {
+            pid_path,
+            wake_bell_path,
+            pid_text,
+        })
+    }
+}
+
+impl Drop for DaemonRuntimeFilesGuard {
+    fn drop(&mut self) {
+        let owns_pid = rex_wave_fs::read_regular_string(&self.pid_path, 64)
+            .is_ok_and(|raw| raw.trim() == self.pid_text);
+        if owns_pid {
+            let _ = std::fs::remove_file(&self.pid_path);
+            let _ = std::fs::remove_file(&self.wake_bell_path);
+        }
+    }
+}
 
 pub fn resolve_socket_path(override_path: Option<&Path>) -> PathBuf {
     match override_path {

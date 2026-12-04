@@ -13,11 +13,13 @@ mod state_dir;
 mod workers;
 
 pub use args::{
-    DEFAULT_BB_URL, DaemonArgs, RunnerMode, build_t3_config, default_t3_home, resolve_runner_mode,
+    DEFAULT_BB_URL, DEFAULT_WAKE_BELL_ADDR, DaemonArgs, RunnerMode, build_t3_config,
+    default_t3_home, resolve_runner_mode,
 };
 pub use state_dir::{
-    mint_principal_token, mint_seat_token, mint_worker_token, resolve_effective_operator,
-    resolve_or_persist_machine_id, resolve_socket_path, state_dir_for, tokens_path_for,
+    PersistedDaemonProfile, absolutize_non_empty_path, load_daemon_profile, mint_principal_token,
+    mint_seat_token, mint_worker_token, resolve_effective_operator, resolve_or_persist_machine_id,
+    resolve_socket_path, state_dir_for, tokens_path_for,
 };
 
 use crate::config::{
@@ -51,7 +53,7 @@ use rex_wave_transport::{
     serve_listener_with_hooks,
 };
 use rex_wave_waves::{HostRouter, WaveConductor, Waves};
-use state_dir::persist_operator_seat;
+use state_dir::{DaemonRuntimeFilesGuard, persist_daemon_profile, persist_operator_seat};
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -65,6 +67,37 @@ use workers::{
     run_courier_hub_sweeper, run_mail_reconcile_poller, run_presence_disconnect_worker,
     unbind_uds_sessions,
 };
+
+struct DaemonSignalListeners {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+impl DaemonSignalListeners {
+    fn bind(detached: bool) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| format!("sigterm listener: {e}"))?;
+            let sighup = if detached {
+                Some(
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                        .map_err(|e| format!("sighup listener: {e}"))?,
+                )
+            } else {
+                None
+            };
+            Ok(Self { sigterm, sighup })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = detached;
+            Ok(Self {})
+        }
+    }
+}
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -111,11 +144,10 @@ impl DaemonSupervisor {
         self.managed.push((name, handle));
     }
 
-    async fn run_until_shutdown(mut self) -> Result<(), String> {
-        #[cfg(unix)]
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|e| format!("sigterm listener: {e}"))?;
-
+    async fn run_until_shutdown(
+        mut self,
+        mut signals: DaemonSignalListeners,
+    ) -> Result<(), String> {
         let result = loop {
             #[cfg(unix)]
             let outcome = tokio::select! {
@@ -123,8 +155,16 @@ impl DaemonSupervisor {
                 sig = tokio::signal::ctrl_c() => {
                     break sig.map_err(|e| format!("ctrl_c listener: {e}"));
                 }
-                _ = sigterm.recv() => {
+                _ = signals.sigterm.recv() => {
                     break Ok(());
+                }
+                _ = async {
+                    match signals.sighup.as_mut() {
+                        Some(h) => h.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    continue;
                 }
                 Some(joined) = self.critical.join_next() => joined,
                 Some(bg) = self.cooperative.join_next() => {
@@ -201,10 +241,40 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         .journal
         .clone()
         .unwrap_or_else(|| sock_path.with_file_name("journal.sqlite3"));
-    let sandbox =
-        SandboxRoot::verify(&args.mail_sandbox).map_err(|e| format!("mail sandbox: {e}"))?;
     let prepared_sock = rex_wave_fs::validate_unix_socket_target(&sock_path)
         .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    let sandbox = match args.mail_sandbox.as_ref() {
+        Some(explicit_sb) => {
+            SandboxRoot::verify(explicit_sb).map_err(|e| format!("mail sandbox: {e}"))?
+        }
+        None => {
+            let protection = rex_wave_mailbridge::load_protected_roots()
+                .map_err(|e| format!("mail sandbox: {e}"))?;
+            let guard = rex_wave_fs::ProtectedRootsGuard::resolve(&protection)
+                .map_err(|e| format!("mail sandbox: {e}"))?;
+            let default_sb = state_dir.join("mail-sandbox");
+            guard
+                .verify_target_path(&state_dir)
+                .map_err(|e| format!("mail sandbox: {e}"))?;
+            guard
+                .verify_target_path(&default_sb)
+                .map_err(|e| format!("mail sandbox: {e}"))?;
+            rex_wave_fs::create_missing_private_dir(&state_dir)
+                .map_err(|e| format!("create socket dir {}: {e}", state_dir.display()))?;
+            rex_wave_fs::ensure_private_dir(&default_sb)
+                .map_err(|e| format!("create mail sandbox {}: {e}", default_sb.display()))?;
+            let marker = default_sb.join(".rex-wave-sandbox");
+            let _ = rex_wave_fs::write_atomic_if_absent_path(
+                &marker,
+                b"auto-initialized by rex-wave\n",
+                0o600,
+                false,
+            )
+            .map_err(|e| format!("initialize {}: {e}", marker.display()))?;
+            SandboxRoot::verify_with(&default_sb, &protection)
+                .map_err(|e| format!("mail sandbox: {e}"))?
+        }
+    };
     rex_wave_fs::create_missing_private_dir(&state_dir)
         .map_err(|e| format!("create socket dir {}: {e}", state_dir.display()))?;
     let local_machine_id = resolve_or_persist_machine_id(&state_dir, args.machine_id.as_deref());
@@ -247,9 +317,28 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         }
         None => None,
     };
-    let wake_bell_listener = bind_wake_bell_sink(args.wake_bell)
-        .await
-        .map_err(|e| format!("bind wake-bell {}: {e}", args.wake_bell))?;
+    let wake_bell_listener = match args.wake_bell {
+        Some(addr) => bind_wake_bell_sink(addr)
+            .await
+            .map_err(|e| format!("bind wake-bell {addr}: {e}"))?,
+        None => {
+            let default_addr: std::net::SocketAddr = DEFAULT_WAKE_BELL_ADDR
+                .parse()
+                .expect("valid wake-bell addr");
+            match bind_wake_bell_sink(default_addr).await {
+                Ok(listener) => listener,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    let ephemeral: std::net::SocketAddr =
+                        "127.0.0.1:0".parse().expect("valid ephemeral addr");
+                    bind_wake_bell_sink(ephemeral)
+                        .await
+                        .map_err(|e2| format!("bind wake-bell fallback {ephemeral}: {e2}"))?
+                }
+                Err(e) => return Err(format!("bind wake-bell {default_addr}: {e}")),
+            }
+        }
+    };
+    let bound_wake_bell_addr = wake_bell_listener.local_addr().ok();
 
     let journal = Journal::open(&journal_path).map_err(|e| format!("open journal: {e}"))?;
     let hub = Hub::new(4096);
@@ -276,10 +365,19 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
     let mail_writer = journal
         .claim(StreamId::Mail)
         .map_err(|e| format!("claim mail stream: {e}"))?;
-    let (listener, daemon_uid, bound_sock) = bind_unix_prepared(&sock_path, prepared_sock)
-        .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    let signals = DaemonSignalListeners::bind(args.detached)?;
     persist_operator_seat(&state_dir, &operator)
         .map_err(|e| format!("persist operator seat: {e}"))?;
+    let profile = PersistedDaemonProfile::from_daemon_args(&args, &operator);
+    persist_daemon_profile(&state_dir, &profile)
+        .map_err(|e| format!("persist daemon profile: {e}"))?;
+    let _runtime_files = DaemonRuntimeFilesGuard::publish(&state_dir, bound_wake_bell_addr)
+        .map_err(|e| format!("publish daemon runtime files: {e}"))?;
+    let (listener, daemon_uid, bound_sock) = bind_unix_prepared(&sock_path, prepared_sock)
+        .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    if let Some(wb_addr) = bound_wake_bell_addr {
+        eprintln!("rex-wave daemon: wake-bell listening on {wb_addr}");
+    }
 
     let bb_bridge = match runner_mode {
         RunnerMode::Bb | RunnerMode::Both => Some(
@@ -583,7 +681,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
             .map_err(|e| e.to_string())
     });
 
-    let serve_result = supervisor.run_until_shutdown().await;
+    let serve_result = supervisor.run_until_shutdown(signals).await;
 
     tokio::join!(
         acp_bridge.shutdown_all(),
@@ -616,7 +714,7 @@ mod tests {
         let bad_args = DaemonArgs {
             journal: Some(journal.clone()),
             config: None,
-            mail_sandbox: unmarked_sb,
+            mail_sandbox: Some(unmarked_sb),
             bb_url: "ws://127.0.0.1:1/disabled".into(),
             bb_token: String::new(),
             runner: Some(RunnerMode::Bb),
@@ -625,9 +723,10 @@ mod tests {
             t3_token: None,
             operator: "ops".into(),
             machine_id: None,
-            wake_bell: "127.0.0.1:0".parse().unwrap(),
+            wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,
             herald_grace_ms: Some(100),
+            detached: false,
         };
         assert!(run(bad_args, Some(sock.clone())).await.is_err());
         assert!(!sock.exists(), "failed start must not leave socket file");
@@ -645,7 +744,7 @@ mod tests {
         let second_args = DaemonArgs {
             journal: Some(journal),
             config: None,
-            mail_sandbox: valid_sb,
+            mail_sandbox: Some(valid_sb),
             bb_url: "ws://127.0.0.1:1/disabled".into(),
             bb_token: String::new(),
             runner: Some(RunnerMode::Bb),
@@ -654,9 +753,10 @@ mod tests {
             t3_token: None,
             operator: "intruder".into(),
             machine_id: None,
-            wake_bell: "127.0.0.1:0".parse().unwrap(),
+            wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,
             herald_grace_ms: Some(100),
+            detached: false,
         };
         let second_err = run(second_args, Some(sock.clone())).await.unwrap_err();
         assert!(
@@ -696,7 +796,7 @@ mod tests {
         let args = DaemonArgs {
             journal: Some(journal.clone()),
             config: None,
-            mail_sandbox: sandbox_dir,
+            mail_sandbox: Some(sandbox_dir),
             bb_url: "ws://127.0.0.1:1/disabled".into(),
             bb_token: String::new(),
             runner: Some(RunnerMode::Bb),
@@ -705,9 +805,10 @@ mod tests {
             t3_token: None,
             operator: "owner".into(),
             machine_id: None,
-            wake_bell: "127.0.0.1:0".parse().unwrap(),
+            wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,
             herald_grace_ms: Some(100),
+            detached: false,
         };
         let err = run(args, Some(sock)).await.unwrap_err();
         assert!(

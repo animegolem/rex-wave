@@ -38,12 +38,13 @@ pub use at::{
 pub use confined::ConfinedDir;
 pub use exec_stage::{StagedExecutable, stage_verified_executable, stage_verified_executable_at};
 pub use io::{
-    EntryKind, FileId, create_missing_private_dir, current_process_uid, dir_metadata_nofollow,
-    emacs_lock_path, ensure_private_dir, entry_exists, entry_kind, file_id, has_emacs_lock,
-    is_emacs_lock_or_autosave, lock_exclusive_blocking, open_append_nofollow, open_dir_nofollow,
-    open_lock_nofollow, open_regular_nofollow, open_rw_append_nofollow, read_input_bounded,
-    read_input_string, read_open_bounded, read_private_regular, read_regular_bounded,
-    read_regular_string, socket_owner_uid, sync_dir, verify_same_regular_nofollow,
+    EntryKind, FileId, create_missing_private_dir, current_process_uid, detach_session,
+    dir_metadata_nofollow, emacs_lock_path, ensure_private_dir, entry_exists, entry_kind, file_id,
+    has_emacs_lock, is_emacs_lock_or_autosave, lock_exclusive_blocking, open_append_nofollow,
+    open_dir_nofollow, open_lock_nofollow, open_regular_nofollow, open_rw_append_nofollow,
+    open_verified_private_log, read_input_bounded, read_input_string, read_open_bounded,
+    read_private_regular, read_regular_bounded, read_regular_string, socket_owner_uid, sync_dir,
+    verify_same_regular_nofollow,
 };
 pub use name::{
     MAX_NAME_BYTES, MAX_REL_SEGMENTS, NameError, RelPath, SafeName, normalize_no_parent,

@@ -7,7 +7,18 @@ mod cli;
 use clap::Parser;
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    cli::run_cli(cli::args::Cli::parse()).await
+fn main() -> ExitCode {
+    let cli = cli::args::Cli::parse();
+    if let cli::args::Cmd::Daemon(ref args) = cli.cmd
+        && args.detached
+        && let Err(e) = rex_wave_fs::detach_session()
+    {
+        eprintln!("error: detach daemon session: {e}");
+        return ExitCode::from(1);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    rt.block_on(cli::run_cli(cli))
 }

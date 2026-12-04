@@ -12,3 +12,4 @@ mod e2e_phase3;
 mod http_sse;
 mod mail_cli_http;
 mod native_daemon;
+mod tui_autostart;

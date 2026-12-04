@@ -4,8 +4,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BB_URL: &str = "ws://127.0.0.1:38886/api/v1/plugins/rex-wave/http/bridge";
+pub const DEFAULT_WAKE_BELL_ADDR: &str = "127.0.0.1:7781";
 
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum RunnerMode {
     Bb,
     T3,
@@ -16,6 +20,20 @@ pub enum RunnerMode {
     Native,
 }
 
+impl RunnerMode {
+    pub const fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Bb => "bb",
+            Self::T3 => "t3",
+            Self::Both => "both",
+            Self::Acp => "acp",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Native => "native",
+        }
+    }
+}
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct DaemonArgs {
     /// Journal path (default: `<socket_dir>/journal.sqlite3`).
@@ -24,11 +42,11 @@ pub struct DaemonArgs {
     /// Operator configuration file path (default: `$XDG_CONFIG_HOME/rex-wave/config.toml`, `<state_dir>/config.toml` under `--socket`, or `~/.config/rex-wave/config.toml`; pass `--config ""` to disable file sync).
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Non-production mail sandbox root (must contain `.rex-wave-sandbox`).
+    /// Non-production mail sandbox root (default: `<socket_dir>/mail-sandbox`, auto-initialized with `.rex-wave-sandbox` when omitted).
     #[arg(long)]
-    pub mail_sandbox: PathBuf,
+    pub mail_sandbox: Option<PathBuf>,
     /// BB plugin bridge WebSocket URL.
-    #[arg(long, default_value = DEFAULT_BB_URL)]
+    #[arg(long, env = "REX_WAVE_BB_URL", default_value = DEFAULT_BB_URL)]
     pub bb_url: String,
     /// BB plugin bridge bearer token.
     #[arg(long, env = "REX_WAVE_BB_TOKEN", default_value = "")]
@@ -36,7 +54,7 @@ pub struct DaemonArgs {
     /// Worker host runner backend (`bb`, `t3`, `both`, `acp`, `claude`, `codex`, or `native`).
     /// Defaults to `both` when T3 is configured or a local T3 runtime exists, otherwise `bb`.
     /// Native runners (`acp:*`, `claude:*`, `codex:*`) are always registered alongside.
-    #[arg(long, value_enum)]
+    #[arg(long, env = "REX_WAVE_RUNNER", value_enum)]
     pub runner: Option<RunnerMode>,
     /// T3 Code base directory (default: `~/.t3`).
     #[arg(long, env = "REX_WAVE_T3_HOME")]
@@ -53,9 +71,9 @@ pub struct DaemonArgs {
     /// Local machine identifier stamped on presence bindings (`OneMachineRings`).
     #[arg(long, env = "REX_WAVE_MACHINE_ID")]
     pub machine_id: Option<String>,
-    /// Loopback HTTP listener for `wake-bell` `/sink` delivery.
-    #[arg(long, default_value = "127.0.0.1:7781")]
-    pub wake_bell: SocketAddr,
+    /// Loopback HTTP listener for `wake-bell` `/sink` delivery (default: `127.0.0.1:7781`, falling back to `127.0.0.1:0` when busy).
+    #[arg(long, env = "REX_WAVE_WAKE_BELL")]
+    pub wake_bell: Option<SocketAddr>,
     /// Optional loopback HTTP/1.1 + SSE API listener (`127.0.0.1:<port>` or `[::1]:<port>`).
     /// Opt-in for single-user machines: unauthenticated loopback requests run as `Principal::Operator`
     /// without Unix peer-UID checks, while `Authorization: Bearer <token>` pins to a seat or worker.
@@ -64,6 +82,9 @@ pub struct DaemonArgs {
     /// `MailUnrung` reconnect grace window in milliseconds (tests shorten it).
     #[arg(long, hide = true)]
     pub herald_grace_ms: Option<u64>,
+    /// Detach into a background session (`setsid`) and ignore `SIGHUP` (used by `rex-wave tui` auto-start).
+    #[arg(long, hide = true)]
+    pub detached: bool,
 }
 
 pub fn default_t3_home() -> Option<PathBuf> {

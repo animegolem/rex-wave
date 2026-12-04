@@ -7,7 +7,7 @@ pub mod parse;
 pub mod presence;
 
 use args::{Cli, Cmd, MailCmd, PresenceCmd, TaskCmd, TokenTarget};
-use auth::connect_cli;
+use auth::{connect_cli, connect_or_autostart_tui};
 use format::{
     CliError, EXIT_TIMEOUT, format_envelope_line, format_task_line, print_error, print_reply,
 };
@@ -24,6 +24,7 @@ use rex_wave::{daemon, parse_room_ref};
 use rex_wave_api::{read::Wait, room::RoomTasks, *};
 use rex_wave_mcp::McpServer;
 use rex_wave_transport::{Credential, Endpoint, RemoteClient};
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 async fn execute_task_show<C: Client>(
@@ -168,12 +169,24 @@ async fn dispatch_inner(cli: Cli, sock_path: &std::path::Path) -> Result<ExitCod
             }
             res.map(|()| ExitCode::SUCCESS).map_err(CliError::Msg)
         }
-        Cmd::Tui { self_test: true } => rex_wave_tui::demo::run_self_test_demo()
+        Cmd::Tui {
+            self_test: true,
+            no_autostart: _,
+        } => rex_wave_tui::demo::run_self_test_demo()
             .await
             .map(|_| ExitCode::SUCCESS)
             .map_err(|e| CliError::Msg(e.to_string())),
-        Cmd::Tui { self_test: false } => {
-            let client = connect_cli(sock_path, tok, "tui").await?;
+        Cmd::Tui {
+            self_test: false,
+            no_autostart,
+        } => {
+            let client = connect_or_autostart_tui(sock_path, tok, no_autostart).await?;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(CliError::Msg(
+                    "rex-wave tui requires an interactive terminal (stdin and stdout must be a TTY)"
+                        .to_owned(),
+                ));
+            }
             let connection = client.watch_connection();
             rex_wave_tui::run_with_connection(client, connection)
                 .await

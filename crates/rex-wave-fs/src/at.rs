@@ -40,16 +40,23 @@ fn open_regular_at_flags(
     validate_at_leaf_name(name)?;
     #[allow(clippy::unnecessary_cast)]
     let raw_mode = mode as rustix::fs::RawMode;
-    let fd = openat(dir_fd, name, flags, Mode::from_raw_mode(raw_mode)).map_err(|e| {
-        if e == Errno::LOOP || e == Errno::MLINK {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to follow symlink '{name}'"),
-            )
-        } else {
-            io::Error::from(e)
+    let mut attempt = 0u8;
+    let fd = loop {
+        match openat(dir_fd, name, flags, Mode::from_raw_mode(raw_mode)) {
+            Ok(fd) => break fd,
+            Err(Errno::NOENT) if flags.contains(OFlags::CREATE) && attempt < 4 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) if e == Errno::LOOP || e == Errno::MLINK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to follow symlink '{name}'"),
+                ));
+            }
+            Err(e) => return Err(io::Error::from(e)),
         }
-    })?;
+    };
     let f = File::from(fd);
     let meta = f.metadata()?;
     if !meta.is_file() {

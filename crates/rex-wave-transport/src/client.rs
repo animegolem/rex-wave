@@ -16,6 +16,27 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// other watches and calls multiplexed on the same connection).
 const MAX_WATCH_QUEUE: usize = 4096;
 
+/// Outcome of [`RemoteClient::try_connect`], distinguishing an absent or stale
+/// Unix socket (`ENOENT` / `ECONNREFUSED`) from handshake, timeout, or auth
+/// errors once a listener accepted the connection.
+#[derive(Clone, Debug)]
+pub enum ConnectError {
+    /// No daemon is listening at the endpoint (`NotFound` or `ConnectionRefused`).
+    NotRunning { detail: String },
+    /// A listener accepted (or the socket path failed with permission/invalid
+    /// errors), or `Hello` / `Welcome` failed.
+    Api(ApiError),
+}
+
+impl From<ConnectError> for ApiError {
+    fn from(err: ConnectError) -> Self {
+        match err {
+            ConnectError::NotRunning { detail } => ApiError::Transport(detail),
+            ConnectError::Api(api) => api,
+        }
+    }
+}
+
 /// Where and how to (re)dial. Kept for the life of a [`RemoteClient`].
 struct Dialer {
     endpoint: Endpoint,
@@ -24,16 +45,26 @@ struct Dialer {
 }
 
 impl Dialer {
-    /// Connect, send `Hello`, await `Welcome`.
-    async fn dial(&self) -> Result<(Principal, OwnedReadHalf, OwnedWriteHalf), ApiError> {
+    /// Connect, send `Hello`, await `Welcome`, preserving `NotRunning` when the
+    /// Unix socket is absent (`ENOENT`) or stale (`ECONNREFUSED`).
+    async fn try_dial(&self) -> Result<(Principal, OwnedReadHalf, OwnedWriteHalf), ConnectError> {
         let stream = match &self.endpoint {
-            Endpoint::Unix(path) => UnixStream::connect(path)
-                .await
-                .map_err(|e| ApiError::Transport(e.to_string()))?,
+            Endpoint::Unix(path) => {
+                UnixStream::connect(path)
+                    .await
+                    .map_err(|e| match e.kind() {
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                            ConnectError::NotRunning {
+                                detail: e.to_string(),
+                            }
+                        }
+                        _ => ConnectError::Api(ApiError::Transport(e.to_string())),
+                    })?
+            }
             Endpoint::WebSocket(_) => {
-                return Err(ApiError::Transport(
+                return Err(ConnectError::Api(ApiError::Transport(
                     "websocket endpoint is not enabled".into(),
-                ));
+                )));
             }
         };
         let (mut reader, mut writer) = stream.into_split();
@@ -45,19 +76,28 @@ impl Dialer {
             },
         )
         .await
-        .map_err(|e| ApiError::Transport(e.to_string()))?;
+        .map_err(|e| ConnectError::Api(ApiError::Transport(e.to_string())))?;
         let welcome: wire::ServerFrame =
             tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader))
                 .await
-                .map_err(|_| ApiError::Timeout)?
-                .map_err(|e| ApiError::Transport(e.to_string()))?
-                .ok_or_else(|| ApiError::Transport("server closed before welcome".into()))?;
+                .map_err(|_| ConnectError::Api(ApiError::Timeout))?
+                .map_err(|e| ConnectError::Api(ApiError::Transport(e.to_string())))?
+                .ok_or_else(|| {
+                    ConnectError::Api(ApiError::Transport("server closed before welcome".into()))
+                })?;
         match welcome {
-            wire::ServerFrame::Welcome { result, .. } => Ok((result?, reader, writer)),
-            other => Err(ApiError::Transport(format!(
+            wire::ServerFrame::Welcome { result, .. } => {
+                Ok((result.map_err(ConnectError::Api)?, reader, writer))
+            }
+            other => Err(ConnectError::Api(ApiError::Transport(format!(
                 "expected welcome, got {other:?}"
-            ))),
+            )))),
         }
+    }
+
+    /// Connect, send `Hello`, await `Welcome`.
+    async fn dial(&self) -> Result<(Principal, OwnedReadHalf, OwnedWriteHalf), ApiError> {
+        self.try_dial().await.map_err(ApiError::from)
     }
 }
 
@@ -95,19 +135,19 @@ impl std::fmt::Debug for RemoteClient {
 }
 
 impl RemoteClient {
-    /// Connect, send `Hello`, await `Welcome`. Bound to one principal for life:
-    /// a redial that authenticates as anyone else ends the session.
-    pub async fn connect(
+    /// Connect, send `Hello`, await `Welcome`, distinguishing an absent/stale
+    /// daemon socket ([`ConnectError::NotRunning`]) from handshake or auth errors.
+    pub async fn try_connect(
         endpoint: Endpoint,
         credential: Credential,
         client_name: &str,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<Self, ConnectError> {
         let dialer = Arc::new(Dialer {
             endpoint,
             credential,
             client_name: client_name.to_owned(),
         });
-        let (me, reader, writer) = dialer.dial().await?;
+        let (me, reader, writer) = dialer.try_dial().await?;
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (connected_tx, connected) = watch::channel(true);
         let closed = Arc::new(OnceLock::new());
@@ -129,6 +169,18 @@ impl RemoteClient {
             connected,
             closed,
         })
+    }
+
+    /// Connect, send `Hello`, await `Welcome`. Bound to one principal for life:
+    /// a redial that authenticates as anyone else ends the session.
+    pub async fn connect(
+        endpoint: Endpoint,
+        credential: Credential,
+        client_name: &str,
+    ) -> Result<Self, ApiError> {
+        Self::try_connect(endpoint, credential, client_name)
+            .await
+            .map_err(ApiError::from)
     }
 
     /// Whether the socket is up right now. False while redialing.

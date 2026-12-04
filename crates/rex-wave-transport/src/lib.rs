@@ -30,7 +30,7 @@ pub use auth::{
     Authenticator, Credential, PrincipalAuthenticator, PrincipalTokenTable, StateDirAuthenticator,
     read_private_file,
 };
-pub use client::RemoteClient;
+pub use client::{ConnectError, RemoteClient};
 pub use server::{
     ConnectionHooks, FnConnectionHooks, NoopHooks, bind_unix, bind_unix_prepared, serve,
     serve_listener, serve_listener_with_hooks, serve_with_hooks,

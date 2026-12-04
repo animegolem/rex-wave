@@ -29,9 +29,13 @@ pub enum Cmd {
     /// Run the daemon composition root.
     Daemon(daemon::DaemonArgs),
     /// Open the two-pane Rex TUI (`--self-test` runs standalone against an in-process fixture).
+    /// Automatically starts a background daemon if none is listening unless `--no-autostart` is set.
     Tui {
         #[arg(long)]
         self_test: bool,
+        /// Fail immediately instead of auto-starting a background daemon when none is listening.
+        #[arg(long)]
+        no_autostart: bool,
     },
     /// Serve MCP atomic tools + Code Mode (`run_code`) for one capability token (`--token` / `REX_WAVE_TOKEN`).
     Mcp {

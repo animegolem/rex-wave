@@ -739,22 +739,28 @@ pub fn validate_unix_socket_target(path: &Path) -> io::Result<PreparedUnixSocket
 
     let mut lock_name = file_name.clone();
     lock_name.push(".lock");
-    let lock_fd = openat(
-        &parent_dir,
-        &lock_name,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|e| {
-        if e == Errno::LOOP || e == Errno::MLINK {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing symlinked socket lock in {}", parent.display()),
-            )
-        } else {
-            io::Error::from(e)
+    let mut lock_attempt = 0u8;
+    let lock_fd = loop {
+        match openat(
+            &parent_dir,
+            &lock_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => break fd,
+            Err(Errno::NOENT) if lock_attempt < 4 => {
+                lock_attempt += 1;
+                continue;
+            }
+            Err(e) if e == Errno::LOOP || e == Errno::MLINK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlinked socket lock in {}", parent.display()),
+                ));
+            }
+            Err(e) => return Err(io::Error::from(e)),
         }
-    })?;
+    };
     let lock_file = File::from(lock_fd);
     if !lock_file.metadata()?.is_file() {
         return Err(io::Error::new(

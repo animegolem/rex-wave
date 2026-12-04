@@ -1,8 +1,15 @@
 use super::format::CliError;
 use rex_wave::daemon;
-use rex_wave_api::RunnerKind;
-use rex_wave_transport::{Credential, Endpoint, RemoteClient};
-use std::path::Path;
+use rex_wave_api::{ApiError, RunnerKind};
+use rex_wave_transport::{ConnectError, Credential, Endpoint, RemoteClient};
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const AUTOSTART_DEADLINE: Duration = Duration::from_secs(10);
+const AUTOSTART_NOTICE_DELAY: Duration = Duration::from_millis(300);
 
 /// Resolves CLI credentials in precedence order:
 /// 1. Explicit `--token` / `REX_WAVE_TOKEN`.
@@ -76,6 +83,13 @@ pub fn resolve_cli_credential(
     Ok(Credential::PeerUid)
 }
 
+fn not_running_api_error(sock_path: &Path, detail: &str) -> ApiError {
+    ApiError::Transport(format!(
+        "{detail} (no daemon listening on {}; run 'rex-wave tui' or 'rex-wave daemon')",
+        sock_path.display()
+    ))
+}
+
 /// Resolves credentials and connects a [`RemoteClient`] to `sock_path`.
 pub async fn connect_cli(
     sock_path: &Path,
@@ -84,7 +98,295 @@ pub async fn connect_cli(
 ) -> Result<RemoteClient, CliError> {
     let cred = resolve_cli_credential(sock_path, explicit_token)?;
     let endpoint = Endpoint::Unix(sock_path.to_path_buf());
-    RemoteClient::connect(endpoint, cred, label)
+    RemoteClient::try_connect(endpoint, cred, label)
         .await
-        .map_err(CliError::Api)
+        .map_err(|err| match err {
+            ConnectError::NotRunning { detail } => {
+                CliError::Api(not_running_api_error(sock_path, &detail))
+            }
+            ConnectError::Api(api) => CliError::Api(api),
+        })
+}
+
+struct SpawnedDaemonGuard(Option<Child>);
+
+impl SpawnedDaemonGuard {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.0.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    fn hand_off_to_reaper(mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("rex-wave-daemon-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+impl Drop for SpawnedDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_daemon_log_tail(log_path: &Path, start_offset: u64) -> String {
+    let Ok(bytes) = rex_wave_fs::read_regular_bounded(log_path, MAX_DAEMON_LOG_BYTES + 4096) else {
+        return String::new();
+    };
+    let slice = if (start_offset as usize) < bytes.len() {
+        &bytes[start_offset as usize..]
+    } else {
+        bytes.as_slice()
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let keep = lines.len().saturating_sub(8);
+    lines[keep..].join("\n")
+}
+
+fn daemon_working_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && rex_wave_fs::entry_kind(&home).is_ok_and(|k| k == rex_wave_fs::EntryKind::Dir)
+    {
+        return home;
+    }
+    PathBuf::from("/")
+}
+
+/// Connects to `sock_path` for `rex-wave tui`, spawning a detached background
+/// daemon when the socket is absent (`ENOENT`) or stale (`ECONNREFUSED`),
+/// authenticated via `Credential::PeerUid`, and `!no_autostart`.
+pub async fn connect_or_autostart_tui(
+    sock_path: &Path,
+    explicit_token: Option<&str>,
+    no_autostart: bool,
+) -> Result<RemoteClient, CliError> {
+    let cred = resolve_cli_credential(sock_path, explicit_token)?;
+    let endpoint = Endpoint::Unix(sock_path.to_path_buf());
+    let initial_not_running = match RemoteClient::try_connect(endpoint, cred.clone(), "tui").await {
+        Ok(client) => return Ok(client),
+        Err(ConnectError::Api(api)) => return Err(CliError::Api(api)),
+        Err(ConnectError::NotRunning { detail }) => detail,
+    };
+
+    if no_autostart || !matches!(cred, Credential::PeerUid) {
+        return Err(CliError::Api(not_running_api_error(
+            sock_path,
+            &initial_not_running,
+        )));
+    }
+
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(CliError::Msg(
+            "rex-wave tui requires an interactive terminal (stdin and stdout must be a TTY)"
+                .to_owned(),
+        ));
+    }
+
+    let abs_sock = daemon::absolutize_non_empty_path(sock_path);
+    let state_dir = daemon::state_dir_for(&abs_sock);
+    let protection = rex_wave_mailbridge::load_protected_roots()
+        .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+    let guard = rex_wave_fs::ProtectedRootsGuard::resolve(&protection)
+        .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+    guard
+        .verify_target_path(&state_dir)
+        .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+
+    let profile = daemon::load_daemon_profile(&state_dir)
+        .map_err(|e| CliError::Msg(format!("autostart daemon: {e}")))?
+        .unwrap_or_default();
+    match profile.mail_sandbox.as_ref() {
+        Some(custom_sb) => {
+            rex_wave_mailbridge::SandboxRoot::verify_with(custom_sb, &protection)
+                .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+        }
+        None => {
+            let default_sb = state_dir.join("mail-sandbox");
+            guard
+                .verify_target_path(&default_sb)
+                .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+        }
+    }
+
+    let stdout_log =
+        rex_wave_fs::open_verified_private_log(&state_dir, "daemon.log", MAX_DAEMON_LOG_BYTES)
+            .map_err(|e| {
+                CliError::Msg(format!(
+                    "autostart daemon: open {}/daemon.log: {e}",
+                    state_dir.display()
+                ))
+            })?;
+    let log_offset = stdout_log.metadata().map(|m| m.len()).unwrap_or(0);
+    let stderr_log = stdout_log
+        .try_clone()
+        .map_err(|e| CliError::Msg(format!("autostart daemon: dup daemon.log: {e}")))?;
+    let log_path = state_dir.join("daemon.log");
+
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::Msg(format!("autostart daemon: resolve executable: {e}")))?;
+    let operator = profile.operator.clone().unwrap_or_else(|| {
+        daemon::resolve_effective_operator(&abs_sock)
+            .as_str()
+            .to_owned()
+    });
+
+    let mut cmd = Command::new(exe);
+    for env_key in [
+        "REX_WAVE_SOCKET",
+        "REX_WAVE_TOKEN",
+        rex_wave_transport::WORKER_THREAD_ENV,
+        rex_wave_transport::T3_WORKER_THREAD_ENV,
+    ] {
+        cmd.env_remove(env_key);
+    }
+    cmd.arg("--socket")
+        .arg(&abs_sock)
+        .arg("daemon")
+        .arg("--detached")
+        .arg("--operator")
+        .arg(&operator);
+    if let Some(ref journal) = profile.journal {
+        cmd.arg("--journal").arg(journal);
+    }
+    if let Some(ref config) = profile.config {
+        cmd.arg("--config").arg(config);
+    }
+    if let Some(ref sb) = profile.mail_sandbox {
+        cmd.arg("--mail-sandbox").arg(sb);
+    }
+    if let Some(ref bb_url) = profile.bb_url {
+        cmd.env_remove("REX_WAVE_BB_URL");
+        cmd.arg("--bb-url").arg(bb_url);
+    }
+    if let Some(runner) = profile.runner {
+        cmd.env_remove("REX_WAVE_RUNNER");
+        cmd.arg("--runner").arg(runner.as_cli_str());
+    }
+    if let Some(ref t3_home) = profile.t3_home {
+        cmd.env_remove("REX_WAVE_T3_HOME");
+        cmd.arg("--t3-home").arg(t3_home);
+    }
+    if let Some(ref t3_url) = profile.t3_url {
+        cmd.env_remove("REX_WAVE_T3_URL");
+        cmd.arg("--t3-url").arg(t3_url);
+    }
+    if let Some(ref machine_id) = profile.machine_id {
+        cmd.env_remove("REX_WAVE_MACHINE_ID");
+        cmd.arg("--machine-id").arg(machine_id);
+    }
+    if let Some(wake_bell) = profile.wake_bell {
+        cmd.env_remove("REX_WAVE_WAKE_BELL");
+        cmd.arg("--wake-bell").arg(wake_bell.to_string());
+    }
+    if let Some(http) = profile.http {
+        cmd.arg("--http").arg(http.to_string());
+    }
+    cmd.current_dir(daemon_working_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log));
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| CliError::Msg(format!("autostart daemon: spawn failed: {e}")))?;
+    let mut child_guard = SpawnedDaemonGuard(Some(child));
+
+    let started = Instant::now();
+    let deadline = started + AUTOSTART_DEADLINE;
+    let mut printed_notice = false;
+    let mut backoff = Duration::from_millis(25);
+
+    loop {
+        let last_err_detail = match RemoteClient::try_connect(
+            Endpoint::Unix(abs_sock.clone()),
+            Credential::PeerUid,
+            "tui",
+        )
+        .await
+        {
+            Ok(client) => {
+                child_guard.hand_off_to_reaper();
+                return Ok(client);
+            }
+            Err(ConnectError::Api(err @ ApiError::Denied { .. })) => {
+                return Err(CliError::Api(err));
+            }
+            Err(ConnectError::Api(err)) => err.to_string(),
+            Err(ConnectError::NotRunning { detail }) => detail,
+        };
+
+        if let Ok(Some(status)) = child_guard.try_wait() {
+            let tail = read_daemon_log_tail(&log_path, log_offset);
+            let lost_startup_race =
+                tail.contains("already listening") || tail.contains("starting or listening");
+            if !lost_startup_race {
+                if let Ok(client) = RemoteClient::try_connect(
+                    Endpoint::Unix(abs_sock.clone()),
+                    Credential::PeerUid,
+                    "tui",
+                )
+                .await
+                {
+                    child_guard.hand_off_to_reaper();
+                    return Ok(client);
+                }
+                let detail = if tail.is_empty() {
+                    format!(
+                        "background daemon exited prematurely ({status}); see {}",
+                        log_path.display()
+                    )
+                } else {
+                    format!(
+                        "background daemon exited prematurely ({status}): {tail} (log: {})",
+                        log_path.display()
+                    )
+                };
+                return Err(CliError::Msg(detail));
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let tail = read_daemon_log_tail(&log_path, log_offset);
+            let suffix = if tail.is_empty() {
+                format!("see {}", log_path.display())
+            } else {
+                format!("{tail} (log: {})", log_path.display())
+            };
+            return Err(CliError::Msg(format!(
+                "timed out waiting for background daemon on {} ({last_err_detail}): {suffix}",
+                abs_sock.display()
+            )));
+        }
+
+        if !printed_notice && started.elapsed() >= AUTOSTART_NOTICE_DELAY {
+            eprintln!(
+                "rex-wave: starting background daemon on {}...",
+                abs_sock.display()
+            );
+            printed_notice = true;
+        }
+
+        let wait_dur = backoff.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(wait_dur).await;
+        backoff = (backoff * 2).min(Duration::from_millis(100));
+    }
 }

@@ -308,10 +308,17 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 pub fn create_missing_private_dir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     if entry_kind(path)? == EntryKind::Missing {
-        fs::DirBuilder::new()
+        match fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(path)?;
+            .create(path)
+        {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && entry_kind(path)? == EntryKind::Dir => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -376,6 +383,200 @@ pub fn socket_owner_uid(path: &Path) -> io::Result<u32> {
 /// independent of any replaceable filesystem entry or `TMPDIR`.
 pub fn current_process_uid() -> io::Result<u32> {
     Ok(rustix::process::geteuid().as_raw())
+}
+
+/// Detaches a single-threaded daemon process into a new POSIX session (`setsid`)
+/// with no controlling terminal so closing the launching TUI's terminal/PTY
+/// never delivers `SIGHUP` or job-control signals to the background daemon.
+pub fn detach_session() -> io::Result<()> {
+    match rustix::process::setsid() {
+        Ok(_sid) => Ok(()),
+        // Already a session leader (`getpid() == getsid(0)`).
+        Err(Errno::PERM) => Ok(()),
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+/// Opens `<state_dir>/<file_name>` (`0600`, `O_WRONLY | O_APPEND`) anchored to
+/// a verified private directory descriptor (`O_DIRECTORY | O_NOFOLLOW`),
+/// rotating `<file_name>` to `<file_name>.1` when its size reaches `max_bytes`.
+///
+/// Refuses symlink directories, directories not owned by `geteuid()` or
+/// writable by group/others (`mode & 0o022 != 0`), symlink or non-regular log
+/// entries, foreign-owned files, and hard-linked files (`nlink != 1`).
+pub fn open_verified_private_log(
+    state_dir: &Path,
+    file_name: &str,
+    max_bytes: u64,
+) -> io::Result<File> {
+    use rustix::fs::{
+        AtFlags, FileType, Mode, RawMode, fcntl_getfl, fcntl_setfl, openat, renameat, statat,
+    };
+
+    crate::at::validate_at_leaf_name(file_name)?;
+    let euid = current_process_uid()?;
+    create_missing_private_dir(state_dir)
+        .map_err(|e| io::Error::new(e.kind(), format!("create state dir: {e}")))?;
+    let dir_fd = open_dir_nofollow(state_dir)
+        .map_err(|e| io::Error::new(e.kind(), format!("open state dir: {e}")))?;
+    let dir_meta = dir_fd.metadata()?;
+    if dir_meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "state directory {} is owned by uid {}, expected {euid}",
+                state_dir.display(),
+                dir_meta.uid()
+            ),
+        ));
+    }
+    let dir_mode = dir_meta.permissions().mode() & 0o777;
+    if (dir_mode & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "state directory {} is group- or world-writable (mode {:04o})",
+                state_dir.display(),
+                dir_mode
+            ),
+        ));
+    }
+
+    match statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            #[allow(clippy::unnecessary_cast)]
+            let ft = FileType::from_raw_mode(st.st_mode as RawMode);
+            if ft != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular or symlink log entry {}/{file_name}",
+                        state_dir.display()
+                    ),
+                ));
+            }
+            if st.st_uid != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "log file {}/{file_name} is owned by uid {}, expected {euid}",
+                        state_dir.display(),
+                        st.st_uid
+                    ),
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = st.st_nlink as u64;
+            if nlink != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing hard-linked log file {}/{file_name} (nlink={nlink})",
+                        state_dir.display()
+                    ),
+                ));
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let cur_size = st.st_size.max(0) as u64;
+            if max_bytes > 0 && cur_size >= max_bytes {
+                let rotated = format!("{file_name}.1");
+                crate::at::validate_at_leaf_name(&rotated)?;
+                match statat(&dir_fd, &rotated, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(rot_st) => {
+                        #[allow(clippy::unnecessary_cast)]
+                        let rot_ft = FileType::from_raw_mode(rot_st.st_mode as RawMode);
+                        #[allow(clippy::unnecessary_cast)]
+                        let rot_nlink = rot_st.st_nlink as u64;
+                        if rot_ft != FileType::RegularFile
+                            || rot_st.st_uid != euid
+                            || rot_nlink != 1
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "refusing unsafe rotated log target {}/{rotated}",
+                                    state_dir.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(e) => return Err(io::Error::from(e)),
+                }
+                renameat(&dir_fd, file_name, &dir_fd, &rotated).map_err(io::Error::from)?;
+            }
+        }
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(io::Error::from(e)),
+    }
+
+    let flags = OFlags::WRONLY
+        | OFlags::APPEND
+        | OFlags::CREATE
+        | OFlags::NOFOLLOW
+        | OFlags::NONBLOCK
+        | OFlags::CLOEXEC;
+    #[allow(clippy::unnecessary_cast)]
+    let raw_mode = 0o600 as RawMode;
+    let mut open_attempt = 0u8;
+    let fd = loop {
+        match openat(&dir_fd, file_name, flags, Mode::from_raw_mode(raw_mode)) {
+            Ok(fd) => break fd,
+            // On macOS/APFS (`vn_open_auth`), concurrent `openat(..., O_CREAT | O_NOFOLLOW)`
+            // against a newly created file can transiently lose a VFS lookup race with ENOENT.
+            Err(Errno::NOENT) if open_attempt < 4 => {
+                open_attempt += 1;
+                continue;
+            }
+            Err(e) if e == Errno::LOOP || e == Errno::MLINK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to follow symlink {}/{file_name}",
+                        state_dir.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    };
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}/{file_name} is not a regular file", state_dir.display()),
+        ));
+    }
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}/{file_name} is owned by uid {}, expected {euid}",
+                state_dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing hard-linked log file {}/{file_name} (nlink={})",
+                state_dir.display(),
+                meta.nlink()
+            ),
+        ));
+    }
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    if let Ok(cur_fl) = fcntl_getfl(&file)
+        && cur_fl.contains(OFlags::NONBLOCK)
+    {
+        let _ = fcntl_setfl(&file, cur_fl & !OFlags::NONBLOCK);
+    }
+    Ok(file)
 }
 
 /// Clause B-4: true when `name` is an Emacs lock (`.#*`), autosave (`#*#`),
@@ -511,5 +712,53 @@ mod tests {
             0o755,
             "ensure_private_dir must never chmod through a symlink"
         );
+    }
+
+    #[test]
+    fn verified_private_log_enforces_mode_rotates_and_refuses_symlinks_or_hardlinks() {
+        use std::io::Write as _;
+        let dir = tmp();
+        let state = dir.path().join("state");
+
+        let mut f = open_verified_private_log(&state, "daemon.log", 16).unwrap();
+        f.write_all(b"0123456789abcdef\n").unwrap();
+        drop(f);
+        assert_eq!(
+            fs::symlink_metadata(state.join("daemon.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Next open exceeds 16 bytes -> rotates to daemon.log.1 and opens fresh daemon.log.
+        let mut f2 = open_verified_private_log(&state, "daemon.log", 16).unwrap();
+        f2.write_all(b"fresh\n").unwrap();
+        drop(f2);
+        assert_eq!(
+            fs::read(state.join("daemon.log.1")).unwrap(),
+            b"0123456789abcdef\n"
+        );
+        assert_eq!(fs::read(state.join("daemon.log")).unwrap(), b"fresh\n");
+
+        // Refuse hard-linked log file.
+        let hard = state.join("hardlink.txt");
+        fs::hard_link(state.join("daemon.log"), &hard).unwrap();
+        assert!(open_verified_private_log(&state, "daemon.log", 16).is_err());
+        fs::remove_file(&hard).unwrap();
+
+        // Refuse symlink leaf.
+        fs::remove_file(state.join("daemon.log")).unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, state.join("daemon.log")).unwrap();
+        assert!(open_verified_private_log(&state, "daemon.log", 16).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        fs::remove_file(state.join("daemon.log")).unwrap();
+
+        // Refuse group-writable state directory.
+        fs::set_permissions(&state, Permissions::from_mode(0o775)).unwrap();
+        assert!(open_verified_private_log(&state, "daemon.log", 16).is_err());
     }
 }

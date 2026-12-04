@@ -368,15 +368,13 @@ impl ProtectedRootsGuard {
         Ok(())
     }
 
-    /// Judge an existing directory by its spelling, the target of a symlink
-    /// at it, its deepest existing ancestor and its real location, and
-    /// return that real location.
-    pub fn verify_dir(&self, path: &Path) -> Result<PathBuf, SandboxError> {
+    /// Judge a target path (whether or not it exists on disk yet) by its
+    /// lexical spelling, any symlink at `path`, and its deepest existing
+    /// canonical ancestor.
+    pub fn verify_target_path(&self, path: &Path) -> Result<(), SandboxError> {
         let lex = lexical_normalize(path)?;
         self.check(&lex, path)?;
 
-        // Judge a symlink by where it points, so the verdict is the same
-        // whether or not its target exists on this machine.
         if let Ok(target) = std::fs::read_link(path) {
             let base = lex.parent().unwrap_or(Path::new("/"));
             let pointed = lexical_normalize(&base.join(target))?;
@@ -395,6 +393,14 @@ impl ProtectedRootsGuard {
             }
             ancestor = parent;
         }
+        Ok(())
+    }
+
+    /// Judge an existing directory by its spelling, the target of a symlink
+    /// at it, its deepest existing ancestor and its real location, and
+    /// return that real location.
+    pub fn verify_dir(&self, path: &Path) -> Result<PathBuf, SandboxError> {
+        self.verify_target_path(path)?;
 
         let canon = real_path(path).map_err(|e| SandboxError::Io(e.to_string()))?;
         self.check(&canon, path)?;
@@ -995,19 +1001,30 @@ pub fn open_outside_rw_append_confined(
         | OFlags::CLOEXEC;
     #[allow(clippy::unnecessary_cast)]
     let raw_mode = mode as rustix::fs::RawMode;
-    let leaf_fd = openat(
-        &dir_fd,
-        &file_name,
-        leaf_flags,
-        Mode::from_raw_mode(raw_mode),
-    )
-    .map_err(|e| {
-        if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::MLINK {
-            OutsideError::Symlink(out.to_path_buf())
-        } else {
-            OutsideError::Io(format!("open {}: {e}", final_path.display()))
+    let mut leaf_attempt = 0u8;
+    let leaf_fd = loop {
+        match openat(
+            &dir_fd,
+            &file_name,
+            leaf_flags,
+            Mode::from_raw_mode(raw_mode),
+        ) {
+            Ok(fd) => break fd,
+            Err(rustix::io::Errno::NOENT) if leaf_attempt < 4 => {
+                leaf_attempt += 1;
+                continue;
+            }
+            Err(e) if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::MLINK => {
+                return Err(OutsideError::Symlink(out.to_path_buf()));
+            }
+            Err(e) => {
+                return Err(OutsideError::Io(format!(
+                    "open {}: {e}",
+                    final_path.display()
+                )));
+            }
         }
-    })?;
+    };
     let file = std::fs::File::from(leaf_fd);
     let meta = file
         .metadata()
