@@ -660,11 +660,16 @@ mod tests {
     fn fifo_is_refused_without_blocking() {
         let dir = tmp();
         let fifo = dir.path().join("p");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        {
+            let _fork_guard = crate::TEST_FORK_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         assert_eq!(
             read_regular_bounded(&fifo, 64).unwrap_err().kind(),
             io::ErrorKind::InvalidInput

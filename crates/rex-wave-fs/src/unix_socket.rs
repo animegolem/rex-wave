@@ -829,9 +829,12 @@ mod tests {
 
     #[test]
     fn diverged_display_path_refuses_to_unlink_held_socket() {
+        let _fork_guard = crate::TEST_FORK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::os::unix::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let held_dir = dir.path().join("held");
         let decoy_dir = dir.path().join("decoy");
         ensure_private_dir(&held_dir).unwrap();

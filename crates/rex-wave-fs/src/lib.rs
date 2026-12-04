@@ -59,3 +59,10 @@ pub use protect::{
 pub use unix_socket::{
     BoundUnixSocket, PreparedUnixSocket, prepare_unix_socket, validate_unix_socket_target,
 };
+
+/// Serializes subprocess spawning (`mkfifo`) against `UnixListener::bind` in unit
+/// tests: Darwin lacks `SOCK_CLOEXEC`, leaving a brief `socket()` -> `ioctl(FIOCLEX)`
+/// window during which a concurrent `posix_spawn` in the same test process can
+/// inherit a test listener's file descriptor.
+#[cfg(test)]
+pub(crate) static TEST_FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
