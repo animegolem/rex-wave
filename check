@@ -1108,6 +1108,7 @@ passed_re = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ign
 
 def run_test_bin(idx, label, exe, manifest_dir):
     env = make_isolated_env(idx, manifest_dir)
+    env.setdefault("RUST_TEST_THREADS", str(max(2, (os.cpu_count() or 4) // 2)))
     t0 = time.monotonic()
     proc = subprocess.run(
         [exe],

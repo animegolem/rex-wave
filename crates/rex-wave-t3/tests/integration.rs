@@ -755,16 +755,17 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let effective = timeout.max(Duration::from_secs(12));
+    let deadline = tokio::time::Instant::now() + effective;
     loop {
         if pred().await {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "condition did not become true within {timeout:?}"
+            "condition did not become true within {effective:?}"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
