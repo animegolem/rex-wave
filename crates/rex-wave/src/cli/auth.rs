@@ -262,10 +262,10 @@ pub async fn connect_or_autostart_tui(
     ] {
         cmd.env_remove(env_key);
     }
-    // Only pass `--socket` when the caller explicitly requested a socket override;
-    // omitting `--socket` on default invocations ensures `daemon_config_file_path`
-    // resolves `$XDG_CONFIG_HOME/rex-wave/config.toml` rather than `<state_dir>/config.toml`.
-    if socket_override.is_some() {
+    // Only pass `--socket` when the caller explicitly requested a socket override
+    // (or when `sock_path` is relative); omitting `--socket` on default XDG paths
+    // ensures `daemon_config_file_path` resolves `$XDG_CONFIG_HOME/rex-wave/config.toml`.
+    if socket_override.is_some() || !sock_path.is_absolute() {
         cmd.arg("--socket").arg(&abs_sock);
     }
     cmd.arg("daemon")

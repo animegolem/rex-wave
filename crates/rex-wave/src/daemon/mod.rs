@@ -421,6 +421,7 @@ pub async fn run_classified(
         persist_daemon_profile(&state_dir, &profile)
             .map_err(|e| format!("persist daemon profile: {e}"))?;
     }
+    let mut _bound_sock_holder = None;
     let runtime_files = DaemonRuntimeFilesGuard::publish(&state_dir, bound_wake_bell_addr)
         .map_err(|e| format!("publish daemon runtime files: {e}"))?;
     let (listener, daemon_uid, bound_sock) = bind_unix_prepared(&sock_path, prepared_sock)
@@ -432,6 +433,7 @@ pub async fn run_classified(
                 DaemonRunError::Other(msg)
             }
         })?;
+    _bound_sock_holder = Some(bound_sock);
     if let Some(wb_addr) = bound_wake_bell_addr {
         eprintln!("rex-wave daemon: wake-bell listening on {wb_addr}");
     }
@@ -748,8 +750,10 @@ pub async fn run_classified(
     // Remove daemon.pid and wake-bell.addr BEFORE releasing bound_sock's exclusive
     // startup lock so a successor daemon's runtime files can never be deleted.
     drop(runtime_files);
-    let _ = bound_sock.cleanup_bound();
-    drop(bound_sock);
+    if let Some(bound_sock) = _bound_sock_holder.take() {
+        let _ = bound_sock.cleanup_bound();
+        drop(bound_sock);
+    }
 
     serve_result.map_err(DaemonRunError::Other)
 }

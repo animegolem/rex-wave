@@ -490,7 +490,7 @@ fn tui_autostart_replays_persisted_daemon_profile_without_storing_tokens_and_ref
     );
 
     // 3. Operator `rex-wave tui` auto-restarts using `daemon-profile.json` (`--operator ops`,
-    // `--mail-sandbox custom-sb`, `--http 127.0.0.1:<http_port>`) without creating `<state_dir>/mail-sandbox`!
+    // `--mail-sandbox custom-sb`) without creating `<state_dir>/mail-sandbox` or reopening `--http`.
     let pty_out = run_tui_in_pty(&root, &["--socket", sock_str, "tui"]);
     assert!(
         pty_out.status.success(),
