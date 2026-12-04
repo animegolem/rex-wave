@@ -2869,10 +2869,11 @@ import json, pathlib, sys
 claim = json.load(sys.stdin)
 p = pathlib.Path({st:?})
 step = int(p.read_text().strip()) + 1
-p.write_text(str(step))
 tok = claim.get('canary_token') or ''
 if tok:
     pathlib.Path({cout:?}).write_text(tok)
+p.write_text(str(step))
+if tok:
     if step == 1:
         sys.stderr.write('boom leaked token=' + tok + '\n')
         sys.exit(1)
@@ -2979,11 +2980,13 @@ else:
     // 2. Wait for carol's canary to retry across `Unknown` (step 1) -> `Deferred` (step 2) -> `Rung` (step 3) via backoff timer!
     wait_for(Duration::from_secs(3), || {
         let p = t3_state.clone();
+        let cout = t3_canary_out.clone();
         async move {
             read_text(&p)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .is_some_and(|n| n >= 3)
+                && read_text(&cout).is_ok_and(|s| s.trim().starts_with("rwc_"))
         }
     })
     .await;
@@ -4253,7 +4256,7 @@ print(json.dumps({{'outcome': 'rung'}}))
 
     wait_for(Duration::from_secs(3), || {
         let p = canary_file.clone();
-        async move { p.exists() }
+        async move { read_text(&p).is_ok_and(|s| !s.trim().is_empty()) }
     })
     .await;
     let tok = read_text(&canary_file).unwrap().trim().to_owned();
