@@ -155,7 +155,8 @@ async fn dispatch_inner(cli: Cli, sock_path: &std::path::Path) -> Result<ExitCod
     let tok = cli.token.as_deref();
     match cli.cmd {
         Cmd::Daemon(args) => {
-            let bb = args.bb_url.split('?').next().unwrap_or(&args.bb_url);
+            let is_detached = args.detached;
+            let bb = daemon::sanitize_persisted_url(&args.bb_url);
             let runner = daemon::resolve_runner_mode(&args);
             let http_str = args.http.map(|a| format!(", http={a}")).unwrap_or_default();
             eprintln!(
@@ -163,11 +164,17 @@ async fn dispatch_inner(cli: Cli, sock_path: &std::path::Path) -> Result<ExitCod
                 args.operator,
                 sock_path.display(),
             );
-            let res = daemon::run(args, cli.socket).await;
-            if res.is_ok() {
-                eprintln!("rex-wave daemon: stopped");
+            match daemon::run_classified(args, cli.socket).await {
+                Ok(()) => {
+                    eprintln!("rex-wave daemon: stopped");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(daemon::DaemonRunError::LockContended(msg)) if is_detached => {
+                    eprintln!("rex-wave daemon: {msg}");
+                    Ok(ExitCode::from(daemon::EXIT_DAEMON_LOCK_CONTENDED))
+                }
+                Err(err) => Err(CliError::Msg(err.to_string())),
             }
-            res.map(|()| ExitCode::SUCCESS).map_err(CliError::Msg)
         }
         Cmd::Tui {
             self_test: true,
@@ -180,7 +187,9 @@ async fn dispatch_inner(cli: Cli, sock_path: &std::path::Path) -> Result<ExitCod
             self_test: false,
             no_autostart,
         } => {
-            let client = connect_or_autostart_tui(sock_path, tok, no_autostart).await?;
+            let client =
+                connect_or_autostart_tui(sock_path, cli.socket.as_deref(), tok, no_autostart)
+                    .await?;
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                 return Err(CliError::Msg(
                     "rex-wave tui requires an interactive terminal (stdin and stdout must be a TTY)"

@@ -17,10 +17,36 @@ pub use args::{
     default_t3_home, resolve_runner_mode,
 };
 pub use state_dir::{
-    PersistedDaemonProfile, absolutize_non_empty_path, load_daemon_profile, mint_principal_token,
-    mint_seat_token, mint_worker_token, resolve_effective_operator, resolve_or_persist_machine_id,
-    resolve_socket_path, state_dir_for, tokens_path_for,
+    PersistedDaemonProfile, absolutize_non_empty_path, daemon_profile_path, load_daemon_profile,
+    mint_principal_token, mint_seat_token, mint_worker_token, resolve_effective_operator,
+    resolve_or_persist_machine_id, resolve_socket_path, sanitize_persisted_url, state_dir_for,
+    tokens_path_for,
 };
+
+/// Dedicated exit code (`EX_TEMPFAIL`) returned by `rex-wave daemon --detached`
+/// when another daemon already holds the socket startup lock or is listening,
+/// allowing concurrent `rex-wave tui` auto-starts to wait on the winner cleanly.
+pub const EXIT_DAEMON_LOCK_CONTENDED: u8 = 75;
+
+#[derive(Debug, Clone)]
+pub enum DaemonRunError {
+    LockContended(String),
+    Other(String),
+}
+
+impl std::fmt::Display for DaemonRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LockContended(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for DaemonRunError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
 
 use crate::config::{
     TomlConfigHook, daemon_config_file_path, default_config_file_path, reconcile_startup_config,
@@ -229,9 +255,20 @@ impl DaemonSupervisor {
 }
 
 pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(), String> {
+    run_classified(args, socket_override)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn run_classified(
+    args: DaemonArgs,
+    socket_override: Option<PathBuf>,
+) -> Result<(), DaemonRunError> {
     let operator = SeatName::parse(&args.operator).map_err(|e| e.to_string())?;
     if args.herald_grace_ms == Some(0) {
-        return Err("--herald-grace-ms must be positive".into());
+        return Err(DaemonRunError::Other(
+            "--herald-grace-ms must be positive".into(),
+        ));
     }
     let house =
         rex_wave_mailbridge::load_house_profile().map_err(|e| format!("house profile: {e}"))?;
@@ -241,8 +278,14 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         .journal
         .clone()
         .unwrap_or_else(|| sock_path.with_file_name("journal.sqlite3"));
-    let prepared_sock = rex_wave_fs::validate_unix_socket_target(&sock_path)
-        .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    let prepared_sock = rex_wave_fs::validate_unix_socket_target(&sock_path).map_err(|e| {
+        let msg = format!("bind {}: {e}", sock_path.display());
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            DaemonRunError::LockContended(msg)
+        } else {
+            DaemonRunError::Other(msg)
+        }
+    })?;
     let sandbox = match args.mail_sandbox.as_ref() {
         Some(explicit_sb) => {
             SandboxRoot::verify(explicit_sb).map_err(|e| format!("mail sandbox: {e}"))?
@@ -261,16 +304,21 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
                 .map_err(|e| format!("mail sandbox: {e}"))?;
             rex_wave_fs::create_missing_private_dir(&state_dir)
                 .map_err(|e| format!("create socket dir {}: {e}", state_dir.display()))?;
-            rex_wave_fs::ensure_private_dir(&default_sb)
-                .map_err(|e| format!("create mail sandbox {}: {e}", default_sb.display()))?;
-            let marker = default_sb.join(".rex-wave-sandbox");
-            let _ = rex_wave_fs::write_atomic_if_absent_path(
-                &marker,
-                b"auto-initialized by rex-wave\n",
-                0o600,
-                false,
-            )
-            .map_err(|e| format!("initialize {}: {e}", marker.display()))?;
+            let sb_was_missing = rex_wave_fs::entry_kind(&default_sb)
+                .map_err(|e| format!("stat {}: {e}", default_sb.display()))?
+                == rex_wave_fs::EntryKind::Missing;
+            if sb_was_missing {
+                rex_wave_fs::ensure_private_dir(&default_sb)
+                    .map_err(|e| format!("create mail sandbox {}: {e}", default_sb.display()))?;
+                let marker = default_sb.join(".rex-wave-sandbox");
+                let _ = rex_wave_fs::write_atomic_if_absent_path(
+                    &marker,
+                    b"auto-initialized by rex-wave\n",
+                    0o600,
+                    false,
+                )
+                .map_err(|e| format!("initialize {}: {e}", marker.display()))?;
+            }
             SandboxRoot::verify_with(&default_sb, &protection)
                 .map_err(|e| format!("mail sandbox: {e}"))?
         }
@@ -334,7 +382,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
                         .await
                         .map_err(|e2| format!("bind wake-bell fallback {ephemeral}: {e2}"))?
                 }
-                Err(e) => return Err(format!("bind wake-bell {default_addr}: {e}")),
+                Err(e) => return Err(format!("bind wake-bell {default_addr}: {e}").into()),
             }
         }
     };
@@ -368,13 +416,22 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
     let signals = DaemonSignalListeners::bind(args.detached)?;
     persist_operator_seat(&state_dir, &operator)
         .map_err(|e| format!("persist operator seat: {e}"))?;
-    let profile = PersistedDaemonProfile::from_daemon_args(&args, &operator);
-    persist_daemon_profile(&state_dir, &profile)
-        .map_err(|e| format!("persist daemon profile: {e}"))?;
-    let _runtime_files = DaemonRuntimeFilesGuard::publish(&state_dir, bound_wake_bell_addr)
+    if !args.detached {
+        let profile = PersistedDaemonProfile::from_daemon_args(&args, &operator);
+        persist_daemon_profile(&state_dir, &profile)
+            .map_err(|e| format!("persist daemon profile: {e}"))?;
+    }
+    let runtime_files = DaemonRuntimeFilesGuard::publish(&state_dir, bound_wake_bell_addr)
         .map_err(|e| format!("publish daemon runtime files: {e}"))?;
     let (listener, daemon_uid, bound_sock) = bind_unix_prepared(&sock_path, prepared_sock)
-        .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+        .map_err(|e| {
+            let msg = format!("bind {}: {e}", sock_path.display());
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                DaemonRunError::LockContended(msg)
+            } else {
+                DaemonRunError::Other(msg)
+            }
+        })?;
     if let Some(wb_addr) = bound_wake_bell_addr {
         eprintln!("rex-wave daemon: wake-bell listening on {wb_addr}");
     }
@@ -509,7 +566,7 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
             }
         }
         Err(ApiError::Denied { action, .. }) => {
-            return Err(format!("startup mail reconcile refused: {action}"));
+            return Err(format!("startup mail reconcile refused: {action}").into());
         }
         Err(err) => {
             eprintln!("rex-wave daemon: startup mail reconcile warning (will retry): {err}");
@@ -688,10 +745,13 @@ pub async fn run(args: DaemonArgs, socket_override: Option<PathBuf>) -> Result<(
         claude_bridge.shutdown(),
         codex_bridge.shutdown(),
     );
+    // Remove daemon.pid and wake-bell.addr BEFORE releasing bound_sock's exclusive
+    // startup lock so a successor daemon's runtime files can never be deleted.
+    drop(runtime_files);
     let _ = bound_sock.cleanup_bound();
     drop(bound_sock);
 
-    serve_result
+    serve_result.map_err(DaemonRunError::Other)
 }
 
 #[cfg(test)]

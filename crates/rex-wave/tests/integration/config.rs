@@ -26,9 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use crate::common;
-use common::{
-    ChildGuard, config_home, free_loopback_port, fresh_dir, rex_wave, rex_wave_at, send_http,
-};
+use common::{ChildGuard, config_home, fresh_dir, rex_wave, rex_wave_at, send_http};
 
 fn make_sandbox(root: &Path) -> PathBuf {
     let sb = root.join("sb");
@@ -39,7 +37,6 @@ fn make_sandbox(root: &Path) -> PathBuf {
 
 fn spawn_test_daemon(root: &Path, sock: &Path, extra_args: &[&str]) -> ChildGuard {
     let sb = make_sandbox(root);
-    let bell_port = free_loopback_port();
     let mut cmd = rex_wave(root);
     cmd.args([
         "--socket",
@@ -52,7 +49,7 @@ fn spawn_test_daemon(root: &Path, sock: &Path, extra_args: &[&str]) -> ChildGuar
         "--bb-url",
         "ws://127.0.0.1:1/disabled",
         "--wake-bell",
-        &format!("127.0.0.1:{bell_port}"),
+        "127.0.0.1:0",
     ]);
     cmd.args(extra_args);
     cmd.stdout(std::process::Stdio::null())
@@ -668,7 +665,6 @@ fn protected_roots_rejects_mail_mirror_and_drop_dir_on_set_and_startup() {
     )
     .unwrap();
     let sb = make_sandbox(&dir.0);
-    let bell_port = free_loopback_port();
     let out = rex_wave(&dir.0)
         .args([
             "--socket",
@@ -681,7 +677,7 @@ fn protected_roots_rejects_mail_mirror_and_drop_dir_on_set_and_startup() {
             "--bb-url",
             "ws://127.0.0.1:1/disabled",
             "--wake-bell",
-            &format!("127.0.0.1:{bell_port}"),
+            "127.0.0.1:0",
         ])
         .output()
         .unwrap();

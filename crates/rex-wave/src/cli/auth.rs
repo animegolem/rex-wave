@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_DAEMON_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DAEMON_LOG_TAIL_BYTES: usize = 8 * 1024;
 const AUTOSTART_DEADLINE: Duration = Duration::from_secs(10);
 const AUTOSTART_NOTICE_DELAY: Duration = Duration::from_millis(300);
 
@@ -143,15 +144,12 @@ impl Drop for SpawnedDaemonGuard {
 }
 
 fn read_daemon_log_tail(log_path: &Path, start_offset: u64) -> String {
-    let Ok(bytes) = rex_wave_fs::read_regular_bounded(log_path, MAX_DAEMON_LOG_BYTES + 4096) else {
+    let Ok(bytes) =
+        rex_wave_fs::read_regular_tail(log_path, start_offset, MAX_DAEMON_LOG_TAIL_BYTES)
+    else {
         return String::new();
     };
-    let slice = if (start_offset as usize) < bytes.len() {
-        &bytes[start_offset as usize..]
-    } else {
-        bytes.as_slice()
-    };
-    let text = String::from_utf8_lossy(slice);
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim_end)
@@ -175,9 +173,17 @@ fn daemon_working_dir() -> PathBuf {
 /// authenticated via `Credential::PeerUid`, and `!no_autostart`.
 pub async fn connect_or_autostart_tui(
     sock_path: &Path,
+    socket_override: Option<&Path>,
     explicit_token: Option<&str>,
     no_autostart: bool,
 ) -> Result<RemoteClient, CliError> {
+    if !no_autostart && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
+        return Err(CliError::Msg(
+            "rex-wave tui requires an interactive terminal (stdin and stdout must be a TTY)"
+                .to_owned(),
+        ));
+    }
+
     let cred = resolve_cli_credential(sock_path, explicit_token)?;
     let endpoint = Endpoint::Unix(sock_path.to_path_buf());
     let initial_not_running = match RemoteClient::try_connect(endpoint, cred.clone(), "tui").await {
@@ -193,13 +199,6 @@ pub async fn connect_or_autostart_tui(
         )));
     }
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(CliError::Msg(
-            "rex-wave tui requires an interactive terminal (stdin and stdout must be a TTY)"
-                .to_owned(),
-        ));
-    }
-
     let abs_sock = daemon::absolutize_non_empty_path(sock_path);
     let state_dir = daemon::state_dir_for(&abs_sock);
     let protection = rex_wave_mailbridge::load_protected_roots()
@@ -209,22 +208,6 @@ pub async fn connect_or_autostart_tui(
     guard
         .verify_target_path(&state_dir)
         .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
-
-    let profile = daemon::load_daemon_profile(&state_dir)
-        .map_err(|e| CliError::Msg(format!("autostart daemon: {e}")))?
-        .unwrap_or_default();
-    match profile.mail_sandbox.as_ref() {
-        Some(custom_sb) => {
-            rex_wave_mailbridge::SandboxRoot::verify_with(custom_sb, &protection)
-                .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
-        }
-        None => {
-            let default_sb = state_dir.join("mail-sandbox");
-            guard
-                .verify_target_path(&default_sb)
-                .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
-        }
-    }
 
     let stdout_log =
         rex_wave_fs::open_verified_private_log(&state_dir, "daemon.log", MAX_DAEMON_LOG_BYTES)
@@ -239,6 +222,28 @@ pub async fn connect_or_autostart_tui(
         .try_clone()
         .map_err(|e| CliError::Msg(format!("autostart daemon: dup daemon.log: {e}")))?;
     let log_path = state_dir.join("daemon.log");
+
+    let profile_path = daemon::daemon_profile_path(&state_dir);
+    let profile = daemon::load_daemon_profile(&state_dir)
+        .map_err(|e| CliError::Msg(format!("autostart daemon: {e}")))?
+        .unwrap_or_default();
+    match profile.mail_sandbox.as_ref() {
+        Some(custom_sb) => {
+            rex_wave_mailbridge::SandboxRoot::verify_with(custom_sb, &protection).map_err(|e| {
+                CliError::Msg(format!(
+                    "autostart daemon: mail sandbox {} (from {}): {e}",
+                    custom_sb.display(),
+                    profile_path.display()
+                ))
+            })?;
+        }
+        None => {
+            let default_sb = state_dir.join("mail-sandbox");
+            guard
+                .verify_target_path(&default_sb)
+                .map_err(|e| CliError::Msg(format!("autostart daemon: mail sandbox: {e}")))?;
+        }
+    }
 
     let exe = std::env::current_exe()
         .map_err(|e| CliError::Msg(format!("autostart daemon: resolve executable: {e}")))?;
@@ -257,9 +262,13 @@ pub async fn connect_or_autostart_tui(
     ] {
         cmd.env_remove(env_key);
     }
-    cmd.arg("--socket")
-        .arg(&abs_sock)
-        .arg("daemon")
+    // Only pass `--socket` when the caller explicitly requested a socket override;
+    // omitting `--socket` on default invocations ensures `daemon_config_file_path`
+    // resolves `$XDG_CONFIG_HOME/rex-wave/config.toml` rather than `<state_dir>/config.toml`.
+    if socket_override.is_some() {
+        cmd.arg("--socket").arg(&abs_sock);
+    }
+    cmd.arg("daemon")
         .arg("--detached")
         .arg("--operator")
         .arg(&operator);
@@ -296,9 +305,6 @@ pub async fn connect_or_autostart_tui(
         cmd.env_remove("REX_WAVE_WAKE_BELL");
         cmd.arg("--wake-bell").arg(wake_bell.to_string());
     }
-    if let Some(http) = profile.http {
-        cmd.arg("--http").arg(http.to_string());
-    }
     cmd.current_dir(daemon_working_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_log))
@@ -308,6 +314,7 @@ pub async fn connect_or_autostart_tui(
         .spawn()
         .map_err(|e| CliError::Msg(format!("autostart daemon: spawn failed: {e}")))?;
     let mut child_guard = SpawnedDaemonGuard(Some(child));
+    let mut lost_lock_race = false;
 
     let started = Instant::now();
     let deadline = started + AUTOSTART_DEADLINE;
@@ -333,11 +340,10 @@ pub async fn connect_or_autostart_tui(
             Err(ConnectError::NotRunning { detail }) => detail,
         };
 
-        if let Ok(Some(status)) = child_guard.try_wait() {
-            let tail = read_daemon_log_tail(&log_path, log_offset);
-            let lost_startup_race =
-                tail.contains("already listening") || tail.contains("starting or listening");
-            if !lost_startup_race {
+        if !lost_lock_race && let Ok(Some(status)) = child_guard.try_wait() {
+            if status.code() == Some(i32::from(daemon::EXIT_DAEMON_LOCK_CONTENDED)) {
+                lost_lock_race = true;
+            } else {
                 if let Ok(client) = RemoteClient::try_connect(
                     Endpoint::Unix(abs_sock.clone()),
                     Credential::PeerUid,
@@ -348,6 +354,7 @@ pub async fn connect_or_autostart_tui(
                     child_guard.hand_off_to_reaper();
                     return Ok(client);
                 }
+                let tail = read_daemon_log_tail(&log_path, log_offset);
                 let detail = if tail.is_empty() {
                     format!(
                         "background daemon exited prematurely ({status}); see {}",
@@ -365,6 +372,9 @@ pub async fn connect_or_autostart_tui(
 
         let now = Instant::now();
         if now >= deadline {
+            // Never SIGKILL a live background daemon that is still reconciling a large
+            // mailbox or journal; hand it off cleanly so it finishes starting.
+            child_guard.hand_off_to_reaper();
             let tail = read_daemon_log_tail(&log_path, log_offset);
             let suffix = if tail.is_empty() {
                 format!("see {}", log_path.display())
@@ -372,7 +382,7 @@ pub async fn connect_or_autostart_tui(
                 format!("{tail} (log: {})", log_path.display())
             };
             return Err(CliError::Msg(format!(
-                "timed out waiting for background daemon on {} ({last_err_detail}): {suffix}",
+                "background daemon is still starting on {} ({last_err_detail}); re-run 'rex-wave tui' shortly ({suffix})",
                 abs_sock.display()
             )));
         }

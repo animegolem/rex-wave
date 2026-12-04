@@ -8,11 +8,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-pub const DAEMON_PROFILE_MAX_BYTES: usize = 16 * 1024;
+pub const DAEMON_PROFILE_MAX_BYTES: u64 = 16 * 1024;
 
 /// Non-secret launch arguments persisted in `<state_dir>/daemon-profile.json` (`0600`)
-/// so `rex-wave tui` auto-restart preserves custom paths, ports, and runner selection
-/// without ever writing bearer tokens to disk.
+/// by explicit `rex-wave daemon` runs so `rex-wave tui` auto-restart preserves custom
+/// paths and runner selection without writing credentials or silently re-enabling
+/// unauthenticated loopback `--http`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedDaemonProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,8 +36,6 @@ pub struct PersistedDaemonProfile {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_bell: Option<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http: Option<SocketAddr>,
 }
 
 pub fn absolutize_non_empty_path(path: &Path) -> PathBuf {
@@ -49,14 +48,26 @@ pub fn absolutize_non_empty_path(path: &Path) -> PathBuf {
     }
 }
 
-fn strip_url_query_and_fragment(raw: &str) -> String {
+pub fn sanitize_persisted_url(raw: &str) -> String {
     let no_frag = raw.split('#').next().unwrap_or(raw);
-    no_frag.split('?').next().unwrap_or(no_frag).to_owned()
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    let Some((scheme, rest)) = no_query.split_once("://") else {
+        return no_query.to_owned();
+    };
+    let (authority, path_tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rfind('@') {
+        Some(idx) => &authority[idx + 1..],
+        None => authority,
+    };
+    format!("{scheme}://{host_port}{path_tail}")
 }
 
 impl PersistedDaemonProfile {
     pub fn from_daemon_args(args: &DaemonArgs, operator: &SeatName) -> Self {
-        let clean_bb = strip_url_query_and_fragment(&args.bb_url);
+        let clean_bb = sanitize_persisted_url(&args.bb_url);
         Self {
             journal: args.journal.as_deref().map(absolutize_non_empty_path),
             config: args.config.as_deref().map(absolutize_non_empty_path),
@@ -67,17 +78,16 @@ impl PersistedDaemonProfile {
             t3_url: args
                 .t3_url
                 .as_deref()
-                .map(strip_url_query_and_fragment)
+                .map(sanitize_persisted_url)
                 .filter(|s| !s.is_empty()),
             operator: Some(operator.as_str().to_owned()),
             machine_id: args.machine_id.as_deref().and_then(sanitize_machine_id),
             wake_bell: args.wake_bell,
-            http: args.http,
         }
     }
 }
 
-pub(super) fn daemon_profile_path(state_dir: &Path) -> PathBuf {
+pub fn daemon_profile_path(state_dir: &Path) -> PathBuf {
     state_dir.join("daemon-profile.json")
 }
 
@@ -93,20 +103,13 @@ pub(super) fn persist_daemon_profile(
 
 pub fn load_daemon_profile(state_dir: &Path) -> io::Result<Option<PersistedDaemonProfile>> {
     let path = daemon_profile_path(state_dir);
-    let Some(bytes) = read_private_file(&path, None, "daemon-profile.json")
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-    else {
-        return Ok(None);
+    let euid = rex_wave_fs::current_process_uid()?;
+    let bytes = match rex_wave_fs::read_private_regular(&path, Some(euid), DAEMON_PROFILE_MAX_BYTES)
+    {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    if bytes.len() > DAEMON_PROFILE_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} exceeds {DAEMON_PROFILE_MAX_BYTES} bytes",
-                path.display()
-            ),
-        ));
-    }
     let profile: PersistedDaemonProfile = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -117,8 +120,8 @@ pub fn load_daemon_profile(state_dir: &Path) -> io::Result<Option<PersistedDaemo
 }
 
 /// Publishes `<state_dir>/daemon.pid` and `<state_dir>/wake-bell.addr` (`0600`)
-/// once a daemon holds the bound Unix socket, removing both on drop if still
-/// owned by the current process PID.
+/// while holding the exclusive socket startup lock, removing both on drop
+/// before the socket lock is released.
 pub(super) struct DaemonRuntimeFilesGuard {
     pid_path: PathBuf,
     wake_bell_path: PathBuf,

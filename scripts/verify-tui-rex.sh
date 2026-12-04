@@ -1100,8 +1100,15 @@ wait_screen_contains "release-v1" "Unarchived wave stays visible after hiding ar
 record_step "wave-unarchived-visible"
 
 printf '==> Journey 7: Live daemon disconnect -> reconnecting badge + stage error -> restart -> auto StageLoader recovery\n'
-kill "$DAEMON_PID" 2>/dev/null || true
-wait "$DAEMON_PID" 2>/dev/null || true
+OLD_DAEMON_PID="$DAEMON_PID"
+kill "$OLD_DAEMON_PID" 2>/dev/null || true
+STOP_DEADLINE=$(( $(now_ms) + 4000 ))
+while (( $(now_ms) < STOP_DEADLINE )); do
+	if ! ps -p "$OLD_DAEMON_PID" -o comm= 2>/dev/null | grep -q 'rex-wave' && [[ ! -S "$SOCK" ]]; then
+		break
+	fi
+	sleep 0.05
+done
 DAEMON_PID=""
 wait_screen_contains "○ reconnecting" "Top-chrome badge transitions live to reconnecting on daemon drop"
 rex send-key -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" shift+g

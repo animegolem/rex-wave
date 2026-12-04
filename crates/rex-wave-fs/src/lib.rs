@@ -43,8 +43,8 @@ pub use io::{
     has_emacs_lock, is_emacs_lock_or_autosave, lock_exclusive_blocking, open_append_nofollow,
     open_dir_nofollow, open_lock_nofollow, open_regular_nofollow, open_rw_append_nofollow,
     open_verified_private_log, read_input_bounded, read_input_string, read_open_bounded,
-    read_private_regular, read_regular_bounded, read_regular_string, socket_owner_uid, sync_dir,
-    verify_same_regular_nofollow,
+    read_private_regular, read_regular_bounded, read_regular_string, read_regular_tail,
+    socket_owner_uid, sync_dir, verify_same_regular_nofollow,
 };
 pub use name::{
     MAX_NAME_BYTES, MAX_REL_SEGMENTS, NameError, RelPath, SafeName, normalize_no_parent,

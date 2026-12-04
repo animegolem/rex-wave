@@ -389,12 +389,32 @@ pub fn current_process_uid() -> io::Result<u32> {
 /// with no controlling terminal so closing the launching TUI's terminal/PTY
 /// never delivers `SIGHUP` or job-control signals to the background daemon.
 pub fn detach_session() -> io::Result<()> {
-    match rustix::process::setsid() {
-        Ok(_sid) => Ok(()),
-        // Already a session leader (`getpid() == getsid(0)`).
-        Err(Errno::PERM) => Ok(()),
-        Err(e) => Err(io::Error::from(e)),
-    }
+    rustix::process::setsid()
+        .map(|_sid| ())
+        .map_err(io::Error::from)
+}
+
+/// Reads at most `max_tail_bytes` from the end of `path` (`O_NOFOLLOW`), clamped
+/// to bytes written at or after `start_offset`.
+pub fn read_regular_tail(
+    path: &Path,
+    start_offset: u64,
+    max_tail_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let (mut file, meta) = open_regular_nofollow(path)?;
+    let len = meta.len();
+    let tail_floor = len.saturating_sub(max_tail_bytes as u64);
+    let from = if start_offset <= len {
+        start_offset.max(tail_floor)
+    } else {
+        tail_floor
+    };
+    file.seek(SeekFrom::Start(from))?;
+    let mut buf = Vec::with_capacity(max_tail_bytes.min(8192));
+    file.take(max_tail_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Opens `<state_dir>/<file_name>` (`0600`, `O_WRONLY | O_APPEND`) anchored to

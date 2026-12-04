@@ -9,9 +9,7 @@
 //! - early daemon startup failure surfacing `daemon.log` tail,
 //! - symlink/protected-root refusal, and `SIGTERM` runtime file cleanup.
 
-use crate::common::{
-    self, ChildGuard, free_loopback_port, fresh_dir, hermetic, rex_wave, rex_wave_at,
-};
+use crate::common::{self, ChildGuard, free_loopback_port, fresh_dir, hermetic, rex_wave};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -281,19 +279,17 @@ fn tui_autostarts_daemon_over_stale_socket_survives_ctty_sighup_and_cleans_up_on
     // Allow any PTY hangup signal delivery to settle, then verify daemon is alive.
     std::thread::sleep(Duration::from_millis(100));
     assert!(state_dir.join("mail-sandbox/.rex-wave-sandbox").is_file());
-    for priv_file in [
-        "daemon.log",
-        "daemon.pid",
-        "wake-bell.addr",
-        "daemon-profile.json",
-    ] {
+    for priv_file in ["daemon.log", "daemon.pid", "wake-bell.addr"] {
         let meta = std::fs::symlink_metadata(state_dir.join(priv_file))
             .unwrap_or_else(|e| panic!("missing {priv_file}: {e}"));
         assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{priv_file} mode");
     }
+    assert!(
+        !state_dir.join("daemon-profile.json").exists(),
+        "--detached auto-start must not ratchet transient TUI env vars into daemon-profile.json"
+    );
 
-    let cfg = rex_wave_at(&sock)
-        .env("XDG_CONFIG_HOME", common::config_home(&root))
+    let cfg = rex_wave(&root)
         .args(["--socket", sock_str, "--json", "config", "show"])
         .output()
         .expect("run config show against auto-started daemon");
@@ -323,15 +319,21 @@ fn tui_autostarts_daemon_over_stale_socket_survives_ctty_sighup_and_cleans_up_on
 }
 
 #[test]
-fn tui_autostarts_default_xdg_socket_and_handles_concurrent_cold_tui_launches() {
+fn tui_autostarts_default_xdg_socket_honors_xdg_config_and_handles_concurrent_launches() {
     let env_dir = fresh_dir("tui-cold");
     let root = env_dir.0.clone();
     let default_state_dir = root.join("xdg-state/rex-wave");
     let _cleanup = AutoDaemonCleanup(default_state_dir.clone());
 
+    // Seed `$XDG_CONFIG_HOME/rex-wave/config.toml` before cold start to verify
+    // bare `rex-wave tui` loads the operator's XDG config rather than `<state_dir>/config.toml`.
+    let xdg_cfg_path = common::config_home(&root).join("rex-wave/config.toml");
+    std::fs::write(&xdg_cfg_path, "[mail]\nreconnect_grace_ms = 42000\n").unwrap();
+    std::fs::set_permissions(&xdg_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
     // Launch TWO bare `rex-wave tui` processes concurrently against a cold missing
-    // `$XDG_STATE_HOME/rex-wave`: one wins `daemon.sock.startup.lock`, the other
-    // waits on the winner's socket without failing!
+    // `$XDG_STATE_HOME/rex-wave`: one wins `daemon.sock.lock`, the other exits 75
+    // and waits on the winner's socket without failing.
     let c1 = build_tui_pty_cmd(&root, &["tui"]).spawn().unwrap();
     let c2 = build_tui_pty_cmd(&root, &["tui"]).spawn().unwrap();
     let out1 = c1.wait_with_output().unwrap();
@@ -353,6 +355,22 @@ fn tui_autostarts_default_xdg_socket_and_handles_concurrent_cold_tui_launches() 
             .join("mail-sandbox/.rex-wave-sandbox")
             .is_file()
     );
+    assert!(
+        !default_state_dir.join("config.toml").exists(),
+        "bare rex-wave tui must use $XDG_CONFIG_HOME/rex-wave/config.toml, not <state_dir>/config.toml"
+    );
+
+    let grace_get = rex_wave(&root)
+        .args(["--json", "config", "get", "mail.reconnect_grace_ms"])
+        .output()
+        .expect("query config get on default XDG socket");
+    assert!(
+        grace_get.status.success(),
+        "config get failed: {}",
+        String::from_utf8_lossy(&grace_get.stderr)
+    );
+    let grace_val: serde_json::Value = serde_json::from_slice(&grace_get.stdout).unwrap();
+    assert_eq!(grace_val["value"]["value"], serde_json::json!("42000"));
 
     let inbox = rex_wave(&root)
         .args(["--json", "inbox"])
@@ -398,7 +416,7 @@ fn tui_autostart_replays_persisted_daemon_profile_without_storing_tokens_and_ref
                 "--mail-sandbox",
                 custom_sb.to_str().unwrap(),
                 "--bb-url",
-                "ws://127.0.0.1:1/bridge?token=query_secret_never_persist",
+                "ws://user:url_pass_never_persist@127.0.0.1:1/bridge?token=query_secret_never_persist",
                 "--bb-token",
                 secret_bb_tok,
                 "--t3-token",
@@ -415,7 +433,7 @@ fn tui_autostart_replays_persisted_daemon_profile_without_storing_tokens_and_ref
     );
     common::wait_for_socket(&sock, Duration::from_secs(5));
 
-    // Mint a seat token while live, and verify `daemon-profile.json` contains ZERO secrets!
+    // Mint a seat token while live, and verify `daemon-profile.json` omits tokens, userinfo, and `--http`.
     let sam_tok_out = rex_wave(&root)
         .args(["--socket", sock_str, "token", "--seat", "sam"])
         .output()
@@ -437,6 +455,14 @@ fn tui_autostart_replays_persisted_daemon_profile_without_storing_tokens_and_ref
     assert!(
         !raw_profile.contains("query_secret_never_persist"),
         "URL query secret leaked to profile"
+    );
+    assert!(
+        !raw_profile.contains("url_pass_never_persist"),
+        "URL userinfo leaked to profile"
+    );
+    assert!(
+        !raw_profile.contains(&http_addr),
+        "--http must not be persisted in daemon-profile.json"
     );
 
     // Stop the explicit daemon cleanly (`SIGTERM`), reap the direct child, and plant a stale socket.
@@ -482,10 +508,10 @@ fn tui_autostart_replays_persisted_daemon_profile_without_storing_tokens_and_ref
             .trim(),
         "ops"
     );
-    // Verify custom `--http` listener was also restored!
+    // Verify `--http` was NOT silently reopened on auto-start!
     assert!(
-        std::net::TcpStream::connect(&http_addr).is_ok(),
-        "expected saved --http {http_addr} listener to be restored on TUI auto-start"
+        std::net::TcpStream::connect(&http_addr).is_err(),
+        "auto-start must not silently reopen unauthenticated --http {http_addr}"
     );
 }
 
