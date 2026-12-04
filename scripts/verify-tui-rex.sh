@@ -68,6 +68,9 @@ teardown_runtime() {
 	if [[ -f "$SCRATCH_DIR/daemon.stderr.log" && -d "$EVIDENCE_DIR" ]]; then
 		cp "$SCRATCH_DIR/daemon.stderr.log" "$EVIDENCE_DIR/daemon.stderr.log" 2>/dev/null || true
 	fi
+	if [[ -f "$SCRATCH_DIR/daemon.log" && -d "$EVIDENCE_DIR" ]]; then
+		cp "$SCRATCH_DIR/daemon.log" "$EVIDENCE_DIR/daemon.log" 2>/dev/null || true
+	fi
 
 	if [[ -n "$REX_VERIFY_SESSION" ]]; then
 		rex kill "$REX_VERIFY_SESSION" >/dev/null 2>&1 || true
@@ -80,9 +83,17 @@ teardown_runtime() {
 			done <<< "$label_sess"
 		fi
 	fi
-	if [[ -n "$DAEMON_PID" ]] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-		kill "$DAEMON_PID" 2>/dev/null || true
-		wait "$DAEMON_PID" 2>/dev/null || true
+	local pid_to_stop="$DAEMON_PID"
+	if [[ -z "$pid_to_stop" && -f "$SCRATCH_DIR/daemon.pid" ]]; then
+		pid_to_stop="$(tr -d '[:space:]' < "$SCRATCH_DIR/daemon.pid" || true)"
+	fi
+	if [[ -n "$pid_to_stop" ]] && ps -p "$pid_to_stop" -o comm= 2>/dev/null | grep -q 'rex-wave'; then
+		kill "$pid_to_stop" 2>/dev/null || true
+		local stop_i=0
+		while ps -p "$pid_to_stop" -o comm= 2>/dev/null | grep -q 'rex-wave' && (( stop_i < 25 )); do
+			sleep 0.05
+			stop_i=$(( stop_i + 1 ))
+		done
 	fi
 	if [[ -n "$MOCK_BB_PID" ]] && kill -0 "$MOCK_BB_PID" 2>/dev/null; then
 		kill "$MOCK_BB_PID" 2>/dev/null || true
@@ -690,8 +701,7 @@ rm -rf "$SCRATCH_DIR"
 if [[ -d "$STEPS_DIR" ]] && [[ -n "$(ls -A "$STEPS_DIR" 2>/dev/null)" ]]; then
 	fail "evidence steps dir $STEPS_DIR already contains files; choose a fresh REX_VERIFY_RUN_ID"
 fi
-mkdir -p "$SCRATCH_DIR" "$SANDBOX" "$CONFIG_DIR/rex-wave" "$BB_DATA_DIR" "$STEPS_DIR"
-printf 'rex-verify-sandbox\n' > "$SANDBOX/.rex-wave-sandbox"
+mkdir -p "$SCRATCH_DIR" "$CONFIG_DIR/rex-wave" "$BB_DATA_DIR" "$STEPS_DIR"
 : > "$CONFIG_DIR/rex-wave/protected-roots"
 cat > "$BB_DATA_DIR/projects.json" <<'EOF'
 {
@@ -710,6 +720,7 @@ printf '==> Evidence output dir:   %s\n' "$EVIDENCE_DIR"
 BB_PORT="$(free_port)"
 BELL_PORT="$(free_port)"
 BB_TOKEN="rw_bb_verify_$$"
+MOCK_BB_WS_URL="ws://127.0.0.1:${BB_PORT}/api/v1/plugins/rex-wave/http/bridge"
 
 write_mock_bb_server
 node "$SCRATCH_DIR/mock-bb.mjs" "$BB_PORT" "$BB_TOKEN" "$MOCK_BB_STATE" &
@@ -719,7 +730,7 @@ start_daemon() {
 	XDG_CONFIG_HOME="$CONFIG_DIR" BB_DATA_DIR="$BB_DATA_DIR" "$REX_WAVE_BIN" --socket "$SOCK" daemon \
 		--journal "$JOURNAL" \
 		--mail-sandbox "$SANDBOX" \
-		--bb-url "ws://127.0.0.1:${BB_PORT}/api/v1/plugins/rex-wave/http/bridge" \
+		--bb-url "$MOCK_BB_WS_URL" \
 		--bb-token "$BB_TOKEN" \
 		--operator owner \
 		--wake-bell "127.0.0.1:${BELL_PORT}" \
@@ -735,17 +746,58 @@ start_daemon() {
 	done
 }
 
-start_daemon
-
-printf '==> Seeding waves, 55+ inbox cards, rooms, Kanban tasks, and DMs\n'
-seed_workspace_via_cli_and_mcp "$REX_WAVE_BIN"
-
-printf '==> Launching rex-wave tui inside isolated background Rex session\n'
 # `rex new` on Rex 0.1.0 creates an unattached server session without switching
 # any GUI client's active session; `rex run --focus=false` keeps background focus intact.
 CREATED_SESSION_JSON="$(rex new "rex-verify-$$" --window "harness" --json -- sleep 300)"
 REX_VERIFY_SESSION="$(printf '%s' "$CREATED_SESSION_JSON" | jq -er '.session_id')"
 
+printf '==> Journey 0: Stale daemon.sock (Connection refused / os error 61) -> zero-config TUI daemon auto-start\n'
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$SOCK"
+[[ -S "$SOCK" ]] || fail "expected stale socket file planted at $SOCK"
+[[ ! -e "$SANDBOX" ]] || fail "expected mail-sandbox to be absent before zero-config TUI auto-start"
+
+set +e
+NO_AUTO_ERR="$(XDG_CONFIG_HOME="$CONFIG_DIR" "$REX_WAVE_BIN" --socket "$SOCK" tui --no-autostart 2>&1)"
+NO_AUTO_RC="$?"
+set -e
+[[ "$NO_AUTO_RC" -ne 0 ]] || fail "expected tui --no-autostart to fail against stale $SOCK"
+assert_contains "$NO_AUTO_ERR" "Connection refused" "stale daemon.sock surfaces Connection refused under --no-autostart"
+
+COLD_RUN_JSON="$(rex run -s "$REX_VERIFY_SESSION" --focus=false --keep-open --label "rex-wave-tui-cold" --json -- \
+	env XDG_CONFIG_HOME="$CONFIG_DIR" BB_DATA_DIR="$BB_DATA_DIR" \
+	REX_WAVE_BB_URL="$MOCK_BB_WS_URL" REX_WAVE_BB_TOKEN="$BB_TOKEN" REX_WAVE_RUNNER="bb" \
+	REX_WAVE_WAKE_BELL="127.0.0.1:${BELL_PORT}" \
+	"$REX_WAVE_BIN" --socket "$SOCK" tui)"
+REX_VERIFY_BLOCK="$(printf '%s' "$COLD_RUN_JSON" | jq -er '.block_ids[0]')"
+rex block call -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" resize '{"columns":132,"rows":38}' >/dev/null
+wait_screen_contains "Org Tree" "Cold TUI auto-started daemon over stale socket"
+wait_screen_contains "● connected" "Cold TUI connected pill after auto-start"
+record_step "cold-autostart"
+[[ -f "$SANDBOX/.rex-wave-sandbox" ]] || fail "expected zero-config $SANDBOX/.rex-wave-sandbox to be auto-created"
+[[ -s "$SCRATCH_DIR/daemon.pid" ]] || fail "expected $SCRATCH_DIR/daemon.pid written by auto-started daemon"
+DAEMON_PID="$(tr -d '[:space:]' < "$SCRATCH_DIR/daemon.pid")"
+ps -p "$DAEMON_PID" -o comm= 2>/dev/null | grep -q 'rex-wave' || fail "expected auto-started daemon PID $DAEMON_PID to be running"
+
+rex send-key -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" q
+COLD_EXITED_CLEAN=0
+COLD_QUIT_DEADLINE=$(( $(now_ms) + 5000 ))
+while (( $(now_ms) < COLD_QUIT_DEADLINE )); do
+	COLD_MODES="$(rex block call -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" modes)"
+	COLD_PROC="$(rex block call -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" process)"
+	if [[ "$(printf '%s' "$COLD_MODES" | jq -r '.screen')" == "primary" ]] \
+		&& [[ "$(printf '%s' "$COLD_PROC" | jq -r '.last_exit.exit_code // empty')" == "0" ]]; then
+		COLD_EXITED_CLEAN=1
+		break
+	fi
+	sleep 0.08
+done
+(( COLD_EXITED_CLEAN == 1 )) || fail "cold auto-started TUI did not exit 0 cleanly on q"
+ps -p "$DAEMON_PID" -o comm= 2>/dev/null | grep -q 'rex-wave' || fail "auto-started daemon PID $DAEMON_PID must survive TUI quit"
+
+printf '==> Seeding waves, 55+ inbox cards, rooms, Kanban tasks, and DMs into auto-started daemon\n'
+seed_workspace_via_cli_and_mcp "$REX_WAVE_BIN"
+
+printf '==> Launching rex-wave tui inside isolated background Rex session\n'
 TUI_RUN_JSON="$(rex run -s "$REX_VERIFY_SESSION" --focus=false --keep-open --label "rex-wave-tui" --json -- "$REX_WAVE_BIN" --socket "$SOCK" tui)"
 REX_VERIFY_BLOCK="$(printf '%s' "$TUI_RUN_JSON" | jq -er '.block_ids[0]')"
 
@@ -791,7 +843,7 @@ jq -n \
 	}' > "$EVIDENCE_DIR/doctor.json"
 
 record_step "inbox-initial"
-INITIAL_SCREEN="$(cat "$STEPS_DIR/01-inbox-initial.screen.txt")"
+INITIAL_SCREEN="$(cat "$STEPS_DIR/02-inbox-initial.screen.txt")"
 assert_contains "$INITIAL_SCREEN" "● connected" "connected status pill in top chrome"
 assert_contains "$INITIAL_SCREEN" "[claude]" "shortened claude provider badge in sidebar"
 assert_contains "$INITIAL_SCREEN" "auth-platform" "human BB project name for proj_alpha in sidebar"
@@ -799,10 +851,10 @@ assert_contains "$INITIAL_SCREEN" "search-engine" "human BB project name for pro
 assert_contains "$INITIAL_SCREEN" "▸ ✕ release-v1" "finished wave auto-folded on first sight with error glyph"
 assert_not_contains "$INITIAL_SCREEN" "clean-bot" "auto-folded finished wave hides clean-bot worker"
 assert_not_contains "$INITIAL_SCREEN" "crash-bot" "auto-folded finished wave hides crash-bot worker"
-INITIAL_OSC_STATE="$(jq -er '.records[0].state' "$STEPS_DIR/01-inbox-initial.program_status.json")"
-INITIAL_OSC_KIND="$(jq -er '.records[0].kind' "$STEPS_DIR/01-inbox-initial.program_status.json")"
-INITIAL_OSC_TITLE="$(jq -er '.records[0].title // empty' "$STEPS_DIR/01-inbox-initial.program_status.json")"
-INITIAL_OSC_MSG="$(jq -er '(.records[0].msg // .records[0].message) // empty' "$STEPS_DIR/01-inbox-initial.program_status.json")"
+INITIAL_OSC_STATE="$(jq -er '.records[0].state' "$STEPS_DIR/02-inbox-initial.program_status.json")"
+INITIAL_OSC_KIND="$(jq -er '.records[0].kind' "$STEPS_DIR/02-inbox-initial.program_status.json")"
+INITIAL_OSC_TITLE="$(jq -er '.records[0].title // empty' "$STEPS_DIR/02-inbox-initial.program_status.json")"
+INITIAL_OSC_MSG="$(jq -er '(.records[0].msg // .records[0].message) // empty' "$STEPS_DIR/02-inbox-initial.program_status.json")"
 [[ "$INITIAL_OSC_STATE" == "blocked" && "$INITIAL_OSC_KIND" == "permission" ]] \
 	|| fail "expected initial OSC 7501 state=blocked kind=permission, got state=$INITIAL_OSC_STATE kind=$INITIAL_OSC_KIND"
 [[ "$INITIAL_OSC_TITLE" == "#wave-auth-v2" && -n "$INITIAL_OSC_MSG" ]] \
@@ -1048,8 +1100,15 @@ wait_screen_contains "release-v1" "Unarchived wave stays visible after hiding ar
 record_step "wave-unarchived-visible"
 
 printf '==> Journey 7: Live daemon disconnect -> reconnecting badge + stage error -> restart -> auto StageLoader recovery\n'
-kill "$DAEMON_PID" 2>/dev/null || true
-wait "$DAEMON_PID" 2>/dev/null || true
+OLD_DAEMON_PID="$DAEMON_PID"
+kill "$OLD_DAEMON_PID" 2>/dev/null || true
+STOP_DEADLINE=$(( $(now_ms) + 4000 ))
+while (( $(now_ms) < STOP_DEADLINE )); do
+	if ! ps -p "$OLD_DAEMON_PID" -o comm= 2>/dev/null | grep -q 'rex-wave' && [[ ! -S "$SOCK" ]]; then
+		break
+	fi
+	sleep 0.05
+done
 DAEMON_PID=""
 wait_screen_contains "○ reconnecting" "Top-chrome badge transitions live to reconnecting on daemon drop"
 rex send-key -s "$REX_VERIFY_SESSION" -b "$REX_VERIFY_BLOCK" shift+g

@@ -6109,7 +6109,7 @@
         "after": {
           "$ref": "#/$defs/Seq",
           "default": 0,
-          "description": "Sequence to read after when `cursor` is omitted (also populated as a\nsingle-stream fallback for older daemons when `cursor` is set)."
+          "description": "Sequence to read after when `cursor` is omitted."
         },
         "cursor": {
           "anyOf": [
@@ -6140,7 +6140,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional room reference (`#channel`, `@seat`); when present, resolved\nserver-side (`RoomRef::Dm` falls back to an existing pre-PR-26\n`(Operator, peer)` stream when canonical `head == 0`, while\n`RoomRef::Id` stays pinned to its exact stream)."
+          "description": "Optional room reference (`#channel`, `@seat`); resolved server-side."
         },
         "stream": {
           "$ref": "#/$defs/StreamId"

@@ -145,7 +145,7 @@ fn apply_presence(
             event: Event::Presence(ev),
         });
     }
-    let reply = Presence::reply(state, cmd, &committed);
+    let reply = Presence::reply(state, cmd, &committed, &ctx);
     Ok((committed, reply))
 }
 
@@ -1057,8 +1057,9 @@ fn open_test_mail_bridge(
 ) -> (Journal, MailBridge) {
     let journal = Journal::open(journal_path).expect("open journal");
     let writer = journal.claim(StreamId::Mail).expect("claim mail stream");
-    let bridge =
-        MailBridge::new(sandbox.clone(), journal.clone(), writer).with_drop_dir(Some(drop_dir));
+    let bridge = MailBridge::open(sandbox.clone(), journal.clone(), writer)
+        .expect("open mail bridge")
+        .with_drop_dir(Some(drop_dir));
     (journal, bridge)
 }
 

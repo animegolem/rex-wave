@@ -2,9 +2,8 @@
 
 pub mod config;
 pub mod host;
-pub mod process;
 pub mod protocol;
-pub mod workspace;
+pub use rex_wave_host_common::{process, workspace};
 
 pub use config::{
     AcpConfig, AcpProviderSpec, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RETIRE_GRACE, ENV_ACP_AGY_BIN,

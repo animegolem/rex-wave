@@ -6,6 +6,7 @@
 //! frozen.
 
 use crate::{allowed_tools, parse_wire_command, to_camel_case, unwrap_wire_reply};
+use futures_util::stream::{FuturesUnordered, Stream};
 use rex_wave_api::*;
 use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function, Promise};
@@ -155,12 +156,14 @@ struct HostCallReq {
     reply: oneshot::Sender<String>,
 }
 
-struct PendingCall<'a> {
+struct CompletedCall {
     tool: &'static str,
     started: Instant,
-    fut: Pin<Box<dyn Future<Output = Result<WireReply, ApiError>> + Send + 'a>>,
+    res: Result<WireReply, ApiError>,
     reply: oneshot::Sender<String>,
 }
+
+type PendingCallFut<'a> = Pin<Box<dyn Future<Output = CompletedCall> + Send + 'a>>;
 
 #[derive(serde::Serialize)]
 struct ToolSpec<'a> {
@@ -222,88 +225,92 @@ pub async fn run_code<C: Client>(
             })
     });
 
-    let mut eval_pin = std::pin::pin!(eval_fut);
-    let mut sleep_pin = std::pin::pin!(tokio::time::sleep_until(deadline_tokio));
-    let mut in_flight: Vec<PendingCall<'_>> = Vec::new();
     let mut calls: Vec<CallTrace> = Vec::new();
-    let mut started_calls: u32 = 0;
+    let outcome_json = {
+        let mut eval_pin = std::pin::pin!(eval_fut);
+        let mut sleep_pin = std::pin::pin!(tokio::time::sleep_until(deadline_tokio));
+        let mut in_flight: FuturesUnordered<PendingCallFut<'_>> = FuturesUnordered::new();
+        let mut started_calls: u32 = 0;
 
-    let outcome_json = std::future::poll_fn(|cx| {
-        loop {
-            if Instant::now() >= deadline_std {
-                interrupted.store(true, Ordering::Relaxed);
-                return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
-            }
-
-            if let Poll::Ready(res) = eval_pin.as_mut().poll(cx) {
-                return Poll::Ready(res);
-            }
-
-            let mut made_progress = false;
-
-            while let Poll::Ready(Some(req)) = call_rx.poll_recv(cx) {
-                made_progress = true;
-                if started_calls >= budget.max_host_calls {
+        std::future::poll_fn(|cx| {
+            loop {
+                if Instant::now() >= deadline_std {
                     interrupted.store(true, Ordering::Relaxed);
-                    return Poll::Ready(Err(CodeError::HostCallBudget));
+                    return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
                 }
-                started_calls += 1;
 
-                let Some(meta) = allowed.iter().copied().find(|t| t.name == req.tool) else {
-                    let denied = ApiError::Denied {
-                        principal: client.me().to_string(),
-                        action: format!("call {}", req.tool),
+                if let Poll::Ready(res) = eval_pin.as_mut().poll(cx) {
+                    return Poll::Ready(res);
+                }
+
+                let mut made_progress = false;
+
+                while let Poll::Ready(Some(req)) = call_rx.poll_recv(cx) {
+                    made_progress = true;
+                    if started_calls >= budget.max_host_calls {
+                        interrupted.store(true, Ordering::Relaxed);
+                        return Poll::Ready(Err(CodeError::HostCallBudget));
+                    }
+                    started_calls += 1;
+
+                    let Some(meta) = allowed.iter().copied().find(|t| t.name == req.tool) else {
+                        let denied = ApiError::Denied {
+                            principal: client.me().to_string(),
+                            action: format!("call {}", req.tool),
+                        };
+                        let _ = req
+                            .reply
+                            .send(encode_host_err(&denied.to_string(), Some(&denied)));
+                        continue;
                     };
-                    let _ = req
-                        .reply
-                        .send(encode_host_err(&denied.to_string(), Some(&denied)));
-                    continue;
-                };
 
-                let parsed_args: Value = match serde_json::from_str(&req.args_json) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        calls.push(CallTrace {
-                            tool: meta.name,
-                            ok: false,
-                            micros: 0,
-                        });
-                        let _ = req.reply.send(encode_host_err(
-                            &format!("invalid tool arguments JSON: {e}"),
-                            None,
-                        ));
-                        continue;
-                    }
-                };
+                    let parsed_args: Value = match serde_json::from_str(&req.args_json) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            calls.push(CallTrace {
+                                tool: meta.name,
+                                ok: false,
+                                micros: 0,
+                            });
+                            let _ = req.reply.send(encode_host_err(
+                                &format!("invalid tool arguments JSON: {e}"),
+                                None,
+                            ));
+                            continue;
+                        }
+                    };
 
-                let cmd = match parse_wire_command(meta, parsed_args) {
-                    Ok(c) => c,
-                    Err(msg) => {
-                        calls.push(CallTrace {
-                            tool: meta.name,
-                            ok: false,
-                            micros: 0,
-                        });
-                        let _ = req.reply.send(encode_host_err(&msg, None));
-                        continue;
-                    }
-                };
+                    let cmd = match parse_wire_command(meta, parsed_args) {
+                        Ok(c) => c,
+                        Err(msg) => {
+                            calls.push(CallTrace {
+                                tool: meta.name,
+                                ok: false,
+                                micros: 0,
+                            });
+                            let _ = req.reply.send(encode_host_err(&msg, None));
+                            continue;
+                        }
+                    };
 
-                in_flight.push(PendingCall {
-                    tool: meta.name,
-                    started: Instant::now(),
-                    fut: Box::pin(client.call_wire(cmd)),
-                    reply: req.reply,
-                });
-            }
+                    let started = Instant::now();
+                    let tool = meta.name;
+                    let reply = req.reply;
+                    in_flight.push(Box::pin(async move {
+                        let res = client.call_wire(cmd).await;
+                        CompletedCall {
+                            tool,
+                            started,
+                            res,
+                            reply,
+                        }
+                    }));
+                }
 
-            let mut idx = 0;
-            while idx < in_flight.len() {
-                if let Poll::Ready(res) = in_flight[idx].fut.as_mut().poll(cx) {
-                    let finished = in_flight.swap_remove(idx);
+                while let Poll::Ready(Some(finished)) = Pin::new(&mut in_flight).poll_next(cx) {
                     made_progress = true;
                     let micros = finished.started.elapsed().as_micros() as u64;
-                    let payload = match res {
+                    let payload = match finished.res {
                         Ok(wire_reply) => match unwrap_wire_reply(finished.tool, wire_reply) {
                             Ok(val) => {
                                 calls.push(CallTrace {
@@ -332,24 +339,21 @@ pub async fn run_code<C: Client>(
                         }
                     };
                     let _ = finished.reply.send(payload);
-                } else {
-                    idx += 1;
+                }
+
+                if sleep_pin.as_mut().poll(cx).is_ready() {
+                    interrupted.store(true, Ordering::Relaxed);
+                    return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
+                }
+
+                if !made_progress {
+                    return Poll::Pending;
                 }
             }
+        })
+        .await
+    };
 
-            if sleep_pin.as_mut().poll(cx).is_ready() {
-                interrupted.store(true, Ordering::Relaxed);
-                return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
-            }
-
-            if !made_progress {
-                return Poll::Pending;
-            }
-        }
-    })
-    .await;
-
-    drop(in_flight);
     rt.set_interrupt_handler(None).await;
 
     let raw_json = outcome_json?;
@@ -414,13 +418,8 @@ fn install_bindings<'js>(
         if logged_lines.fetch_add(1, Ordering::Relaxed) >= MAX_LOG_LINES {
             return;
         }
-        if line.len() > MAX_LOG_LINE_BYTES {
-            let mut end = MAX_LOG_LINE_BYTES;
-            while !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            line.truncate(end);
-        }
+        let end = truncate_utf8_prefix(&line, MAX_LOG_LINE_BYTES).len();
+        line.truncate(end);
         let _ = log_tx.send(line);
     })?;
     globals.set("__rex_host_call", host_fn)?;

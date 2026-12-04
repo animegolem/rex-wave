@@ -14,8 +14,8 @@ use rex_wave_notify::{
 };
 use rex_wave_rooms::Rooms;
 use rex_wave_runtime::{
-    DecideCtx, Decider, EntryMeta, Hub, LocalClient, NoAgentFeed, ReadSide, Registry, Router,
-    SidebarProjection, spawn_reactor,
+    DecideCtx, Decider, EntryMeta, Hub, LocalClient, NoAgentFeed, Reactor, ReadSide, Registry,
+    Router, SidebarProjection, spawn_reactor,
 };
 use rex_wave_store::Journal;
 use std::collections::BTreeMap;
@@ -140,7 +140,12 @@ impl Decider for TestWaves {
         }
     }
 
-    fn reply(state: &TestWaveState, cmd: WaveCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &TestWaveState,
+        cmd: WaveCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             WaveCommand::WaveStart(c) => WireReply::WaveStart(WaveStarted {
                 wave: c.spec.slug.clone(),
@@ -2140,8 +2145,16 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
             part: SystemPart::Herald,
         },
     );
-    let (herald, handle) = Herald::with_handle();
-    let herald_task = spawn_reactor(herald, herald_sys.clone());
+    let mut herald = Herald::new();
+    herald
+        .react(
+            Frame::CaughtUp {
+                cursor: Cursor::default(),
+            },
+            &herald_sys,
+        )
+        .await
+        .unwrap();
 
     let mut presence_writer = journal.claim(StreamId::Presence).unwrap();
     let mut mail_writer = journal.claim(StreamId::Mail).unwrap();
@@ -2181,6 +2194,12 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         )
         .unwrap();
     hub.publish(init.envelopes());
+    for env in init.envelopes() {
+        herald
+            .react(Frame::Committed(env.clone()), &herald_sys)
+            .await
+            .unwrap();
+    }
 
     let banked = mail_writer
         .append(
@@ -2195,23 +2214,21 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         )
         .unwrap();
     hub.publish(banked.envelopes());
+    for env in banked.envelopes() {
+        herald
+            .react(Frame::Committed(env.clone()), &herald_sys)
+            .await
+            .unwrap();
+    }
 
-    // Wait until Herald observes the banked letter and registers the exact 15 s deadline.
-    let deadline = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(dl) = handle.next_grace_deadline(UnixMs(t0 + 2_000)) {
-                break dl;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("HeraldHandle exposes 15 s reconnect grace deadline after spawn_reactor");
+    let deadline = herald
+        .next_grace_deadline(UnixMs(t0 + 2_000))
+        .expect("Herald exposes exact 15 s reconnect grace deadline");
     assert_eq!(deadline, UnixMs(t0 + RECONNECT_GRACE_MS));
 
     // Flushing 1 ms early raises nothing; flushing at exactly +15 s raises the card
     // with ZERO subsequent journal entries.
-    handle
+    herald
         .flush_due_at(UnixMs(t0 + RECONNECT_GRACE_MS - 1), &herald_sys)
         .await
         .unwrap();
@@ -2230,7 +2247,7 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         "must not raise before 15 s deadline"
     );
 
-    handle
+    herald
         .flush_due_at(UnixMs(t0 + RECONNECT_GRACE_MS), &herald_sys)
         .await
         .unwrap();
@@ -2250,6 +2267,92 @@ async fn herald_handle_flushes_15s_grace_with_zero_further_entries_and_suppresse
         1,
         "flush_due_at raises MailUnrung after 15 s quiet period"
     );
+
+    // Also prove live `spawn_reactor` fires `Reactor::poll_delay` + `Reactor::poll`
+    // automatically for a short grace window with ZERO external timer handle.
+    let short_journal = Journal::in_memory().unwrap();
+    let short_hub = Hub::new(64);
+    let short_sidebar = SidebarProjection::spawn(short_journal.clone(), short_hub.clone());
+    let short_router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(short_journal.clone(), short_hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal: short_journal.clone(),
+            hub: short_hub.clone(),
+            sidebar: short_sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let short_owner = LocalClient::new(short_router.clone(), owner.me().clone());
+    let short_herald_sys = LocalClient::new(
+        short_router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    let herald_task = spawn_reactor(
+        Herald::with_grace(Duration::from_millis(60)),
+        short_herald_sys,
+    );
+    let mut sp_writer = short_journal.claim(StreamId::Presence).unwrap();
+    let mut sm_writer = short_journal.claim(StreamId::Mail).unwrap();
+    let now_live = rex_wave_runtime::now();
+    let p_app = sp_writer
+        .append(
+            short_owner.me(),
+            now_live,
+            None,
+            vec![
+                Event::Presence(PresenceEvent::SeatClaimed {
+                    record: sample_seat_record("eve", SeatStatus::Active, now_live),
+                }),
+                Event::Presence(PresenceEvent::Bound {
+                    binding: sample_uds_binding("eve", "inc-eve-live", now_live),
+                    superseded: Vec::new(),
+                }),
+                Event::Presence(PresenceEvent::Unbound {
+                    seat: eve.clone(),
+                    incarnation_id: IncarnationId::parse("inc-eve-live").unwrap(),
+                    status: BindingStatus::Unbound,
+                    reason: Some("socket EOF".into()),
+                }),
+            ],
+        )
+        .unwrap();
+    short_hub.publish(p_app.envelopes());
+    let m_app = sm_writer
+        .append(
+            &carol,
+            UnixMs(now_live.0 + 10),
+            None,
+            vec![Event::Mail(MailEvent::Banked {
+                from_room: room.clone(),
+                range: (Seq(1), Seq(1)),
+                letter: letter_ref_for("eve", "live-poll-grace-r1.md", 'a'),
+            })],
+        )
+        .unwrap();
+    short_hub.publish(m_app.envelopes());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let page = short_owner
+                .call(InboxList {
+                    include_done: false,
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            if page
+                .items
+                .iter()
+                .any(|n| n.draft.dedupe == "mail-unrung:eve")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawn_reactor native poll_delay/poll raises MailUnrung after grace window");
 
     // S4 + S5 + S6 + S7 pure invariants:
     // 1. Unrelated room event does NOT re-emit an unchanged MailUnrung draft (S6).
@@ -2728,10 +2831,7 @@ async fn worker_refused_raises_high_salience_inbox_card_and_inbox_reports_trunca
 }
 
 #[tokio::test]
-async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notifications_and_continues_history()
- {
-    use rex_wave_api::room::{Mentions, PrincipalPair, RoomOrigin};
-
+async fn canonical_dm_cross_author_idem_and_live_cursor_read() {
     let journal = Journal::in_memory().unwrap();
     let op_p = Principal::Operator {
         seat: SeatName::parse("zorro").unwrap(),
@@ -2739,42 +2839,11 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
     let alice_p = Principal::Seat {
         seat: SeatName::parse("alice").unwrap(),
     };
-    let legacy_room = RoomId::Direct {
-        pair: PrincipalPair::new(op_p.clone(), alice_p.clone()).unwrap(),
-    };
-
-    // Simulate a 3e50dc4 journal where Operator("zorro") DMed Seat("alice")
-    // (where "alice" sorts before "zorro") and Herald already raised the card.
-    {
-        let mut rw = journal
-            .claim(StreamId::Room {
-                room: legacy_room.clone(),
-            })
-            .unwrap();
-        rw.append(
-            &op_p,
-            UnixMs(1_000),
-            Some(&IdemKey::parse("legacy-1").unwrap()),
-            vec![
-                Event::Room(RoomEvent::Opened {
-                    id: legacy_room.clone(),
-                    origin: RoomOrigin::Manual,
-                    topic: None,
-                }),
-                Event::Room(RoomEvent::Posted {
-                    body: Body::parse("old instruction 1").unwrap(),
-                    mentions: Mentions::default(),
-                    re: None,
-                    after: None,
-                    labels: Vec::new(),
-                    task: None,
-                    idem: None,
-                    origin: Default::default(),
-                }),
-            ],
-        )
-        .unwrap();
+    let canon_room = RoomRef::Dm {
+        with: alice_p.clone(),
     }
+    .resolve(&op_p)
+    .unwrap();
 
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
@@ -2789,321 +2858,14 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         }))
     });
 
-    let herald_1 = spawn_reactor(
-        Herald::new(),
-        LocalClient::new(
-            router.clone(),
-            Principal::System {
-                part: SystemPart::Herald,
-            },
-        ),
-    );
     let alice = LocalClient::new(router.clone(), alice_p.clone());
     let zorro_op = LocalClient::new(router.clone(), op_p.clone());
 
-    let page_1 = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let p = alice
-                .call(InboxList {
-                    include_done: true,
-                    limit: None,
-                })
-                .await
-                .unwrap();
-            if p.items.len() == 1 {
-                return p;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    alice
-        .call(InboxAck {
-            ids: vec![page_1.items[0].id],
-            state: NotifyState::Done,
-        })
-        .await
-        .unwrap();
-    let head_before_restart = alice
-        .call(InboxList {
-            include_done: true,
-            limit: None,
-        })
-        .await
-        .unwrap()
-        .head;
-    herald_1.abort();
-
-    // Restart Herald over the upgraded runtime: zero duplicate notifications!
-    let herald_2 = spawn_reactor(
-        Herald::new(),
-        LocalClient::new(
-            router.clone(),
-            Principal::System {
-                part: SystemPart::Herald,
-            },
-        ),
-    );
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let after_restart = alice
-        .call(InboxList {
-            include_done: true,
-            limit: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        after_restart.head, head_before_restart,
-        "Herald replay must raise zero duplicate notifications on pre-PR-26 operator DMs"
-    );
-    assert_eq!(after_restart.unread, 0);
-
-    // Operator posting to @alice continues the existing legacy room at seq 3 without splitting.
-    let continued = zorro_op
-        .call(RoomPost {
-            room: RoomRef::Dm {
-                with: alice_p.clone(),
-            },
-            body: Body::parse("follow-up after upgrade").unwrap(),
-            re: Some(Seq(2)),
-            after: None,
-            labels: Vec::new(),
-            task: None,
-            idem: None,
-            origin: Default::default(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(continued.room, legacy_room);
-    assert_eq!(continued.seq, Seq(3));
-
-    // Paging a legacy-only DM via RoomRef::Dm + returned cursor advances cleanly [1] -> [2] -> [3],
-    // while explicit canonical RoomId / Wait return 0 entries until the canonical stream is opened.
-    let canon_room = RoomRef::Dm {
-        with: alice_p.clone(),
-    }
-    .resolve(&op_p)
-    .unwrap();
-    let dm_ref = RoomRef::Dm {
-        with: alice_p.clone(),
-    };
-    let explicit_canon_wait = zorro_op
-        .call(rex_wave_api::read::Wait {
-            timeout_ms: Some(0),
-            ..rex_wave_api::read::Wait::new(
-                Interest::Room {
-                    room: RoomRef::Id {
-                        id: canon_room.clone(),
-                    },
-                },
-                Cursor::default(),
-            )
-        })
-        .await
-        .unwrap();
-    assert!(
-        explicit_canon_wait.entries.is_empty(),
-        "explicit canonical RoomRef::Id wait must not return legacy entries"
-    );
-
-    let p1 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(dm_ref.clone(), &op_p, Seq::ORIGIN, None, Some(1))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p1.entries[0].seq, Seq(1));
-    assert!(!p1.cursor.lists(&StreamId::Room {
-        room: canon_room.clone()
-    }));
-    let p2 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(
-                dm_ref.clone(),
-                &op_p,
-                Seq::ORIGIN,
-                Some(p1.cursor),
-                Some(1),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p2.entries[0].seq, Seq(2));
-    let p3 = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(
-                dm_ref.clone(),
-                &op_p,
-                Seq::ORIGIN,
-                Some(p2.cursor),
-                Some(1),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(p3.entries[0].seq, Seq(3));
-
-    // Opening the canonical stream via explicit RoomRef::Id and resuming with p3.cursor does NOT skip canonical entries!
-    zorro_op
-        .call(RoomPost {
-            room: RoomRef::Id {
-                id: canon_room.clone(),
-            },
-            body: Body::parse("first canonical post").unwrap(),
-            re: None,
-            after: None,
-            labels: Vec::new(),
-            task: None,
-            idem: None,
-            origin: Default::default(),
-        })
-        .await
-        .unwrap();
-    let resumed_after_canon_open = zorro_op
-        .call(
-            rex_wave_api::read::Read::room_ref(dm_ref, &op_p, Seq::ORIGIN, Some(p3.cursor), None)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        !resumed_after_canon_open.entries.is_empty(),
-        "legacy-stream cursor must not skip newly opened canonical DM entries"
-    );
-    herald_2.abort();
-
-    // Split DM journal: Operator retry with shared idem key returns Operator's legacy receipt, not Alice's canonical post.
-    let split_journal = Journal::in_memory().unwrap();
     let shared_idem = IdemKey::parse("shared-retry-key").unwrap();
-    {
-        let mut w_canon = split_journal
-            .claim(StreamId::Room {
-                room: canon_room.clone(),
-            })
-            .unwrap();
-        w_canon
-            .append(
-                &alice_p,
-                UnixMs(1_000),
-                Some(&shared_idem),
-                vec![
-                    Event::Room(RoomEvent::Opened {
-                        id: canon_room.clone(),
-                        origin: RoomOrigin::Manual,
-                        topic: None,
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice canonical #2").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: Some(shared_idem.clone()),
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-        let mut w_leg = split_journal
-            .claim(StreamId::Room {
-                room: legacy_room.clone(),
-            })
-            .unwrap();
-        w_leg
-            .append(
-                &op_p,
-                UnixMs(2_000),
-                None,
-                vec![
-                    Event::Room(RoomEvent::Opened {
-                        id: legacy_room.clone(),
-                        origin: RoomOrigin::Manual,
-                        topic: None,
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice earlier").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-        w_leg
-            .append(
-                &op_p,
-                UnixMs(2_500),
-                Some(&shared_idem),
-                vec![Event::Room(RoomEvent::Posted {
-                    body: Body::parse("operator legacy #3").unwrap(),
-                    mentions: Mentions::default(),
-                    re: None,
-                    after: None,
-                    labels: Vec::new(),
-                    task: None,
-                    idem: Some(shared_idem.clone()),
-                    origin: Default::default(),
-                })],
-            )
-            .unwrap();
-        w_leg
-            .append(
-                &alice_p,
-                UnixMs(2_600),
-                None,
-                vec![
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice legacy #4").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                    Event::Room(RoomEvent::Posted {
-                        body: Body::parse("alice legacy #5").unwrap(),
-                        mentions: Mentions::default(),
-                        re: None,
-                        after: None,
-                        labels: Vec::new(),
-                        task: None,
-                        idem: None,
-                        origin: Default::default(),
-                    }),
-                ],
-            )
-            .unwrap();
-    }
-    let split_hub = Hub::new(64);
-    let split_sidebar = SidebarProjection::spawn(split_journal.clone(), split_hub.clone());
-    let split_router = Arc::new(Router {
-        room: Registry::<Rooms>::new(split_journal.clone(), split_hub.clone()),
-        inbox: Registry::<Inbox>::new(split_journal.clone(), split_hub.clone()),
-        ..Router::unavailable_with(Arc::new(ReadSide {
-            journal: split_journal,
-            hub: split_hub,
-            sidebar: split_sidebar,
-            agents: Arc::new(NoAgentFeed),
-        }))
-    });
-    let split_op = LocalClient::new(split_router.clone(), op_p);
-    let retried = split_op
+    let alice_post = alice
         .call(RoomPost {
-            room: RoomRef::Dm {
-                with: alice_p.clone(),
-            },
-            body: Body::parse("operator legacy #3").unwrap(),
+            room: RoomRef::Dm { with: op_p.clone() },
+            body: Body::parse("alice canonical post").unwrap(),
             re: None,
             after: None,
             labels: Vec::new(),
@@ -3113,16 +2875,15 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         })
         .await
         .unwrap();
-    assert_eq!(retried.room, legacy_room);
-    assert_eq!(retried.seq, Seq(3));
+    assert_eq!(alice_post.room, canon_room);
 
-    // Explicit canonical RoomRef::Id stays pinned to canonical stream and rejects peer's idem key.
-    let explicit_cross_author = split_op
+    // Peer's idempotency key in a DM cannot be replayed by the other participant.
+    let cross_author = zorro_op
         .call(RoomPost {
-            room: RoomRef::Id {
-                id: canon_room.clone(),
+            room: RoomRef::Dm {
+                with: alice_p.clone(),
             },
-            body: Body::parse("explicit canonical").unwrap(),
+            body: Body::parse("operator colliding idem").unwrap(),
             re: None,
             after: None,
             labels: Vec::new(),
@@ -3132,63 +2893,14 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
         })
         .await
         .unwrap_err();
-    assert!(matches!(explicit_cross_author, ApiError::Conflict { .. }));
-
-    // A legacy cursor at seq 3 does not skip canonical entries on a split journal.
-    let legacy_cursor = Cursor::default().with(
-        StreamId::Room {
-            room: legacy_room.clone(),
-        },
-        Seq(3),
-    );
-    let split_wait_page = split_op
-        .call(rex_wave_api::read::Wait {
-            timeout_ms: Some(0),
-            limit: Some(1),
-            ..rex_wave_api::read::Wait::new(
-                Interest::Room {
-                    room: RoomRef::Dm {
-                        with: alice_p.clone(),
-                    },
-                },
-                legacy_cursor,
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(split_wait_page.entries.len(), 1);
-    assert_eq!(split_wait_page.total_count, 2);
-    assert!(split_wait_page.truncated);
-    assert_eq!(split_wait_page.entries[0].seq, Seq(1));
-
-    // Mentions wait on a split journal applies `--since` only to the server-selected canonical stream
-    // and starts the legacy DM stream at its current head (never replaying old legacy peer posts).
-    let mut split_mentions_wait = rex_wave_api::read::Wait::room_ref(
-        RoomRef::Dm {
-            with: alice_p.clone(),
-        },
-        &Principal::Operator {
-            seat: SeatName::parse("zorro").unwrap(),
-        },
-        Seq(2),
-        true,
-    )
-    .unwrap();
-    split_mentions_wait.timeout_ms = Some(0);
-    let split_mentions_page = split_op.call(split_mentions_wait).await.unwrap();
-    assert!(
-        split_mentions_page.entries.is_empty(),
-        "mentions wait at canonical head must not replay legacy DM history"
-    );
+    assert!(matches!(cross_author, ApiError::Conflict { .. }));
 
     // Live cursor (`from_head: true`) omitting target stream starts at head on `Read` (matching `Wait`).
-    let live_read = split_op
+    let live_read = zorro_op
         .call(
             rex_wave_api::read::Read::room_ref(
                 RoomRef::Dm { with: alice_p },
-                &Principal::Operator {
-                    seat: SeatName::parse("zorro").unwrap(),
-                },
+                &op_p,
                 Seq::ORIGIN,
                 Some(Cursor::live()),
                 None,
@@ -3200,7 +2912,7 @@ async fn pre_pr26_legacy_operator_dm_journal_replays_zero_duplicate_notification
     assert!(live_read.entries.is_empty());
     assert_eq!(
         live_read.cursor.at(&StreamId::Room { room: canon_room }),
-        Seq(2)
+        alice_post.seq
     );
 }
 
@@ -3929,7 +3641,7 @@ async fn wait_cursor_redacts_private_streams_and_worker_parked_tracks_resolved_s
     // unrelated unrecognized stream rows) and propagates errors if that wave's header is corrupt.
     let tmp = tempfile::Builder::new()
         .prefix("rw_proj_wave_")
-        .tempdir_in("/tmp")
+        .tempdir()
         .unwrap();
     let db_path = tmp.path().join("journal.sqlite3");
     let disk_journal = Journal::open(&db_path).unwrap();
@@ -4296,5 +4008,231 @@ fn herald_same_incarnation_epoch_refresh_does_not_rearm_escalated_failed_mail() 
             }
         ),
         "genuinely new session epoch re-arms unacked mail if it later drops unacked"
+    );
+}
+
+#[tokio::test]
+async fn inbox_raise_respects_existing_read_cursor_and_commutes_with_mark_read() {
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal,
+            hub,
+            sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let alice_p = Principal::Seat {
+        seat: SeatName::parse("alice").unwrap(),
+    };
+    let alice = LocalClient::new(router.clone(), alice_p.clone());
+    let herald = LocalClient::new(
+        router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    let room = RoomId::Channel {
+        scope: RoomScope::Global,
+        name: ChannelName::parse("general").unwrap(),
+    };
+
+    // Alice advances read cursor past seq 10 BEFORE Herald delivers seq 8.
+    alice
+        .call(InboxMarkRead {
+            room: room.clone(),
+            upto: Seq(10),
+        })
+        .await
+        .unwrap();
+
+    herald
+        .call(InboxRaise {
+            to: alice_p.clone(),
+            draft: NotificationDraft {
+                kind: NotifyKind::Mention {
+                    room: room.clone(),
+                    seq: Seq(8),
+                },
+                title: "Late mention".into(),
+                preview: "@alice hello".into(),
+                actions: vec![],
+                dedupe: "mention:global:general:8".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    // Newer mention at seq 11 still lands Unread.
+    herald
+        .call(InboxRaise {
+            to: alice_p,
+            draft: NotificationDraft {
+                kind: NotifyKind::Mention { room, seq: Seq(11) },
+                title: "Fresh mention".into(),
+                preview: "@alice fresh".into(),
+                actions: vec![],
+                dedupe: "mention:global:general:11".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let page = alice
+        .call(InboxList {
+            include_done: true,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.unread, 1);
+    let late = page
+        .items
+        .iter()
+        .find(|n| n.draft.dedupe == "mention:global:general:8")
+        .unwrap();
+    let fresh = page
+        .items
+        .iter()
+        .find(|n| n.draft.dedupe == "mention:global:general:11")
+        .unwrap();
+    assert_eq!(late.state, NotifyState::Seen);
+    assert_eq!(fresh.state, NotifyState::Unread);
+}
+
+#[tokio::test]
+async fn herald_rolls_back_failed_mail_unrung_resolution_for_retry() {
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        inbox: Registry::<Inbox>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal: journal.clone(),
+            hub: hub.clone(),
+            sidebar: sidebar.clone(),
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let owner_p = Principal::Operator {
+        seat: SeatName::parse("owner").unwrap(),
+    };
+    let owner = LocalClient::new(router.clone(), owner_p.clone());
+    let herald_sys = LocalClient::new(
+        router.clone(),
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+    // An unavailable router simulates a transient Inbox RPC failure during resolution.
+    let broken_router = Arc::new(Router::unavailable_with(Arc::new(ReadSide {
+        journal: Journal::in_memory().unwrap(),
+        hub: Hub::new(8),
+        sidebar: SidebarProjection::spawn(Journal::in_memory().unwrap(), Hub::new(8)),
+        agents: Arc::new(NoAgentFeed),
+    })));
+    let broken_herald_sys = LocalClient::new(
+        broken_router,
+        Principal::System {
+            part: SystemPart::Herald,
+        },
+    );
+
+    let mut herald = Herald::new();
+    herald
+        .react(
+            Frame::CaughtUp {
+                cursor: Cursor::default(),
+            },
+            &herald_sys,
+        )
+        .await
+        .unwrap();
+
+    let bob = SeatName::parse("bob").unwrap();
+    let carol_p = Principal::Seat {
+        seat: SeatName::parse("carol").unwrap(),
+    };
+    let room = RoomId::Channel {
+        scope: RoomScope::Global,
+        name: ChannelName::parse("general").unwrap(),
+    };
+    let letter = letter_ref_for("bob", "rollback-r1.md", 'b');
+
+    // 1. Bank a letter to unbound `bob` -> raises MailUnrung card.
+    herald
+        .react(
+            Frame::Committed(Envelope {
+                stream: StreamId::Mail,
+                seq: Seq(1),
+                at: UnixMs(1_000),
+                by: carol_p,
+                event: Event::Mail(MailEvent::Banked {
+                    from_room: room,
+                    range: (Seq(1), Seq(1)),
+                    letter: letter.clone(),
+                }),
+            }),
+            &herald_sys,
+        )
+        .await
+        .unwrap();
+    let raised = owner
+        .call(InboxList {
+            include_done: false,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        raised
+            .items
+            .iter()
+            .filter(|n| n.draft.dedupe == "mail-unrung:bob")
+            .count(),
+        1
+    );
+
+    // 2. ACK arrives while Inbox RPC fails -> Herald returns Err AND rolls back raised_mail_unrung!
+    let ack_env = Envelope {
+        stream: StreamId::Mail,
+        seq: Seq(2),
+        at: UnixMs(2_000),
+        by: Principal::Seat { seat: bob.clone() },
+        event: Event::Mail(MailEvent::Acked {
+            path: letter.path.clone(),
+            sha256: letter.sha256.clone(),
+            seat: Some(bob.clone()),
+            note: None,
+        }),
+    };
+    assert!(
+        herald
+            .react(Frame::Committed(ack_env), &broken_herald_sys)
+            .await
+            .is_err()
+    );
+
+    // 3. On next poll/retry against healthy Inbox, resolution MUST still flush and mark card Done!
+    herald
+        .flush_due_at(UnixMs(2_000), &herald_sys)
+        .await
+        .unwrap();
+    let after_retry = owner
+        .call(InboxList {
+            include_done: false,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !after_retry
+            .items
+            .iter()
+            .any(|n| n.draft.dedupe == "mail-unrung:bob"),
+        "rolled-back MailUnrung resolution must succeed on retry"
     );
 }

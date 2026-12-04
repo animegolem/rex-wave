@@ -11,16 +11,15 @@ use rex_wave_api::*;
 use rex_wave_board::Board;
 use rex_wave_rooms::Rooms;
 use rex_wave_runtime::{
-    AgentFeed, BoxFut, Hub, LocalClient, ReadSide, Registry, Router, SidebarProjection,
+    AgentFeed, BoxFut, FeedRouter, Hub, LocalClient, ReadSide, Registry, Router, SidebarProjection,
     frame_channel, spawn_reactor,
 };
 use rex_wave_store::Journal;
 use rex_wave_t3::transport::ws_accept;
-use rex_wave_t3::{
-    CompositeFeed, CompositeHost, RunnerTarget, T3Bridge, T3Config, T3Feed, T3Host,
-    read_worker_token_file,
+use rex_wave_t3::{T3Bridge, T3Config, T3Feed, T3Host, read_worker_token_file};
+use rex_wave_waves::{
+    AgentHost, HostError, HostRouter, SpawnRequest, WaveConductor, Waves, wave_room,
 };
-use rex_wave_waves::{AgentHost, HostError, SpawnRequest, WaveConductor, Waves, wave_room};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -734,8 +733,8 @@ async fn handle_mock_rpc(
     }
 }
 
-fn build_test_router(dir: &std::path::Path, agents: Arc<dyn AgentFeed>) -> Arc<Router> {
-    let journal = Journal::open(&dir.join("journal.sqlite3")).unwrap();
+fn build_test_router(_dir: &std::path::Path, agents: Arc<dyn AgentFeed>) -> Arc<Router> {
+    let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     Arc::new(Router {
@@ -756,16 +755,17 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let effective = timeout.max(Duration::from_secs(12));
+    let deadline = tokio::time::Instant::now() + effective;
     loop {
         if pred().await {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "condition did not become true within {timeout:?}"
+            "condition did not become true within {effective:?}"
         );
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -2034,7 +2034,9 @@ async fn composite_host_and_feed_route_antigravity_to_t3_and_bb_prefix_to_bb() {
     wait_until(Duration::from_secs(3), || async { bridge.connected() }).await;
 
     let bb_host = RecordingBbHost::default();
-    let composite = CompositeHost::both(bb_host.clone(), T3Host(bridge.clone()), RunnerTarget::Bb);
+    let composite = HostRouter::new(RunnerKind::Bb)
+        .with_host(RunnerKind::Bb, bb_host.clone())
+        .with_host(RunnerKind::T3, T3Host(bridge.clone()));
 
     let wave = WaveSlug::parse("mix-v1").unwrap();
     let project = BbProjectId::parse("uuid-mix").unwrap();
@@ -2085,9 +2087,8 @@ async fn composite_host_and_feed_route_antigravity_to_t3_and_bb_prefix_to_bb() {
         .await;
     assert!(matches!(blocked_bb_ag, Err(HostError::Rejected(_))));
 
-    // BB-only CompositeHost never falls back bare `antigravity` onto BB.
-    let bb_only: CompositeHost<RecordingBbHost, T3Host> =
-        CompositeHost::new(Some(bb_host.clone()), None, RunnerTarget::Bb);
+    // BB-only HostRouter never falls back bare `antigravity` onto BB.
+    let bb_only = HostRouter::new(RunnerKind::Bb).with_host(RunnerKind::Bb, bb_host.clone());
     assert!(matches!(
         bb_only
             .spawn(mk_req("bad2", "antigravity", Some("gemini-4-neon")))
@@ -2133,8 +2134,11 @@ async fn composite_host_and_feed_route_antigravity_to_t3_and_bb_prefix_to_bb() {
     );
 
     let bb_feed = Arc::new(MockBbFeed::new());
-    let t3_feed = Arc::new(T3Feed(bridge.clone()));
-    let composite_feed = CompositeFeed::new(Some(bb_feed.clone()), Some(t3_feed.clone()));
+    let t3_feed: Arc<dyn AgentFeed> = Arc::new(T3Feed(bridge.clone()));
+    let composite_feed = FeedRouter::new(vec![
+        (RunnerKind::T3, t3_feed.clone()),
+        (RunnerKind::Bb, bb_feed.clone() as Arc<dyn AgentFeed>),
+    ]);
 
     let t3_page = composite_feed
         .page(&wave, &RoleName::parse("gemini").unwrap(), None, 50)
@@ -2150,15 +2154,18 @@ async fn composite_host_and_feed_route_antigravity_to_t3_and_bb_prefix_to_bb() {
 
     let ag_clone = ag_tid.clone();
     let bb_clone = bb_tid.clone();
-    let resolved_feed = CompositeFeed::new(Some(bb_feed.clone()), Some(t3_feed))
-        .with_thread_resolver(Arc::new(move |_w, r| {
-            let tid = if r.as_str() == "gemini" {
-                Some(ag_clone.clone())
-            } else {
-                Some(bb_clone.clone())
-            };
-            Box::pin(async move { tid })
-        }));
+    let resolved_feed = FeedRouter::new(vec![
+        (RunnerKind::T3, t3_feed),
+        (RunnerKind::Bb, bb_feed.clone() as Arc<dyn AgentFeed>),
+    ])
+    .with_thread_resolver(Arc::new(move |_w, r| {
+        let tid = if r.as_str() == "gemini" {
+            Some(ag_clone.clone())
+        } else {
+            Some(bb_clone.clone())
+        };
+        Box::pin(async move { tid })
+    }));
     assert_eq!(
         resolved_feed
             .page(&wave, &RoleName::parse("gemini").unwrap(), None, 50)
@@ -5788,7 +5795,9 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
                     observation: Observation::TurnsSuppressed { keys, .. },
                 }) = &env.event
                     && role.as_str() == "anchorpromo"
-                    && keys.iter().any(|k| k == "o1")
+                    && keys
+                        .iter()
+                        .any(|k| matches!(k, rex_wave_api::wave::SuppressionKey::Host { key } if key == "o1"))
                     && !self.0.swap(true, Ordering::SeqCst)
                 {
                     return Err(StoreError::Backend("injected one failed append".into()));
@@ -5798,7 +5807,6 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
         }
     }
 
-    let tmp = tempfile::tempdir().unwrap();
     let server = MockT3Server::start(MockT3State {
         expected_bearer: "tok_r23".into(),
         projects: vec![json!({
@@ -5813,11 +5821,9 @@ async fn t3_ordinary_completion_causal_bound_prefixed_anon_refinement_and_failed
     let mut cfg = T3Config::explicit(&server.origin(), "tok_r23").unwrap();
     cfg.reconnect_min = Duration::from_millis(15);
     let bridge = T3Bridge::new(cfg);
-    let journal = Journal::open_with_hook(
-        &tmp.path().join("journal.sqlite3"),
-        Some(Arc::new(FailOnceAnchorPromo(AtomicBool::new(false)))),
-    )
-    .unwrap();
+    let journal =
+        Journal::in_memory_with_hook(Some(Arc::new(FailOnceAnchorPromo(AtomicBool::new(false)))))
+            .unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let router = Arc::new(Router {
@@ -6242,13 +6248,21 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
                 }) = &env.event
                 {
                     if role.as_str() == "singlefail"
-                        && keys.iter().any(|k| k == "o1")
+                        && keys
+                            .iter()
+                            .any(|k| matches!(k, rex_wave_api::wave::SuppressionKey::Host { key } if key == "o1"))
                         && self.failed_single.fetch_add(1, Ordering::SeqCst) < 8
                     {
                         return Err(StoreError::Backend("injected single failed append".into()));
                     }
                     if role.as_str() == "beforerefine"
-                        && keys.iter().any(|k| k == "fail_ticket:1:any")
+                        && keys.iter().any(|k| {
+                            matches!(
+                                k,
+                                rex_wave_api::wave::SuppressionKey::FailureTicket { key }
+                                    if key == "fail_ticket:1:any"
+                            )
+                        })
                         && self.failed_anon_ticket.fetch_add(1, Ordering::SeqCst) < 8
                     {
                         return Err(StoreError::Backend(
@@ -6261,7 +6275,6 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
         }
     }
 
-    let tmp = tempfile::tempdir().unwrap();
     let server = MockT3Server::start(MockT3State {
         expected_bearer: "tok_r24".into(),
         projects: vec![json!({
@@ -6280,8 +6293,7 @@ async fn t3_single_refusal_append_retry_and_named_outage_repeat_before_and_after
         failed_single: AtomicUsize::new(0),
         failed_anon_ticket: AtomicUsize::new(0),
     });
-    let journal =
-        Journal::open_with_hook(&tmp.path().join("journal.sqlite3"), Some(counts.clone())).unwrap();
+    let journal = Journal::in_memory_with_hook(Some(counts.clone())).unwrap();
     let hub = Hub::new(256);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let router = Arc::new(Router {

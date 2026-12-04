@@ -171,7 +171,12 @@ impl Decider for ToyRooms {
         }
     }
 
-    fn reply(state: &ToyRoomState, cmd: RoomCommand, committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &ToyRoomState,
+        cmd: RoomCommand,
+        committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             RoomCommand::RoomEnsure(c) => WireReply::RoomEnsure(RoomInfo {
                 id: match &committed.first().map(|e| &e.stream) {
@@ -311,7 +316,12 @@ impl Decider for ToyInbox {
         }
     }
 
-    fn reply(state: &ToyInboxState, cmd: InboxCommand, _: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &ToyInboxState,
+        cmd: InboxCommand,
+        _: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         match cmd {
             InboxCommand::InboxList(_) => WireReply::InboxList(InboxPage {
                 head: state.head,

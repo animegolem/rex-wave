@@ -74,6 +74,19 @@ pub fn strip_bearer(header: &str) -> Option<&str> {
     (!token.is_empty() && !token.contains(char::is_whitespace)).then_some(token)
 }
 
+/// Constant-time byte-slice equality over `0..a.len().max(b.len())` so
+/// neither contents nor length mismatches short-circuit early.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +162,9 @@ mod tests {
         assert_eq!(strip_bearer("Basic abc"), None);
         assert_eq!(strip_bearer("Bearer "), None);
         assert_eq!(strip_bearer("Bearer a b"), None);
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret", b"secret-token"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

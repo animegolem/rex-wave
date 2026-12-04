@@ -2,6 +2,8 @@
 //! `Channels`, and `Direct Messages`).
 
 use crate::input::{HitMap, Target};
+use crate::richtext::display_width;
+use crate::theme::{C_ACCENT, C_AMBER, C_DIM, C_MINT, C_PANEL_FOCUS, C_PANEL_IDLE, C_ROSE, C_TEXT};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,16 +17,33 @@ use rex_wave_api::{
     room::RoomId,
     wave::{Activity, WaveOutcome, WorkerPhase},
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-const C_ACCENT: Color = Color::Rgb(86, 194, 255);
-const C_MINT: Color = Color::Rgb(74, 232, 176);
-const C_AMBER: Color = Color::Rgb(255, 190, 74);
-const C_ROSE: Color = Color::Rgb(255, 107, 138);
-const C_DIM: Color = Color::Rgb(126, 138, 164);
-const C_TEXT: Color = Color::Rgb(232, 238, 249);
-const C_PANEL_FOCUS: Color = Color::Rgb(94, 204, 255);
-const C_PANEL_IDLE: Color = Color::Rgb(54, 64, 86);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldLevel {
+    AllCollapsed,
+    ProjectsOpen,
+    AllExpanded,
+}
+
+impl FoldLevel {
+    const fn next(self) -> Self {
+        match self {
+            Self::AllCollapsed => Self::ProjectsOpen,
+            Self::ProjectsOpen => Self::AllExpanded,
+            Self::AllExpanded => Self::AllCollapsed,
+        }
+    }
+
+    const fn expands(self, depth: u16) -> bool {
+        match self {
+            Self::AllCollapsed => false,
+            Self::ProjectsOpen => depth < 2,
+            Self::AllExpanded => true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeKey {
@@ -131,10 +150,11 @@ pub struct Sidebar {
     pub cursor: NodeKey,
     pub hover: Option<NodeKey>,
     pub scroll: u16,
+    viewport_rows: Cell<u16>,
     pub ctx_pct: BTreeMap<(WaveSlug, RoleName), u8>,
     pub show_archived: bool,
     auto_folded_waves: BTreeSet<WaveSlug>,
-    fold_level: u8,
+    fold_level: FoldLevel,
 }
 
 impl Sidebar {
@@ -145,14 +165,31 @@ impl Sidebar {
             cursor: NodeKey::Inbox,
             hover: None,
             scroll: 0,
+            viewport_rows: Cell::new(0),
             ctx_pct: BTreeMap::new(),
             show_archived: false,
             auto_folded_waves: BTreeSet::new(),
-            fold_level: 2,
+            fold_level: FoldLevel::AllExpanded,
         };
         sidebar.apply_auto_folds(overview);
         sidebar.roots = build_with_ctx(overview, &sidebar.ctx_pct, sidebar.show_archived);
         sidebar
+    }
+
+    /// Scrolls the sidebar viewport by `lines` while clamping to the visible
+    /// row count so mouse-wheel scrolling never drifts into empty space.
+    pub fn scroll_by(&mut self, lines: i16, fallback_viewport_rows: u16) {
+        let rendered = self.viewport_rows.get();
+        let vis_h = if rendered > 0 {
+            rendered
+        } else {
+            fallback_viewport_rows
+        }
+        .max(1) as usize;
+        let total = flatten(&self.roots, &self.folds).len();
+        let max_scroll = total.saturating_sub(vis_h).min(u16::MAX as usize) as i32;
+        let next = (i32::from(self.scroll) + i32::from(lines)).clamp(0, max_scroll);
+        self.scroll = next as u16;
     }
 
     fn apply_auto_folds(&mut self, overview: &SidebarTreeSnapshot) {
@@ -252,14 +289,9 @@ impl Sidebar {
     pub fn cycle_fold_all(&mut self, overview: &SidebarTreeSnapshot) {
         let mut foldables: Vec<(NodeKey, u16)> = Vec::new();
         collect_foldables(&self.roots, 0, &mut foldables);
-        self.fold_level = (self.fold_level + 1) % 3;
+        self.fold_level = self.fold_level.next();
         for (key, depth) in foldables {
-            let expanded = match self.fold_level {
-                0 => false,
-                1 => depth < 2,
-                _ => true,
-            };
-            self.folds.set(key, expanded);
+            self.folds.set(key, self.fold_level.expands(depth));
         }
         self.rebuild(overview);
     }
@@ -331,6 +363,7 @@ impl Sidebar {
 
         let rows = flatten(&self.roots, &self.folds);
         let vis_h = inner.height as usize;
+        self.viewport_rows.set(inner.height.max(1));
         if vis_h == 0 || rows.is_empty() {
             return;
         }
@@ -382,12 +415,12 @@ impl Sidebar {
                 ""
             };
             if !lead.is_empty() {
-                col_used += lead.chars().count() as u16;
+                col_used = col_used.saturating_add(display_width(lead) as u16);
                 spans.push(Span::styled(lead, Style::default().fg(C_ACCENT).bg(bg)));
             }
 
             if !row.prefix.is_empty() {
-                col_used += row.prefix.chars().count() as u16;
+                col_used = col_used.saturating_add(display_width(&row.prefix) as u16);
                 spans.push(Span::styled(
                     row.prefix.clone(),
                     Style::default().fg(C_DIM).bg(bg),
@@ -447,7 +480,7 @@ impl Sidebar {
             } else {
                 Modifier::empty()
             };
-            col_used += row.node.label.chars().count() as u16;
+            col_used = col_used.saturating_add(display_width(&row.node.label) as u16);
             spans.push(Span::styled(
                 row.node.label.clone(),
                 Style::default().fg(label_fg).bg(bg).add_modifier(label_mod),
@@ -455,7 +488,7 @@ impl Sidebar {
 
             if let Some(tag) = &row.node.tag {
                 let tag_str = format!(" {tag}");
-                col_used += tag_str.chars().count() as u16;
+                col_used = col_used.saturating_add(display_width(&tag_str) as u16);
                 let tag_color = if row.node.archived {
                     C_DIM
                 } else if tag.contains('◐') {
@@ -470,7 +503,7 @@ impl Sidebar {
 
             if row.node.archived {
                 let arch_str = " [archived]";
-                col_used += arch_str.len() as u16;
+                col_used = col_used.saturating_add(display_width(arch_str) as u16);
                 spans.push(Span::styled(
                     arch_str,
                     Style::default()
@@ -484,7 +517,7 @@ impl Sidebar {
                 && badge > 0
             {
                 let badge_str = format!(" [{badge}]");
-                let badge_w = badge_str.chars().count() as u16;
+                let badge_w = display_width(&badge_str) as u16;
                 let pad = inner.width.saturating_sub(col_used + badge_w);
                 if pad > 0 {
                     spans.push(Span::styled(

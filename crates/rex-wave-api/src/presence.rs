@@ -337,7 +337,7 @@ pub enum TransportKind {
 }
 
 /// How one live seat incarnation can be reached.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "transport", rename_all = "snake_case")]
 pub enum TransportEndpoint {
     UdsSession {
@@ -425,6 +425,13 @@ pub enum BindingStatus {
     Unbound,
 }
 
+impl BindingStatus {
+    /// Returns `true` when the binding has not been unbound or expired.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::PendingCanary | Self::Live | Self::TransportDown)
+    }
+}
+
 /// Ephemeral session binding attached to a durable [`SeatRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SeatBinding {
@@ -447,7 +454,32 @@ pub struct SeatBinding {
     pub status: BindingStatus,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+impl SeatBinding {
+    /// Returns `true` when the binding is currently `Live`, its lease has not
+    /// elapsed by `now`, and its transport kind is not marked down.
+    pub fn is_live_at(
+        &self,
+        now: UnixMs,
+        down_transports: &std::collections::BTreeSet<TransportKind>,
+    ) -> bool {
+        self.status == BindingStatus::Live
+            && self.expires_at.is_none_or(|exp| exp > now)
+            && !down_transports.contains(&self.endpoint.kind())
+    }
+
+    /// Returns a copy with any secret `canary_token` stripped for external replies.
+    pub fn redacted(&self) -> Self {
+        self.clone().into_redacted()
+    }
+
+    /// Strips any secret `canary_token` in place before returning on a reply.
+    pub fn into_redacted(mut self) -> Self {
+        self.canary_token = None;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceClaim {
     pub seat: SeatName,
     #[serde(default)]
@@ -482,7 +514,7 @@ pub struct PresenceClaim {
     pub idem: Option<IdemKey>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceSetStatus {
     pub seat: SeatName,
     pub status: SeatStatus,
@@ -492,7 +524,7 @@ pub struct PresenceSetStatus {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceBind {
     pub seat: SeatName,
     #[serde(default)]
@@ -524,14 +556,14 @@ pub struct PresenceBind {
 
 /// Confirm a pending canary token from inside the claimed session to promote a
 /// [`BindingStatus::PendingCanary`] binding to [`BindingStatus::Live`].
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceConfirmCanary {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
     pub token: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceHeartbeat {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -539,7 +571,7 @@ pub struct PresenceHeartbeat {
     pub ttl_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceUnbind {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -549,7 +581,7 @@ pub struct PresenceUnbind {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceExpire {
     pub seat: SeatName,
     pub incarnation_id: IncarnationId,
@@ -562,7 +594,7 @@ pub struct PresenceExpire {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceTransportHealth {
     pub transport: TransportKind,
     pub down: bool,
@@ -570,7 +602,7 @@ pub struct PresenceTransportHealth {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceList {
     #[serde(default)]
     pub project: Option<String>,
@@ -595,7 +627,7 @@ pub struct PresenceSnapshot {
     pub down_transports: Vec<TransportKind>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PresenceResolve {
     pub query: String,
     #[serde(default)]

@@ -261,17 +261,21 @@ impl Serialize for MailMessage {
 impl<'de> Deserialize<'de> for MailMessage {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let w = WireMailMessageOwned::deserialize(deserializer)?;
-        let body = match w.body {
-            Some(b) => b,
-            None => match w.body_suffix_len {
-                Some(len)
-                    if len <= w.raw_markdown.len()
-                        && w.raw_markdown.is_char_boundary(w.raw_markdown.len() - len) =>
+        let body = match (w.body, w.body_suffix_len) {
+            (Some(b), _) => b,
+            (None, None) => String::new(),
+            (None, Some(len)) => {
+                if len <= w.raw_markdown.len()
+                    && w.raw_markdown.is_char_boundary(w.raw_markdown.len() - len)
                 {
                     w.raw_markdown[w.raw_markdown.len() - len..].to_owned()
+                } else {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid body_suffix_len {len} for raw_markdown of {} bytes",
+                        w.raw_markdown.len()
+                    )));
                 }
-                _ => String::new(),
-            },
+            }
         };
         Ok(MailMessage {
             sha256: w.sha256,
@@ -307,7 +311,7 @@ pub struct LetterRef {
     pub item: MailboxItem,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailPromote {
     pub room: RoomId,
     pub range: SeqRange,
@@ -320,7 +324,7 @@ pub struct MailPromote {
 /// Send a dissolved content-addressed (`sha256`) mail message. Commits durably
 /// to SQLite FIRST, then projects into a 1:1 DM or multi-seat channel and
 /// exports atomically to `<mirror>/objects/<sha256>.md` and `<mirror>/mail/<slug>.md`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailSend {
     pub to: Vec<SeatName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -373,7 +377,7 @@ pub struct MailSent {
     pub delivery_notices: Vec<MailDeliveryNotice>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<SeatName>,
@@ -443,6 +447,32 @@ impl MailAck {
             note: None,
         }
     }
+
+    /// Resolve a CLI/HTTP `target` argument (which may be either a 64-hex SHA-256
+    /// digest or a filesystem path) alongside optional explicit `path`/`sha256`.
+    pub fn from_target_parts(
+        target: Option<&str>,
+        mut path: Option<PathBuf>,
+        mut sha256: Option<Sha256Hex>,
+        seat: Option<SeatName>,
+        note: Option<String>,
+    ) -> Self {
+        if let Some(trimmed) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            if sha256.is_none()
+                && let Ok(parsed_sha) = Sha256Hex::parse(trimmed.to_ascii_lowercase())
+            {
+                sha256 = Some(parsed_sha);
+            } else if path.is_none() {
+                path = Some(PathBuf::from(trimmed));
+            }
+        }
+        Self {
+            path,
+            sha256,
+            seat,
+            note,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -455,7 +485,7 @@ pub struct MailAcked {
     pub exported: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailSearch {
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -491,7 +521,7 @@ pub struct MailSearchView {
     pub hits: Vec<MailSearchHit>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailReconcile {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -506,7 +536,7 @@ pub struct MailReconcileReport {
 }
 
 /// Matches wake-bell `host/sink.ts` `Sink.deliver` payload (entry id, seat, prompt).
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailWakeBell {
     pub bell_id: String,
     pub seat: SeatName,
@@ -589,9 +619,96 @@ pub struct MailDeliveryFailure {
     pub detail: Option<String>,
 }
 
-/// Phase of a [`MailRecordRing`] call: `Begin` writes a pre-dispatch claim to `StreamId::Mail`
-/// after filtering eligible unacked referents; `Complete` finalizes the ring outcome; `Reconciled`
-/// records durable completion of a [`MailDeliveryFailure`]'s side-effects.
+/// Sender-grouped slice of letters attached to a single `Refused` or `GiveUp` failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MailFailureGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_seat: Option<SeatName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sha256s: Vec<Sha256Hex>,
+}
+
+/// Default consecutive-unknown threshold before a courier is marked degraded.
+pub const DEFAULT_COURIER_DEGRADED_THRESHOLD: u32 = 3;
+
+/// Per-courier counters folded deterministically from `MailEvent::RingAttempted`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CourierCounterState {
+    pub rung: u64,
+    pub unknown: u64,
+    pub refused: u64,
+    pub consecutive_unknown: u32,
+    pub degraded: bool,
+    pub seat_consecutive_unknown: std::collections::BTreeMap<SeatName, u32>,
+    pub degraded_seats: std::collections::BTreeSet<SeatName>,
+}
+
+/// Transition summary returned by [`CourierCounterState::record_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CourierDegradeTransition {
+    pub consecutive_unknown: u32,
+    pub degraded: bool,
+    pub newly_triggered: bool,
+}
+
+impl CourierCounterState {
+    /// Applies one non-`NoRoute` courier ring outcome and returns the post-update
+    /// degradation transition. Shared across `MailBridge`, `MailState`, and
+    /// `SidebarProjection` so courier-wide and per-seat degradation never drift.
+    pub fn record_outcome(
+        &mut self,
+        seat: &SeatName,
+        outcome: CourierOutcome,
+        threshold: u32,
+    ) -> CourierDegradeTransition {
+        let threshold = threshold.max(1);
+        let mut newly_triggered = false;
+        match outcome {
+            CourierOutcome::Rung => {
+                self.rung = self.rung.saturating_add(1);
+                self.consecutive_unknown = 0;
+                self.seat_consecutive_unknown.insert(seat.clone(), 0);
+                self.degraded_seats.remove(seat);
+                self.degraded = !self.degraded_seats.is_empty();
+            }
+            CourierOutcome::Unknown => {
+                self.unknown = self.unknown.saturating_add(1);
+                self.consecutive_unknown = self.consecutive_unknown.saturating_add(1);
+                let seat_streak = self
+                    .seat_consecutive_unknown
+                    .entry(seat.clone())
+                    .or_insert(0);
+                *seat_streak = seat_streak.saturating_add(1);
+                let newly_seat =
+                    *seat_streak >= threshold && self.degraded_seats.insert(seat.clone());
+                let newly_courier = self.consecutive_unknown >= threshold && !self.degraded;
+                if newly_seat || newly_courier || !self.degraded_seats.is_empty() {
+                    self.degraded = true;
+                }
+                newly_triggered = newly_seat || newly_courier;
+            }
+            CourierOutcome::Refused => {
+                self.refused = self.refused.saturating_add(1);
+            }
+            CourierOutcome::Deferred => {}
+        }
+        CourierDegradeTransition {
+            consecutive_unknown: self.consecutive_unknown,
+            degraded: self.degraded,
+            newly_triggered,
+        }
+    }
+
+    /// Marks the courier degraded on a `DeliveryFailed(AdapterDegraded)` event
+    /// without fabricating a sticky per-seat entry for courier-wide degradation.
+    pub fn mark_adapter_degraded(&mut self) {
+        self.degraded = true;
+    }
+}
+
+/// Classification of a completed courier ring attempt recorded in `StreamId::Mail`.
+/// Replaces the implicit `(is_canary, courier == "route-pending")` matrix with an
+/// explicit enum so canary, mail, and no-route transitions are mutually exclusive.
 #[derive(
     Clone,
     Copy,
@@ -607,59 +724,82 @@ pub struct MailDeliveryFailure {
     JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum RingRecordPhase {
-    Begin,
+pub enum RingKind {
     #[default]
-    Complete,
-    Reconciled,
+    Mail,
+    Canary,
+    NoRoute,
 }
 
-/// Sender-grouped slice of letters attached to a single `Refused` or `GiveUp` failure.
+impl RingKind {
+    pub const fn is_mail(&self) -> bool {
+        matches!(self, Self::Mail)
+    }
+
+    pub const fn is_canary(&self) -> bool {
+        matches!(self, Self::Canary)
+    }
+
+    pub const fn is_no_route(&self) -> bool {
+        matches!(self, Self::NoRoute)
+    }
+}
+
+/// System command issued by `SystemPart::CourierHub` to claim a pre-dispatch ring (`Begin`),
+/// record a completed courier ring outcome and optional loud delivery failures (`Complete`),
+/// or mark durable completion of a delivery failure's side effects (`Reconciled`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MailFailureGroup {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_seat: Option<SeatName>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sha256s: Vec<Sha256Hex>,
-}
-
-/// System command issued by `SystemPart::CourierHub` to claim a pre-dispatch ring or
-/// record a completed courier ring outcome and optional loud delivery failures in `StreamId::Mail`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct MailRecordRing {
-    #[serde(default)]
-    pub phase: RingRecordPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconciled_failure_seq: Option<Seq>,
-    pub courier: String,
-    pub seat: SeatName,
-    pub machine_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation_id: Option<IncarnationId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_epoch: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sha256s: Vec<Sha256Hex>,
-    #[serde(default)]
-    pub is_canary: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub pre_spawn: bool,
-    pub outcome: CourierOutcome,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_seat: Option<SeatName>,
-    pub hub_owner_seat: SeatName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_kind: Option<DeliveryFailureKind>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failure_groups: Vec<MailFailureGroup>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub degraded_threshold: Option<u32>,
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum MailRecordRing {
+    Begin {
+        dispatch_id: String,
+        courier: String,
+        seat: SeatName,
+        machine_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation_id: Option<IncarnationId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sha256s: Vec<Sha256Hex>,
+        #[serde(default)]
+        is_canary: bool,
+    },
+    Complete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_id: Option<String>,
+        courier: String,
+        seat: SeatName,
+        machine_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incarnation_id: Option<IncarnationId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sha256s: Vec<Sha256Hex>,
+        #[serde(default)]
+        kind: RingKind,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pre_spawn: bool,
+        outcome: CourierOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_seat: Option<SeatName>,
+        hub_owner_seat: SeatName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_kind: Option<DeliveryFailureKind>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failure_groups: Vec<MailFailureGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded_threshold: Option<u32>,
+    },
+    Reconciled {
+        courier: String,
+        failure_seq: Seq,
+    },
 }
 
 /// Reply returned by [`MailRecordRing`] reporting eligible claimed hashes (`Begin`) or
@@ -751,8 +891,8 @@ pub enum MailEvent {
         incarnation_id: Option<IncarnationId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sha256s: Vec<Sha256Hex>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        is_canary: bool,
+        #[serde(default, skip_serializing_if = "RingKind::is_mail")]
+        kind: RingKind,
         #[serde(default, skip_serializing_if = "is_false")]
         pre_spawn: bool,
         outcome: CourierOutcome,

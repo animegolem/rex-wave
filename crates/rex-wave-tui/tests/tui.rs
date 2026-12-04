@@ -1037,6 +1037,8 @@ struct SingleSlotSlowClient {
     stage_slot: std::sync::Arc<
         std::sync::Mutex<Option<tokio::sync::mpsc::Sender<Result<Frame, rex_wave_api::ApiError>>>>,
     >,
+    slow_started: std::sync::Arc<tokio::sync::Notify>,
+    release_slow: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Client for SingleSlotSlowClient {
@@ -1047,11 +1049,13 @@ impl Client for SingleSlotSlowClient {
     async fn call_wire(&self, cmd: WireCommand) -> Result<WireReply, rex_wave_api::ApiError> {
         match &cmd {
             WireCommand::ThreadPage(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                self.slow_started.notify_one();
+                self.release_slow.notified().await;
                 return Err(rex_wave_api::ApiError::Timeout);
             }
             WireCommand::Read(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                self.slow_started.notify_one();
+                self.release_slow.notified().await;
             }
             _ => {}
         }
@@ -1079,9 +1083,13 @@ impl Client for SingleSlotSlowClient {
 
 #[tokio::test]
 async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_slot() {
+    let slow_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_slow = std::sync::Arc::new(tokio::sync::Notify::new());
     let client = SingleSlotSlowClient {
         inner: DemoClient::new(),
         stage_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        slow_started: slow_started.clone(),
+        release_slow: release_slow.clone(),
     };
     let WireReply::Sidebar(overview) = client
         .call_wire(WireCommand::Sidebar(Default::default()))
@@ -1115,7 +1123,7 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
         "StageLoader::retarget must not block the UI loop"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    slow_started.notified().await;
     let fx2 = update(&mut model, Msg::Action(Action::Activate(NodeKey::Kanban)));
     for eff in fx2 {
         if let Effect::Retarget(target) = eff {
@@ -1123,9 +1131,16 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
         }
     }
 
-    tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+    // Release any leaked slow future (it should already be aborted by retarget)
+    // and collect Kanban's initial reply + stage watch deterministically.
+    release_slow.notify_waiters();
     let mut stage_watch = None;
-    while let Ok(msg) = rx.try_recv() {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !(matches!(model.stage, Stage::Kanban(_)) && stage_watch.is_some()) {
+        let msg = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("timed out waiting for Kanban stage load")
+            .expect("loader channel closed");
         match msg {
             Msg::StageWatchOpened {
                 seq,
@@ -1139,6 +1154,10 @@ async fn async_stage_retarget_cancels_slow_room_without_stealing_single_stage_sl
                 let _ = update(&mut model, other);
             }
         }
+    }
+    tokio::task::yield_now().await;
+    while let Ok(msg) = rx.try_recv() {
+        let _ = update(&mut model, msg);
     }
     assert!(
         matches!(model.stage, Stage::Kanban(_)),
@@ -2202,11 +2221,19 @@ async fn settings_stage_supports_hotkey_cycling_inline_composer_reset_and_live_e
         let _ = s.composer.take();
         s.composer.insert_str("relative/bad/path");
     }
-    let _ = update(&mut model, Msg::Action(Action::Submit));
+    let submit_fx = update(&mut model, Msg::Action(Action::Submit));
+    let submit_tag = submit_fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Call { tag, .. } => Some(*tag),
+            _ => None,
+        })
+        .expect("ConfigKey submit must emit a Call effect");
+    assert_eq!(submit_tag, ReplyTag::SettingsCommand);
     let _ = update(
         &mut model,
         Msg::Reply {
-            tag: ReplyTag::UserCommand,
+            tag: submit_tag,
             result: Err(rex_wave_api::ApiError::Invalid(rex_wave_api::InvalidId {
                 what: "mail.mirror_dir".into(),
                 reason: "must be absolute".into(),
@@ -2352,4 +2379,296 @@ async fn passive_clickable_mail_failure_badge_opens_settings_without_interruptin
     assert!(scr_after.contains("address-gone"));
     assert!(scr_after.contains("adapter_degraded"));
     assert!(scr_after.contains("owner=@postmaster"));
+}
+
+#[tokio::test]
+async fn stage_refresh_errors_preserve_loaded_stage_and_user_command_errors_never_clobber_settings()
+{
+    use rex_wave_api::config::{ConfigSnapshot, RexConfig};
+    use rex_wave_tui::demo::DemoClient;
+    use rex_wave_tui::input::Action;
+
+    let client = DemoClient::new();
+    let WireReply::Sidebar(overview) = client
+        .call_wire(WireCommand::Sidebar(Default::default()))
+        .await
+        .unwrap()
+    else {
+        panic!("sidebar");
+    };
+    let mut model = Model::new(client.me().clone(), overview);
+    let _ = update(&mut model, Msg::Action(Action::OpenSettings));
+    let seq = model.stage_req_seq;
+    let _ = update(
+        &mut model,
+        Msg::Reply {
+            tag: ReplyTag::StageInitial(seq),
+            result: Ok(WireReply::ConfigShow(ConfigSnapshot {
+                head: Seq(3),
+                config: RexConfig::default(),
+                config_path: None,
+                effective_default_runner: None,
+                runners_health: Vec::new(),
+                couriers_health: Vec::new(),
+                persist_error: None,
+                mail_failures: Vec::new(),
+            })),
+        },
+    );
+    assert!(matches!(model.stage, Stage::Settings(_)));
+
+    // Periodic SettingsPoll emits StageRefresh; an error must only set last_error
+    // and never wipe the loaded Settings stage into Stage::Error.
+    let poll_fx = update(&mut model, Msg::SettingsPoll);
+    let refresh_tag = poll_fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Call { tag, .. } => Some(*tag),
+            _ => None,
+        })
+        .expect("SettingsPoll must emit a Call effect");
+    assert_eq!(refresh_tag, ReplyTag::StageRefresh(seq));
+    let _ = update(
+        &mut model,
+        Msg::Reply {
+            tag: refresh_tag,
+            result: Err(rex_wave_api::ApiError::Transport("transient blip".into())),
+        },
+    );
+    assert!(
+        matches!(model.stage, Stage::Settings(_)),
+        "StageRefresh failure must preserve loaded stage"
+    );
+    assert!(
+        model
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("transient blip"))
+    );
+
+    // Unrelated UserCommand errors while Settings is open must not clobber
+    // SettingsView.status_banner or consume pending_draft.
+    if let Stage::Settings(ref mut s) = model.stage {
+        s.status_banner = Some("Saved".into());
+        s.pending_draft = Some("keep-me".into());
+    }
+    let _ = update(
+        &mut model,
+        Msg::Reply {
+            tag: ReplyTag::UserCommand,
+            result: Err(rex_wave_api::ApiError::Internal(
+                "unrelated archive failure".into(),
+            )),
+        },
+    );
+    if let Stage::Settings(ref s) = model.stage {
+        assert_eq!(s.status_banner.as_deref(), Some("Saved"));
+        assert_eq!(s.pending_draft.as_deref(), Some("keep-me"));
+        assert_eq!(s.composer.as_str(), "");
+    } else {
+        panic!("expected Stage::Settings");
+    }
+    assert!(
+        model
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("unrelated archive failure"))
+    );
+}
+
+#[tokio::test]
+async fn scroll_bounds_hidden_sidebar_focus_and_watch_closed_invariants() {
+    use rex_wave_api::BbThreadId;
+    use rex_wave_api::read::{
+        AgentEvent, AgentEventKind, ContextCategory, ContextCategoryKind, ThreadContextUsage,
+        ThreadPageView,
+    };
+    use rex_wave_api::wave::{Activity, InteractionKind, PendingInteraction};
+    use rex_wave_tui::ComposerTarget;
+    use rex_wave_tui::demo::DemoClient;
+    use rex_wave_tui::input::{Action, Pane};
+    use rex_wave_tui::kitty::{CellPx, GraphicsMode, KittyCompositor};
+    use rex_wave_tui::stage::AgentInspector;
+
+    let client = DemoClient::new();
+    let WireReply::Sidebar(overview) = client
+        .call_wire(WireCommand::Sidebar(Default::default()))
+        .await
+        .unwrap()
+    else {
+        panic!("sidebar");
+    };
+    let mut model = Model::new(client.me().clone(), overview);
+
+    // 1. Sidebar and Inbox scroll_by clamp at content bounds on extreme wheel-down.
+    let _ = update(
+        &mut model,
+        Msg::Action(Action::Scroll {
+            pane: Pane::Sidebar,
+            lines: 5000,
+        }),
+    );
+    assert!(
+        model.sidebar.scroll < 100,
+        "sidebar scroll must clamp to row count, got {}",
+        model.sidebar.scroll
+    );
+    let inbox_seq = model.stage_req_seq;
+    let (init_res, _) =
+        rex_wave_tui::load_stage_target(&client, &model.sidebar_snapshot, &StageTarget::Inbox)
+            .await;
+    let _ = update(
+        &mut model,
+        Msg::Reply {
+            tag: ReplyTag::StageInitial(inbox_seq),
+            result: init_res.unwrap(),
+        },
+    );
+    let _ = update(
+        &mut model,
+        Msg::Action(Action::Scroll {
+            pane: Pane::Stage,
+            lines: 5000,
+        }),
+    );
+    if let Stage::Inbox(ref inbox) = model.stage {
+        assert_eq!(
+            inbox.scroll,
+            inbox.max_scroll(model.term_rows.saturating_sub(3)),
+            "inbox wheel scroll must clamp at max_scroll"
+        );
+    } else {
+        panic!("expected Stage::Inbox");
+    }
+
+    // 2. Retargeting from Composer while sidebar_hidden == true moves focus to Stage,
+    // never to the hidden Sidebar.
+    model.sidebar_hidden = true;
+    model.focus = Pane::Composer;
+    model.composer_target = Some(ComposerTarget::ConfigKey {
+        key: "mail.mirror_dir".into(),
+    });
+    let _ = update(&mut model, Msg::Action(Action::Activate(NodeKey::Kanban)));
+    assert_eq!(model.focus, Pane::Stage);
+    assert!(model.composer_target.is_none());
+
+    // 3. WatchClosed(Tree) with has_connection_watch preserves authoritative connection
+    // state and requests EnsureTreeWatch when Connected.
+    model.has_connection_watch = true;
+    model.connection = rex_wave_tui::ConnectionState::Connected;
+    let fx_connected = update(
+        &mut model,
+        Msg::WatchClosed {
+            watch: WatchSlot::Tree,
+            error: None,
+        },
+    );
+    assert_eq!(model.connection, rex_wave_tui::ConnectionState::Connected);
+    assert!(
+        fx_connected
+            .iter()
+            .any(|e| matches!(e, Effect::EnsureTreeWatch)),
+        "Tree watch drop while Connected must request EnsureTreeWatch"
+    );
+
+    model.connection = rex_wave_tui::ConnectionState::Reconnecting;
+    let fx_reconnecting = update(
+        &mut model,
+        Msg::WatchClosed {
+            watch: WatchSlot::Tree,
+            error: None,
+        },
+    );
+    assert_eq!(
+        model.connection,
+        rex_wave_tui::ConnectionState::Reconnecting,
+        "Tree watch drop while Reconnecting must not clobber state to Disconnected"
+    );
+    assert!(fx_reconnecting.is_empty());
+
+    // 4. KittyCompositor re-uploads context bar when category shares change with
+    // identical total used_tokens.
+    let mut comp = KittyCompositor::new(CellPx::default());
+    let usage_a = ThreadContextUsage {
+        used_tokens: 1000,
+        model_context_window: 2000,
+        estimated: false,
+        auto_compact_at_tokens: None,
+        cost_usd: None,
+        categories: vec![
+            ContextCategory {
+                id: "used".into(),
+                label: "Used".into(),
+                kind: ContextCategoryKind::Used,
+                tokens: 200,
+            },
+            ContextCategory {
+                id: "reserved".into(),
+                label: "Reserved".into(),
+                kind: ContextCategoryKind::Reserved,
+                tokens: 800,
+            },
+        ],
+    };
+    let usage_b = ThreadContextUsage {
+        categories: vec![
+            ContextCategory {
+                id: "used".into(),
+                label: "Used".into(),
+                kind: ContextCategoryKind::Used,
+                tokens: 700,
+            },
+            ContextCategory {
+                id: "reserved".into(),
+                label: "Reserved".into(),
+                kind: ContextCategoryKind::Reserved,
+                tokens: 300,
+            },
+        ],
+        ..usage_a.clone()
+    };
+    let first = comp.prepare_pre_draw(GraphicsMode::Hybrid, Some((24, &usage_a)));
+    assert!(String::from_utf8_lossy(&first).contains("a=T,U=1"));
+    let same = comp.prepare_pre_draw(GraphicsMode::Hybrid, Some((24, &usage_a)));
+    assert!(!String::from_utf8_lossy(&same).contains("a=T,U=1"));
+    let shifted = comp.prepare_pre_draw(GraphicsMode::Hybrid, Some((24, &usage_b)));
+    assert!(
+        String::from_utf8_lossy(&shifted).contains("a=T,U=1"),
+        "category breakdown shift with same total must re-upload context bar"
+    );
+
+    // 5. AgentInspector::push_event clears stale pending interaction on TurnStarted / TurnEnded.
+    let mut insp = AgentInspector::new(
+        WaveSlug::parse("w1").unwrap(),
+        RoleName::parse("author").unwrap(),
+        ThreadPageView {
+            thread: BbThreadId::parse("thr_1").unwrap(),
+            activity: Activity::Working,
+            pending: Some(PendingInteraction {
+                id: BbInteractionId::parse("int_1").unwrap(),
+                kind: InteractionKind::Permission,
+                summary: "Run tests?".into(),
+            }),
+            usage: None,
+            events: Vec::new(),
+            next: None,
+        },
+    );
+    insp.push_event(AgentEvent {
+        seq: BbSeq(1),
+        at: UnixMs(100),
+        kind: AgentEventKind::TurnStarted,
+    });
+    assert!(insp.page.pending.is_none());
+    insp.page.pending = Some(PendingInteraction {
+        id: BbInteractionId::parse("int_2").unwrap(),
+        kind: InteractionKind::Permission,
+        summary: "Run deploy?".into(),
+    });
+    insp.push_event(AgentEvent {
+        seq: BbSeq(2),
+        at: UnixMs(200),
+        kind: AgentEventKind::TurnEnded,
+    });
+    assert!(insp.page.pending.is_none());
 }

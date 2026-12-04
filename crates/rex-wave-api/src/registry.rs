@@ -130,7 +130,7 @@ macro_rules! commands {
         pub enum Routed { $( $family($fam_enum), )* }
 
         /// Flat wire request. `{"cmd": "<tool>", "args": {...}}`.
-        #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "cmd", content = "args")]
         pub enum WireCommand { $( $( #[serde(rename = $tool)] $cmd($cmd), )* )* }
 
@@ -287,6 +287,22 @@ fn scoped_room_idem(prefix: &str, key: &crate::id::IdemKey) -> crate::id::IdemKe
 }
 
 impl RoomCommand {
+    /// Target room reference for this command.
+    pub fn room(&self) -> &RoomRef {
+        match self {
+            RoomCommand::RoomEnsure(c) => &c.room,
+            RoomCommand::RoomPost(c) => &c.room,
+            RoomCommand::RoomJoin(c) => &c.room,
+            RoomCommand::RoomLeave(c) => &c.room,
+            RoomCommand::RoomLabel(c) => &c.room,
+            RoomCommand::TaskClaim(c) => &c.room,
+            RoomCommand::TaskHeartbeat(c) => &c.room,
+            RoomCommand::TaskTransition(c) => &c.room,
+            RoomCommand::TaskUpdate(c) => &c.room,
+            RoomCommand::RoomTasks(c) => &c.room,
+        }
+    }
+
     /// Journal-stored idempotency key for this room command, if any.
     pub fn effective_idem(&self) -> Option<crate::id::IdemKey> {
         match self {

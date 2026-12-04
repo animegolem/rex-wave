@@ -11,6 +11,7 @@ publish.workspace = true
 futures-util.workspace = true
 rex-wave-api.workspace = true
 rex-wave-fs.workspace = true
+rex-wave-host-common.workspace = true
 rex-wave-runtime.workspace = true
 rex-wave-transport.workspace = true
 rex-wave-waves.workspace = true

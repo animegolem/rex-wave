@@ -3,9 +3,7 @@
 //! `run_shadow_pass`). Zero write paths exist in this module.
 
 use crate::acks::{AckIndex, AcksParseReport, AliasMap, parse_acks_jsonl};
-use crate::frontmatter::{
-    FrontmatterDoc, RecipientCandidate, is_receipt_only_entry, parse_recipient_list,
-};
+use crate::frontmatter::ParsedLetterHeaders;
 use crate::presence::{
     IncarnationAffinity, PresenceState, select_binding_for_delivery, sender_delivery_notice,
 };
@@ -571,58 +569,6 @@ impl ScannedLetter {
     }
 }
 
-#[derive(Default)]
-struct ShadowFrontmatter {
-    from: Option<String>,
-    authors: Vec<RecipientCandidate>,
-    to: Vec<RecipientCandidate>,
-    cc: Vec<RecipientCandidate>,
-    subject: Option<String>,
-    id: Option<String>,
-    date_ms: Option<String>,
-    date: Option<String>,
-    ts: Option<String>,
-    in_reply_to: Option<String>,
-    receipt_only: bool,
-}
-
-fn parse_shadow_frontmatter(text: &str) -> ShadowFrontmatter {
-    let mut fm = ShadowFrontmatter::default();
-    let entries = FrontmatterDoc::parse_headers_lenient(text);
-    if entries.is_empty() {
-        return fm;
-    }
-
-    for entry in entries {
-        let key = entry.key.to_ascii_lowercase();
-        let val = entry.value;
-        if val.is_empty() {
-            continue;
-        }
-        match key.as_str() {
-            "from" | "author" => {
-                fm.authors.extend(parse_recipient_list(&val));
-                if fm.from.is_none() || key == "from" {
-                    fm.from = Some(val);
-                }
-            }
-            "to" => fm.to.extend(parse_recipient_list(&val)),
-            "cc" => fm.cc.extend(parse_recipient_list(&val)),
-            "subject" => fm.subject = Some(val),
-            "id" => fm.id = Some(val),
-            "date_ms" => fm.date_ms = Some(val),
-            "date" => fm.date = Some(val),
-            "ts" => fm.ts = Some(val),
-            "in_reply_to" => fm.in_reply_to = Some(val),
-            other if is_receipt_only_entry(other, &val) => {
-                fm.receipt_only = true;
-            }
-            _ => {}
-        }
-    }
-    fm
-}
-
 fn read_scanned_letter_raw(
     path: &Path,
     rel_path: &str,
@@ -640,7 +586,7 @@ fn read_scanned_letter_raw(
         .map(|d| UnixMs(d.as_millis() as u64));
 
     let text = String::from_utf8_lossy(&bytes);
-    let fm = parse_shadow_frontmatter(&text);
+    let fm = ParsedLetterHeaders::parse_lenient(&text);
     let parsed_time = extract_letter_timestamp_detailed(
         rel_path,
         fm.id.as_deref(),
@@ -1183,6 +1129,85 @@ impl RingDecision {
                 "reason": reason,
                 "time_basis": time_basis.as_str(),
             }),
+        }
+    }
+
+    fn watch_facts(&self) -> WatchLineFacts {
+        match self {
+            RingDecision::SkipAlreadyAcked { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipAlreadyAcked,
+            },
+            RingDecision::SkipReceiptOnly { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipReceiptOnly,
+            },
+            RingDecision::SkipDormantOrRetired {
+                seat,
+                status,
+                referent,
+                ..
+            } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipDormantOrRetired {
+                    status: format!("{status:?}").to_ascii_lowercase(),
+                },
+            },
+            RingDecision::SkipPreHorizonHistory { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipPreHorizonHistory,
+            },
+            RingDecision::SkipOperatorSurface { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipOperatorSurface,
+            },
+            RingDecision::SkipNonSeatTarget { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::SkipNonSeatTarget,
+            },
+            RingDecision::FlagMutatedAfterAck {
+                seat,
+                referent,
+                prior_ack_sha,
+                ..
+            } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::FlagMutatedAfterAck {
+                    prior_ack_sha: prior_ack_sha.clone(),
+                },
+            },
+            RingDecision::Ring { seat, referent, .. } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::Ring,
+            },
+            RingDecision::Defer {
+                seat,
+                referent,
+                reason,
+                ..
+            } => WatchLineFacts::Single {
+                key: (seat.clone(), referent.sha256().clone()),
+                state: WatchDecisionState::Defer {
+                    reason_kind: reason.kind(),
+                },
+            },
+            RingDecision::RingDigest {
+                seat, referents, ..
+            } => WatchLineFacts::Multi {
+                seat: seat.clone(),
+                shas: referents.iter().map(|r| r.sha256().clone()).collect(),
+                state: WatchDecisionState::Ring,
+            },
+            RingDecision::RaiseUnrung {
+                seat, referents, ..
+            } => WatchLineFacts::Multi {
+                seat: seat.clone(),
+                shas: referents.iter().map(|r| r.sha256().clone()).collect(),
+                state: WatchDecisionState::RaiseUnrung,
+            },
+            RingDecision::RefuseMissingReferent { seat, reason, .. } => WatchLineFacts::Refusal {
+                key: (seat.clone(), reason.clone()),
+            },
         }
     }
 }
@@ -1754,6 +1779,48 @@ pub struct ShadowWatchTracker {
     aliases: BTreeMap<String, String>,
 }
 
+pub(crate) enum ShadowJsonlLine<'a> {
+    Aliases(Vec<(String, String)>),
+    Decision(&'a serde_json::Map<String, serde_json::Value>),
+}
+
+/// Iterates non-empty lines of a shadow JSONL log, validating JSON objects and
+/// separating `{"meta":"aliases",...}` headers from decision records.
+pub(crate) fn for_each_shadow_jsonl_line<F>(jsonl: &str, mut f: F) -> Result<(), String>
+where
+    F: FnMut(usize, ShadowJsonlLine<'_>) -> Result<(), String>,
+{
+    for (idx, raw) in jsonl.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| format!("shadow line {line_no}: invalid JSON: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("shadow line {line_no}: expected JSON object"))?;
+        if obj.get("meta").and_then(|v| v.as_str()) == Some("aliases") {
+            let map = obj
+                .get("aliases")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| format!("shadow line {line_no}: missing `aliases` object"))?;
+            let mut entries = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let canon = v.as_str().ok_or_else(|| {
+                    format!("shadow line {line_no}: alias target for `{k}` must be a string")
+                })?;
+                entries.push((k.clone(), canon.to_owned()));
+            }
+            f(line_no, ShadowJsonlLine::Aliases(entries))?;
+        } else {
+            f(line_no, ShadowJsonlLine::Decision(obj))?;
+        }
+    }
+    Ok(())
+}
+
 impl ShadowWatchTracker {
     pub fn new() -> Self {
         Self::default()
@@ -1764,45 +1831,32 @@ impl ShadowWatchTracker {
     /// appending onto a log we cannot read would corrupt it further.
     pub fn from_existing_jsonl(existing: &str) -> Result<Self, String> {
         let mut tracker = Self::new();
-        for (idx, raw) in existing.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let val: serde_json::Value = serde_json::from_str(line)
-                .map_err(|e| format!("shadow line {line_no}: invalid JSON: {e}"))?;
-            let obj = val
-                .as_object()
-                .ok_or_else(|| format!("shadow line {line_no}: expected JSON object"))?;
-            if obj.get("meta").and_then(|v| v.as_str()) == Some("aliases") {
-                let map = obj
-                    .get("aliases")
-                    .and_then(|v| v.as_object())
-                    .ok_or_else(|| format!("shadow line {line_no}: missing `aliases` object"))?;
-                for (k, v) in map {
-                    let canon = v.as_str().ok_or_else(|| {
-                        format!("shadow line {line_no}: alias target for `{k}` must be a string")
-                    })?;
-                    tracker.aliases.insert(k.clone(), canon.to_owned());
-                }
-                continue;
-            }
-            match watch_line_facts(obj, line_no)? {
-                WatchLineFacts::Single { key, state } => {
-                    tracker.states.insert(key, state);
-                }
-                WatchLineFacts::Multi { seat, shas, state } => {
-                    for sha in shas {
-                        tracker.states.insert((seat.clone(), sha), state.clone());
+        for_each_shadow_jsonl_line(existing, |line_no, entry| {
+            match entry {
+                ShadowJsonlLine::Aliases(entries) => {
+                    for (k, canon) in entries {
+                        tracker.aliases.insert(k, canon);
                     }
                 }
-                WatchLineFacts::Refusal { key } => {
-                    tracker.refusals.insert(key);
+                ShadowJsonlLine::Decision(obj) => {
+                    match watch_line_facts(obj, line_no)? {
+                        WatchLineFacts::Single { key, state } => {
+                            tracker.states.insert(key, state);
+                        }
+                        WatchLineFacts::Multi { seat, shas, state } => {
+                            for sha in shas {
+                                tracker.states.insert((seat.clone(), sha), state.clone());
+                            }
+                        }
+                        WatchLineFacts::Refusal { key } => {
+                            tracker.refusals.insert(key);
+                        }
+                    }
+                    tracker.check_bound()?;
                 }
             }
-            tracker.check_bound()?;
-        }
+            Ok(())
+        })?;
         Ok(tracker)
     }
 
@@ -1858,21 +1912,19 @@ impl ShadowWatchTracker {
         }
 
         for decision in decisions {
-            let val = decision.to_json_value();
-            let obj = val.as_object().expect("decision JSON is an object");
-            match watch_line_facts(obj, 0)? {
+            match decision.watch_facts() {
                 WatchLineFacts::Single { key, state } => {
                     if self.states.get(&key) == Some(&state) {
                         continue;
                     }
                     self.states.insert(key, state);
-                    push(&mut delta, val);
+                    push(&mut delta, decision.to_json_value());
                 }
                 WatchLineFacts::Refusal { key } => {
                     if !self.refusals.insert(key) {
                         continue;
                     }
-                    push(&mut delta, val);
+                    push(&mut delta, decision.to_json_value());
                 }
                 WatchLineFacts::Multi { seat, state, .. } => {
                     let Some(filtered) = self.filter_multi(decision, &seat, &state) else {

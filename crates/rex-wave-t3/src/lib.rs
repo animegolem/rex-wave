@@ -1,7 +1,5 @@
-//! T3 Code 0.1.11 host bridge (`T3Bridge`, `T3Host`, `T3Feed`) and multi-host
-//! composition (`CompositeHost`, `CompositeFeed`).
+//! T3 Code 0.1.11 host bridge (`T3Bridge`, `T3Host`, `T3Feed`).
 
-pub mod composite;
 pub mod discovery;
 pub mod host;
 pub mod projects;
@@ -10,10 +8,6 @@ pub mod rpc;
 pub mod transport;
 pub mod worker_tokens;
 
-pub use composite::{
-    CompositeFeed, CompositeHost, RoutedProvider, RunnerTarget, ThreadIdResolver, route_provider,
-    route_thread,
-};
 pub use discovery::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_RECONNECT_MAX, DEFAULT_RECONNECT_MIN, DEFAULT_RPC_TIMEOUT,
     DEFAULT_TOKEN_LABEL, ORCHESTRATION_PROTOCOL_VERSION, ServerRuntimeInfo, T3AuthSource, T3Config,

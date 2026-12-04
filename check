@@ -106,6 +106,10 @@ unset \
 	REX_WAVE_CLAUDE_BIN \
 	REX_WAVE_CODEX_BIN \
 	REX_WAVE_OPERATOR \
+	REX_WAVE_MACHINE_ID \
+	REX_WAVE_RUNNER \
+	REX_WAVE_BB_URL \
+	REX_WAVE_WAKE_BELL \
 	REX_WAVE_T3_HOME \
 	REX_WAVE_T3_URL \
 	REX_WAVE_T3_TOKEN \
@@ -308,7 +312,7 @@ urandom_re = re.compile(r"/dev/urandom")
 operator_pat_re = re.compile(r"Principal::Operator\s*\{\s*\.\.\s*\}")
 matches_open_re = re.compile(r"\bmatches!\s*\(")
 calendar_re = re.compile(r"\b(719_468|146_097)\b")
-http_guard_fn_re = re.compile(r"\bfn\s+(is_loopback_host|strip_bearer)\b")
+http_guard_fn_re = re.compile(r"\bfn\s+(is_loopback_host|strip_bearer|constant_time_eq)\b")
 select_open_re = re.compile(r"\bselect!\s*\{")
 select_read_re = re.compile(r"\b(read_frame|read_message|read_exact)\s*\(")
 for_test_re = re.compile(r"\bDecideCtx::for_test\s*\(")
@@ -1104,6 +1108,7 @@ passed_re = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ign
 
 def run_test_bin(idx, label, exe, manifest_dir):
     env = make_isolated_env(idx, manifest_dir)
+    env.setdefault("RUST_TEST_THREADS", str(max(2, (os.cpu_count() or 4) // 2)))
     t0 = time.monotonic()
     proc = subprocess.run(
         [exe],

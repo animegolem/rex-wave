@@ -167,18 +167,10 @@ impl WorkerPhase {
                     thread: obs_thread,
                     ..
                 },
-            ) if obs_thread.as_ref().is_none_or(|t| t == thread) => {
-                let next_activity = match (cur_activity, activity) {
-                    (Activity::Refused { reason }, Activity::Errored { .. }) => Activity::Refused {
-                        reason: reason.clone(),
-                    },
-                    (_, act) => act.clone(),
-                };
-                WorkerPhase::Live {
-                    thread: thread.clone(),
-                    activity: next_activity,
-                }
-            }
+            ) if obs_thread.as_ref().is_none_or(|t| t == thread) => WorkerPhase::Live {
+                thread: thread.clone(),
+                activity: cur_activity.merge_precedence(activity.clone()),
+            },
             (
                 WorkerPhase::Live {
                     thread: live_thread,
@@ -187,17 +179,9 @@ impl WorkerPhase {
                 Observation::TurnsSuppressed { thread, keys, .. },
             ) if live_thread == thread => {
                 if let Some(outcome) = failure_activity_from_suppression_keys(keys) {
-                    let next_activity = match (cur_activity, outcome) {
-                        (Activity::Refused { reason }, Activity::Errored { .. }) => {
-                            Activity::Refused {
-                                reason: reason.clone(),
-                            }
-                        }
-                        (_, act) => act,
-                    };
                     WorkerPhase::Live {
                         thread: live_thread.clone(),
-                        activity: next_activity,
+                        activity: cur_activity.merge_precedence(outcome),
                     }
                 } else {
                     self.clone()
@@ -206,14 +190,14 @@ impl WorkerPhase {
             (
                 WorkerPhase::Retiring {
                     thread: live_thread,
-                    errored,
                     refused,
+                    ..
                 },
                 Observation::TurnsSuppressed { thread, keys, .. },
             ) if live_thread == thread => match failure_activity_from_suppression_keys(keys) {
                 Some(Activity::Refused { reason }) => WorkerPhase::Retiring {
                     thread: live_thread.clone(),
-                    errored: errored.clone(),
+                    errored: None,
                     refused: Some(reason),
                 },
                 Some(Activity::Errored { error }) if refused.is_none() => WorkerPhase::Retiring {
@@ -363,30 +347,296 @@ impl Activity {
             _ => None,
         }
     }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Activity::Refused { .. })
+    }
+
+    pub fn is_errored(&self) -> bool {
+        matches!(self, Activity::Errored { .. })
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Activity::Refused { .. } | Activity::Errored { .. })
+    }
+
+    /// True when `self` is a safety refusal and `incoming` is a generic error
+    /// that must not downgrade it.
+    pub fn blocks_downgrade_by(&self, incoming: &Activity) -> bool {
+        self.is_refused() && incoming.is_errored()
+    }
+
+    /// Merges `incoming` over `self`, preserving a safety refusal over a generic error.
+    pub fn merge_precedence(&self, incoming: Activity) -> Activity {
+        if self.blocks_downgrade_by(&incoming) {
+            self.clone()
+        } else {
+            incoming
+        }
+    }
+}
+
+/// A durable turn-suppression or terminal-failure marker recorded by a host
+/// bridge (`rex-wave-bb`, `rex-wave-t3`) on `WaveEvent::WorkerObserved`.
+///
+/// Semantic variants (`Refused`, `Errored`, `FailureTicket`) are interpreted
+/// directly by [`WorkerPhase`], [`UnsettledFailure`], and `Waves` without parsing
+/// host-specific string prefixes; host-private deduplication/anchor tokens travel
+/// in [`SuppressionKey::Host`].
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SuppressionKey {
+    /// Safety/policy refusal recorded on a suppressed turn (`tag` disambiguates distinct turns).
+    Refused { tag: String, reason: String },
+    /// Terminal error recorded on a suppressed turn (`tag` disambiguates distinct turns).
+    Errored { tag: String, error: String },
+    /// Open failure ticket recorded before/without full failure text (blocks clean completion).
+    FailureTicket { key: String },
+    /// Host-private opaque suppression/deduplication marker (e.g. turn seq, run id, resolved ticket).
+    Host { key: String },
+}
+
+impl SuppressionKey {
+    pub fn refused(tag: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Refused {
+            tag: tag.into(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn errored(tag: impl Into<String>, error: impl Into<String>) -> Self {
+        Self::Errored {
+            tag: tag.into(),
+            error: error.into(),
+        }
+    }
+
+    pub fn failure_ticket(key: impl Into<String>) -> Self {
+        Self::FailureTicket { key: key.into() }
+    }
+
+    pub fn host(key: impl Into<String>) -> Self {
+        Self::Host { key: key.into() }
+    }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self, Self::Refused { .. })
+    }
+
+    pub fn is_failure_marker(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { .. } | Self::Errored { .. } | Self::FailureTicket { .. }
+        )
+    }
+
+    pub fn failure_activity(&self) -> Option<Activity> {
+        match self {
+            Self::Refused { reason, .. } => Some(Activity::Refused {
+                reason: reason.clone(),
+            }),
+            Self::Errored { error, .. } => Some(Activity::Errored {
+                error: error.clone(),
+            }),
+            Self::FailureTicket { .. } | Self::Host { .. } => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Refused { tag, .. } | Self::Errored { tag, .. } => tag.trim().is_empty(),
+            Self::FailureTicket { key } | Self::Host { key } => key.trim().is_empty(),
+        }
+    }
+
+    pub fn normalized(&self) -> Option<Self> {
+        match self {
+            Self::Refused { tag, reason } => {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    None
+                } else {
+                    Some(Self::Refused {
+                        tag: tag.to_owned(),
+                        reason: reason.trim().to_owned(),
+                    })
+                }
+            }
+            Self::Errored { tag, error } => {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    None
+                } else {
+                    Some(Self::Errored {
+                        tag: tag.to_owned(),
+                        error: error.trim().to_owned(),
+                    })
+                }
+            }
+            Self::FailureTicket { key } => {
+                let key = key.trim();
+                (!key.is_empty()).then(|| Self::FailureTicket {
+                    key: key.to_owned(),
+                })
+            }
+            Self::Host { key } => {
+                let key = key.trim();
+                (!key.is_empty()).then(|| Self::Host {
+                    key: key.to_owned(),
+                })
+            }
+        }
+    }
 }
 
 /// Extracts the highest-precedence terminal failure or refusal [`Activity`]
-/// encoded in `Observation::TurnsSuppressed` / `suppress_keys` (`fp:<tag>:<reason>`
-/// or `fe:<tag>:<error>`), preserving safety refusals over generic errors.
-pub fn failure_activity_from_suppression_keys(keys: &[String]) -> Option<Activity> {
+/// encoded in `Observation::TurnsSuppressed` / `suppress_keys`, preserving
+/// safety refusals over generic errors.
+pub fn failure_activity_from_suppression_keys(keys: &[SuppressionKey]) -> Option<Activity> {
     let mut out: Option<Activity> = None;
     for key in keys {
-        if let Some(rest) = key.strip_prefix("fp:")
-            && let Some((_, reason)) = rest.split_once(':')
-        {
-            out = Some(Activity::Refused {
-                reason: reason.to_owned(),
-            });
-        } else if let Some(rest) = key.strip_prefix("fe:")
-            && let Some((_, error)) = rest.split_once(':')
-            && !matches!(out, Some(Activity::Refused { .. }))
-        {
-            out = Some(Activity::Errored {
-                error: error.to_owned(),
-            });
+        match key {
+            SuppressionKey::Refused { reason, .. } => {
+                out = Some(Activity::Refused {
+                    reason: reason.clone(),
+                });
+            }
+            SuppressionKey::Errored { error, .. }
+                if !matches!(out, Some(Activity::Refused { .. })) =>
+            {
+                out = Some(Activity::Errored {
+                    error: error.clone(),
+                });
+            }
+            SuppressionKey::Errored { .. }
+            | SuppressionKey::FailureTicket { .. }
+            | SuppressionKey::Host { .. } => {}
         }
     }
     out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadFailure {
+    activity: Activity,
+    failure_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThreadBinding {
+    Unbound {
+        pre_spawn_seq: BTreeMap<BbThreadId, u64>,
+    },
+    Bound {
+        thread: BbThreadId,
+        last_activity_seq: u64,
+        last_idle_seq: u64,
+    },
+}
+
+impl ThreadBinding {
+    fn unbound() -> Self {
+        Self::Unbound {
+            pre_spawn_seq: BTreeMap::new(),
+        }
+    }
+
+    fn active_thread(&self) -> Option<&BbThreadId> {
+        match self {
+            Self::Unbound { .. } => None,
+            Self::Bound { thread, .. } => Some(thread),
+        }
+    }
+
+    fn last_activity_seq(&self) -> u64 {
+        match self {
+            Self::Unbound { .. } => 0,
+            Self::Bound {
+                last_activity_seq, ..
+            } => *last_activity_seq,
+        }
+    }
+
+    fn last_idle_seq(&self) -> u64 {
+        match self {
+            Self::Unbound { .. } => 0,
+            Self::Bound { last_idle_seq, .. } => *last_idle_seq,
+        }
+    }
+
+    fn bind_from_pre_spawn(&mut self, thread: BbThreadId, reset_idle: bool) {
+        let seeded_seq = match self {
+            Self::Unbound { pre_spawn_seq } => pre_spawn_seq.get(&thread).copied().unwrap_or(0),
+            Self::Bound { .. } => 0,
+        };
+        let last_idle_seq = if reset_idle { 0 } else { self.last_idle_seq() };
+        *self = Self::Bound {
+            thread,
+            last_activity_seq: seeded_seq,
+            last_idle_seq,
+        };
+    }
+
+    fn ensure_bound(&mut self, thread: &BbThreadId) {
+        match self {
+            Self::Unbound { .. } => {
+                *self = Self::Bound {
+                    thread: thread.clone(),
+                    last_activity_seq: 0,
+                    last_idle_seq: 0,
+                };
+            }
+            Self::Bound { thread: cur, .. } => {
+                if cur != thread {
+                    *cur = thread.clone();
+                }
+            }
+        }
+    }
+
+    fn record_pre_spawn_seq(&mut self, thread: &BbThreadId, seq: u64) {
+        if let Self::Unbound { pre_spawn_seq } = self {
+            let slot = pre_spawn_seq.entry(thread.clone()).or_insert(0);
+            *slot = (*slot).max(seq);
+        }
+    }
+
+    fn advance_activity_seq(&mut self, seq: u64) {
+        if let Self::Bound {
+            last_activity_seq, ..
+        } = self
+        {
+            *last_activity_seq = (*last_activity_seq).max(seq);
+        }
+    }
+
+    fn advance_idle_seq(&mut self, seq: u64) {
+        if let Self::Bound { last_idle_seq, .. } = self {
+            *last_idle_seq = (*last_idle_seq).max(seq);
+        }
+    }
+}
+
+/// Merges a recorded terminal failure (`Refused` or `Errored`) into a retiring/retired
+/// phase's `(errored, refused)` pair while maintaining mutual exclusion (`Refused` always
+/// supersedes `Errored`).
+fn apply_recorded_failure(
+    recorded: Option<&Activity>,
+    errored: &mut Option<String>,
+    refused: &mut Option<String>,
+) {
+    match recorded {
+        Some(Activity::Refused { reason }) if refused.is_none() => {
+            *refused = Some(reason.clone());
+            *errored = None;
+        }
+        Some(Activity::Errored { error }) if refused.is_none() && errored.is_none() => {
+            *errored = Some(error.clone());
+        }
+        _ => {}
+    }
 }
 
 /// Shared per-worker unsettled terminal failure/refusal tracker used by both
@@ -396,12 +646,8 @@ pub fn failure_activity_from_suppression_keys(keys: &[String]) -> Option<Activit
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsettledFailure {
     attempt: u32,
-    active_thread: Option<BbThreadId>,
-    failures_by_thread: BTreeMap<BbThreadId, Activity>,
-    failure_seq_by_thread: BTreeMap<BbThreadId, u64>,
-    seq_by_thread: BTreeMap<BbThreadId, u64>,
-    last_activity_seq: u64,
-    last_idle_seq: u64,
+    binding: ThreadBinding,
+    failures: BTreeMap<BbThreadId, ThreadFailure>,
 }
 
 impl Default for UnsettledFailure {
@@ -414,12 +660,8 @@ impl UnsettledFailure {
     pub fn for_attempt(attempt: u32) -> Self {
         Self {
             attempt: attempt.max(1),
-            active_thread: None,
-            failures_by_thread: BTreeMap::new(),
-            failure_seq_by_thread: BTreeMap::new(),
-            seq_by_thread: BTreeMap::new(),
-            last_activity_seq: 0,
-            last_idle_seq: 0,
+            binding: ThreadBinding::unbound(),
+            failures: BTreeMap::new(),
         }
     }
 
@@ -428,13 +670,14 @@ impl UnsettledFailure {
     }
 
     pub fn activity(&self) -> Option<&Activity> {
-        self.active_thread
-            .as_ref()
-            .and_then(|t| self.failures_by_thread.get(t))
+        self.binding
+            .active_thread()
+            .and_then(|t| self.failures.get(t))
+            .map(|f| &f.activity)
     }
 
     pub fn activity_for(&self, thread: &BbThreadId) -> Option<&Activity> {
-        self.failures_by_thread.get(thread)
+        self.failures.get(thread).map(|f| &f.activity)
     }
 
     /// Returns any unresolved failure/refusal blocking ordinary `WaveFinish(Completed)`
@@ -445,11 +688,11 @@ impl UnsettledFailure {
         match phase {
             WorkerPhase::Requested { .. } | WorkerPhase::Retired { thread: None, .. } => {
                 let mut first_err: Option<&Activity> = None;
-                for act in self.failures_by_thread.values() {
-                    match act {
-                        Activity::Refused { .. } => return Some(act),
+                for entry in self.failures.values() {
+                    match &entry.activity {
+                        Activity::Refused { .. } => return Some(&entry.activity),
                         Activity::Errored { .. } if first_err.is_none() => {
-                            first_err = Some(act);
+                            first_err = Some(&entry.activity);
                         }
                         _ => {}
                     }
@@ -461,80 +704,81 @@ impl UnsettledFailure {
             | WorkerPhase::Retired {
                 thread: Some(thread),
                 ..
-            } => self.failures_by_thread.get(thread),
+            } => self.activity_for(thread),
             WorkerPhase::Failed { .. } => None,
+        }
+    }
+
+    fn record_failure(
+        &mut self,
+        thread: &BbThreadId,
+        activity: Activity,
+        clean_seq: Option<u64>,
+        stale: bool,
+    ) {
+        let cur = self.failures.get(thread);
+        let should_write = match (&activity, cur.map(|e| &e.activity)) {
+            (Activity::Refused { .. }, Some(Activity::Refused { .. })) => !stale,
+            (Activity::Refused { .. }, _) => true,
+            (Activity::Errored { .. }, Some(Activity::Refused { .. })) => false,
+            (Activity::Errored { .. }, Some(Activity::Errored { .. })) => !stale,
+            (Activity::Errored { .. }, _) => true,
+            _ => return,
+        };
+        if should_write {
+            let prev_seq = cur.map_or(0, |e| e.failure_seq);
+            let failure_seq = clean_seq.map_or(prev_seq, |s| prev_seq.max(s));
+            self.failures.insert(
+                thread.clone(),
+                ThreadFailure {
+                    activity,
+                    failure_seq,
+                },
+            );
         }
     }
 
     fn fold_keys_for_thread(
         &mut self,
         thread: &BbThreadId,
-        keys: &[String],
+        keys: &[SuppressionKey],
         clean_seq: Option<u64>,
     ) {
-        let prev_fseq = self.failure_seq_by_thread.get(thread).copied().unwrap_or(0);
+        let prev_fseq = self.failures.get(thread).map_or(0, |e| e.failure_seq);
         let stale_outcome_seq = clean_seq.is_some_and(|s| s <= prev_fseq);
         for key in keys {
-            if let Some(rest) = key.strip_prefix("fp:")
-                && let Some((_, reason)) = rest.split_once(':')
-            {
-                let existing_refused = matches!(
-                    self.failures_by_thread.get(thread),
-                    Some(Activity::Refused { .. })
-                );
-                if !(existing_refused && stale_outcome_seq) {
-                    self.failures_by_thread.insert(
-                        thread.clone(),
+            match key {
+                SuppressionKey::Refused { reason, .. } => {
+                    self.record_failure(
+                        thread,
                         Activity::Refused {
-                            reason: reason.to_owned(),
+                            reason: reason.clone(),
                         },
+                        clean_seq,
+                        stale_outcome_seq,
                     );
-                    if let Some(s) = clean_seq {
-                        let slot = self
-                            .failure_seq_by_thread
-                            .entry(thread.clone())
-                            .or_insert(0);
-                        *slot = (*slot).max(s);
-                    }
                 }
-            } else if let Some(rest) = key.strip_prefix("fe:")
-                && let Some((_, error)) = rest.split_once(':')
-            {
-                let cur = self.failures_by_thread.get(thread);
-                let blocked_by_refusal = matches!(cur, Some(Activity::Refused { .. }));
-                let blocked_by_newer_err =
-                    matches!(cur, Some(Activity::Errored { .. })) && stale_outcome_seq;
-                if !blocked_by_refusal && !blocked_by_newer_err {
-                    self.failures_by_thread.insert(
-                        thread.clone(),
+                SuppressionKey::Errored { error, .. } => {
+                    self.record_failure(
+                        thread,
                         Activity::Errored {
-                            error: error.to_owned(),
+                            error: error.clone(),
                         },
+                        clean_seq,
+                        stale_outcome_seq,
                     );
-                    if let Some(s) = clean_seq {
-                        let slot = self
-                            .failure_seq_by_thread
-                            .entry(thread.clone())
-                            .or_insert(0);
-                        *slot = (*slot).max(s);
-                    }
                 }
-            } else if (key.starts_with("ft:") || key.starts_with("fail_ticket:"))
-                && !self.failures_by_thread.contains_key(thread)
-            {
-                self.failures_by_thread.insert(
-                    thread.clone(),
-                    Activity::Errored {
-                        error: "turn failed".into(),
-                    },
-                );
-                if let Some(s) = clean_seq {
-                    let slot = self
-                        .failure_seq_by_thread
-                        .entry(thread.clone())
-                        .or_insert(0);
-                    *slot = (*slot).max(s);
+                SuppressionKey::FailureTicket { .. } if !self.failures.contains_key(thread) => {
+                    self.record_failure(
+                        thread,
+                        Activity::Errored {
+                            error: "turn failed".into(),
+                        },
+                        clean_seq,
+                        false,
+                    );
                 }
+                SuppressionKey::FailureTicket { .. } | SuppressionKey::Host { .. } => {}
             }
         }
     }
@@ -544,13 +788,9 @@ impl UnsettledFailure {
             Observation::Spawned { attempt, thread } => {
                 if matches!(phase, WorkerPhase::Requested { attempt: a } if a == attempt) {
                     self.attempt = *attempt;
-                    self.active_thread = Some(thread.clone());
-                    self.last_activity_seq = self.seq_by_thread.get(thread).copied().unwrap_or(0);
-                    self.last_idle_seq = 0;
-                    self.seq_by_thread.clear();
+                    self.binding.bind_from_pre_spawn(thread.clone(), true);
                     let init_activity = self
-                        .failures_by_thread
-                        .get(thread)
+                        .activity_for(thread)
                         .cloned()
                         .unwrap_or(Activity::Working);
                     return WorkerPhase::Live {
@@ -564,24 +804,10 @@ impl UnsettledFailure {
                 } = phase
                     && *attempt == self.attempt
                 {
-                    self.active_thread = Some(thread.clone());
-                    self.last_activity_seq = self.seq_by_thread.get(thread).copied().unwrap_or(0);
-                    self.last_idle_seq = 0;
-                    self.seq_by_thread.clear();
+                    self.binding.bind_from_pre_spawn(thread.clone(), true);
                     let mut eff_err = errored.clone();
                     let mut eff_ref = refused.clone();
-                    match self.failures_by_thread.get(thread) {
-                        Some(Activity::Refused { reason }) if eff_ref.is_none() => {
-                            eff_ref = Some(reason.clone());
-                            eff_err = None;
-                        }
-                        Some(Activity::Errored { error })
-                            if eff_ref.is_none() && eff_err.is_none() =>
-                        {
-                            eff_err = Some(error.clone());
-                        }
-                        _ => {}
-                    }
+                    apply_recorded_failure(self.activity_for(thread), &mut eff_err, &mut eff_ref);
                     return WorkerPhase::Retiring {
                         thread: thread.clone(),
                         errored: eff_err,
@@ -591,12 +817,8 @@ impl UnsettledFailure {
             }
             Observation::SpawnFailed { attempt, .. } => {
                 if matches!(phase, WorkerPhase::Requested { attempt: a } if a == attempt) {
-                    self.active_thread = None;
-                    self.failures_by_thread.clear();
-                    self.failure_seq_by_thread.clear();
-                    self.seq_by_thread.clear();
-                    self.last_activity_seq = 0;
-                    self.last_idle_seq = 0;
+                    self.binding = ThreadBinding::unbound();
+                    self.failures.clear();
                 }
             }
             Observation::TurnsSuppressed {
@@ -621,23 +843,24 @@ impl UnsettledFailure {
                         WorkerPhase::Requested { .. } | WorkerPhase::Retired { thread: None, .. }
                     );
                     if !unbound_phase {
-                        self.active_thread = Some(thread.clone());
+                        self.binding.ensure_bound(thread);
                     }
                     let clean_seq = host_seq.filter(|&s| s > 0);
-                    if !unbound_phase && clean_seq.is_some_and(|s| s <= self.last_idle_seq) {
+                    if !unbound_phase
+                        && clean_seq.is_some_and(|s| s <= self.binding.last_idle_seq())
+                    {
                         return phase.clone();
                     }
                     let stale_for_live = matches!(phase, WorkerPhase::Live { .. })
-                        && clean_seq.is_some_and(|s| s <= self.last_activity_seq);
+                        && clean_seq.is_some_and(|s| s <= self.binding.last_activity_seq());
                     self.fold_keys_for_thread(thread, keys, clean_seq);
                     if failure_activity_from_suppression_keys(keys).is_some()
                         && let Some(s) = clean_seq
                     {
                         if unbound_phase {
-                            let slot = self.seq_by_thread.entry(thread.clone()).or_insert(0);
-                            *slot = (*slot).max(s);
+                            self.binding.record_pre_spawn_seq(thread, s);
                         } else if matches!(phase, WorkerPhase::Live { .. }) && !stale_for_live {
-                            self.last_activity_seq = self.last_activity_seq.max(s);
+                            self.binding.advance_activity_seq(s);
                         }
                     }
                     if stale_for_live {
@@ -660,48 +883,23 @@ impl UnsettledFailure {
                         return phase.clone();
                     }
                     let clean_seq = host_seq.filter(|&s| s > 0);
-                    if clean_seq.is_some_and(|s| s <= self.last_activity_seq) {
+                    if clean_seq.is_some_and(|s| s <= self.binding.last_activity_seq()) {
                         return phase.clone();
                     }
+                    self.binding.ensure_bound(live_th);
                     if let Some(s) = clean_seq {
-                        self.last_activity_seq = s;
+                        self.binding.advance_activity_seq(s);
                         if matches!(activity, Activity::Idle) {
-                            self.last_idle_seq = self.last_idle_seq.max(s);
+                            self.binding.advance_idle_seq(s);
                         }
                     }
-                    self.active_thread = Some(live_th.clone());
                     self.fold_keys_for_thread(live_th, suppress_keys, clean_seq);
                     match activity {
                         Activity::Idle => {
-                            self.failures_by_thread.remove(live_th);
-                            self.failure_seq_by_thread.remove(live_th);
+                            self.failures.remove(live_th);
                         }
-                        Activity::Refused { .. } => {
-                            self.failures_by_thread
-                                .insert(live_th.clone(), activity.clone());
-                            if let Some(s) = clean_seq {
-                                let slot = self
-                                    .failure_seq_by_thread
-                                    .entry(live_th.clone())
-                                    .or_insert(0);
-                                *slot = (*slot).max(s);
-                            }
-                        }
-                        Activity::Errored { .. } => {
-                            if !matches!(
-                                self.failures_by_thread.get(live_th),
-                                Some(Activity::Refused { .. })
-                            ) {
-                                self.failures_by_thread
-                                    .insert(live_th.clone(), activity.clone());
-                                if let Some(s) = clean_seq {
-                                    let slot = self
-                                        .failure_seq_by_thread
-                                        .entry(live_th.clone())
-                                        .or_insert(0);
-                                    *slot = (*slot).max(s);
-                                }
-                            }
+                        Activity::Refused { .. } | Activity::Errored { .. } => {
+                            self.record_failure(live_th, activity.clone(), clean_seq, false);
                         }
                         Activity::Working | Activity::Parked { .. } | Activity::Blocked { .. } => {}
                     }
@@ -723,23 +921,10 @@ impl UnsettledFailure {
                     if obs_attempt != &Some(self.attempt) {
                         return phase.clone();
                     }
-                    self.active_thread = Some(obs_th.clone());
-                    self.last_activity_seq = self.seq_by_thread.get(obs_th).copied().unwrap_or(0);
-                    self.seq_by_thread.clear();
+                    self.binding.bind_from_pre_spawn(obs_th.clone(), false);
                     let mut eff_err = errored.clone();
                     let mut eff_ref = refused.clone();
-                    match self.failures_by_thread.get(obs_th) {
-                        Some(Activity::Refused { reason }) if eff_ref.is_none() => {
-                            eff_ref = Some(reason.clone());
-                            eff_err = None;
-                        }
-                        Some(Activity::Errored { error })
-                            if eff_ref.is_none() && eff_err.is_none() =>
-                        {
-                            eff_err = Some(error.clone());
-                        }
-                        _ => {}
-                    }
+                    apply_recorded_failure(self.activity_for(obs_th), &mut eff_err, &mut eff_ref);
                     return WorkerPhase::Retired {
                         thread: Some(obs_th.clone()),
                         errored: eff_err,
@@ -757,7 +942,7 @@ impl UnsettledFailure {
             ref thread,
             activity: Activity::Errored { .. },
         } = next
-            && let Some(Activity::Refused { reason }) = self.failures_by_thread.get(thread)
+            && let Some(Activity::Refused { reason }) = self.activity_for(thread)
         {
             next = WorkerPhase::Live {
                 thread: thread.clone(),
@@ -776,22 +961,13 @@ impl UnsettledFailure {
             } = next
         {
             if let Some(t) = obs_thread.as_ref().or(ret_thread.as_ref()) {
-                self.active_thread = Some(t.clone());
+                self.binding.ensure_bound(t);
             }
             let recorded = match obs_thread.as_ref().or(ret_thread.as_ref()) {
-                Some(t) => self.failures_by_thread.get(t),
+                Some(t) => self.activity_for(t),
                 None => self.activity(),
             };
-            match recorded {
-                Some(Activity::Refused { reason }) if refused.is_none() => {
-                    *refused = Some(reason.clone());
-                    *errored = None;
-                }
-                Some(Activity::Errored { error }) if refused.is_none() && errored.is_none() => {
-                    *errored = Some(error.clone());
-                }
-                _ => {}
-            }
+            apply_recorded_failure(recorded, errored, refused);
         }
         next
     }
@@ -804,20 +980,8 @@ impl UnsettledFailure {
             ref mut refused,
         } = next
         {
-            let recorded = self
-                .failures_by_thread
-                .get(thread)
-                .or_else(|| self.activity());
-            match recorded {
-                Some(Activity::Refused { reason }) if refused.is_none() => {
-                    *refused = Some(reason.clone());
-                    *errored = None;
-                }
-                Some(Activity::Errored { error }) if refused.is_none() && errored.is_none() => {
-                    *errored = Some(error.clone());
-                }
-                _ => {}
-            }
+            let recorded = self.activity_for(thread).or_else(|| self.activity());
+            apply_recorded_failure(recorded, errored, refused);
         }
         next
     }
@@ -1011,7 +1175,7 @@ pub enum Observation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settled_seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     },
     RuntimeMeta {
         #[serde(default)]
@@ -1028,7 +1192,7 @@ pub enum Observation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_seq: Option<u64>,
         #[serde(default)]
-        keys: Vec<String>,
+        keys: Vec<SuppressionKey>,
     },
     Archived {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,7 +1231,7 @@ impl Observation {
         activity: Activity,
         thread: BbThreadId,
         settled_seq: Option<u64>,
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     ) -> Self {
         Self::activity_with_seq_and_bounds(activity, thread, None, settled_seq, suppress_keys)
     }
@@ -1077,7 +1241,7 @@ impl Observation {
         thread: BbThreadId,
         host_seq: Option<u64>,
         settled_seq: Option<u64>,
-        suppress_keys: Vec<String>,
+        suppress_keys: Vec<SuppressionKey>,
     ) -> Self {
         Observation::Activity {
             activity,
@@ -1102,14 +1266,14 @@ impl Observation {
         }
     }
 
-    pub fn turns_suppressed(thread: BbThreadId, keys: Vec<String>) -> Self {
+    pub fn turns_suppressed(thread: BbThreadId, keys: Vec<SuppressionKey>) -> Self {
         Self::turns_suppressed_with_seq(thread, None, keys)
     }
 
     pub fn turns_suppressed_with_seq(
         thread: BbThreadId,
         host_seq: Option<u64>,
-        keys: Vec<String>,
+        keys: Vec<SuppressionKey>,
     ) -> Self {
         Observation::TurnsSuppressed {
             thread,
@@ -1181,7 +1345,7 @@ fn detect_json_omissions(agent_val: Option<&serde_json::Value>) -> (bool, bool) 
     )
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WaveStart {
     pub spec: WaveSpec,
     #[serde(default)]
@@ -1242,7 +1406,7 @@ impl<'de> Deserialize<'de> for WaveStart {
     }
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WaveAddWorker {
     pub wave: WaveSlug,
     pub worker: WorkerSpec,
@@ -1285,7 +1449,7 @@ impl<'de> Deserialize<'de> for WaveAddWorker {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveRetireWorker {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1293,7 +1457,7 @@ pub struct WaveRetireWorker {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveTell {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1301,7 +1465,7 @@ pub struct WaveTell {
     pub mode: SteerDeliveryMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveResolve {
     pub wave: WaveSlug,
     pub role: RoleName,
@@ -1309,7 +1473,7 @@ pub struct WaveResolve {
     pub resolution: InteractionResolution,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveFinish {
     pub wave: WaveSlug,
     pub outcome: WaveOutcome,
@@ -1318,14 +1482,14 @@ pub struct WaveFinish {
     pub allow_incomplete: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveObserve {
     pub wave: WaveSlug,
     pub role: RoleName,
     pub observation: Observation,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaveView {
     pub wave: WaveSlug,
 }
@@ -1478,4 +1642,32 @@ pub enum WaveEvent {
     Finished {
         outcome: WaveOutcome,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retiring_refusal_clears_prior_error_for_mutual_exclusion() {
+        let thread = BbThreadId::parse("th-retire-1").unwrap();
+        let retiring_err = WorkerPhase::Retiring {
+            thread: thread.clone(),
+            errored: Some("network timeout".into()),
+            refused: None,
+        };
+        let obs = Observation::turns_suppressed(
+            thread.clone(),
+            vec![SuppressionKey::refused("t1", "safety_policy")],
+        );
+        let next = retiring_err.observe(&obs);
+        assert_eq!(
+            next,
+            WorkerPhase::Retiring {
+                thread,
+                errored: None,
+                refused: Some("safety_policy".into()),
+            }
+        );
+    }
 }

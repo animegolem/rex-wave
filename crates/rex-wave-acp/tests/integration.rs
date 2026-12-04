@@ -371,10 +371,10 @@ fn init_temp_git_repo(dir: &Path) -> PathBuf {
 }
 
 fn build_test_stack(
-    dir: &Path,
+    _dir: &Path,
     acp_cfg: AcpConfig,
 ) -> (Arc<Router>, Arc<AcpBridge>, tokio::task::JoinHandle<()>) {
-    let journal = Journal::open(&dir.join("journal.sqlite3")).unwrap();
+    let journal = Journal::in_memory().unwrap();
     let hub = Hub::new(1024);
     let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
     let bridge = AcpBridge::new(acp_cfg);
@@ -448,7 +448,7 @@ where
             Instant::now() < deadline,
             "timed out waiting for worker phase; last={phase:?}"
         );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -485,7 +485,7 @@ async fn acp_full_lifecycle_streaming_permission_refusal_and_pgroup_reap() {
         .with_state_dir(state_dir.clone())
         .with_socket_path(sock_path.clone())
         .with_rex_wave_bin(PathBuf::from("/usr/local/bin/rex-wave-test"))
-        .with_retire_grace(Duration::from_millis(400));
+        .with_retire_grace(Duration::from_millis(60));
 
     let (router, bridge, conductor) = build_test_stack(tmp.path(), cfg);
     let op = LocalClient::new(
@@ -753,7 +753,7 @@ async fn acp_full_lifecycle_streaming_permission_refusal_and_pgroup_reap() {
         "child must lead its own process group"
     );
     let expected_wt = rex_wave_fs::canonicalize_existing_prefix(
-        &repo.join(".worktrees/rex-wave-w-acp-life-author"),
+        &repo.join(".worktrees/rex-wave/w-acp-life/author"),
     )
     .unwrap();
     assert_eq!(
@@ -826,7 +826,7 @@ async fn acp_steer_cancels_active_turn_and_dispatches_followup_prompt() {
     let cfg = AcpConfig::with_env_overrides(None, None)
         .with_provider("opencode", provider_spec)
         .with_state_dir(tmp.path().join("state"))
-        .with_retire_grace(Duration::from_millis(300));
+        .with_retire_grace(Duration::from_millis(60));
 
     let (router, bridge, conductor) = build_test_stack(tmp.path(), cfg);
     let op = LocalClient::new(
@@ -959,7 +959,7 @@ async fn acp_permission_allow_for_session_and_deny_plus_error_and_check_live() {
         .with_provider("antigravity", err_spec)
         .with_provider("crasher", crash_spec)
         .with_state_dir(tmp.path().join("state"))
-        .with_retire_grace(Duration::from_millis(300));
+        .with_retire_grace(Duration::from_millis(60));
 
     let (router, bridge, conductor) = build_test_stack(tmp.path(), cfg);
     let op = LocalClient::new(
@@ -1322,7 +1322,7 @@ for raw in sys.stdin:
         .with_provider("opencode", AcpProviderSpec::new(&cfg_opt_script, ["acp"]))
         .with_provider("hang", AcpProviderSpec::new(&hang_script, ["acp"]))
         .with_state_dir(state_dir.clone())
-        .with_retire_grace(Duration::from_millis(200));
+        .with_retire_grace(Duration::from_millis(60));
 
     let (router, bridge, conductor) = build_test_stack(tmp.path(), cfg);
     let op = LocalClient::new(
@@ -1447,10 +1447,10 @@ for raw in sys.stdin:
         rex_wave_waves::HostError::Rejected(_)
     ));
 
-    // Symlink alias at `.worktrees/rex-wave-...` pointing to main repo is rejected by ManagedWorktree.
+    // Symlink alias at `.worktrees/rex-wave/<wave>/<role>` pointing to main repo is rejected by ManagedWorktree.
     let git_repo = init_temp_git_repo(tmp.path());
-    std::fs::create_dir_all(git_repo.join(".worktrees")).unwrap();
-    std::os::unix::fs::symlink(&git_repo, git_repo.join(".worktrees/rex-wave-w-symlink-r1"))
+    std::fs::create_dir_all(git_repo.join(".worktrees/rex-wave/w-symlink")).unwrap();
+    std::os::unix::fs::symlink(&git_repo, git_repo.join(".worktrees/rex-wave/w-symlink/r1"))
         .unwrap();
     let symlink_err = host
         .spawn(rex_wave_waves::SpawnRequest {
@@ -1556,9 +1556,9 @@ for raw in sys.stdin:
             .await
     });
     let wait_pid = Instant::now() + Duration::from_secs(5);
-    let pgid: u32 = loop {
+    let pgid: i32 = loop {
         if let Ok(s) = std::fs::read_to_string(&pid_file)
-            && let Ok(n) = s.trim().parse::<u32>()
+            && let Ok(n) = s.trim().parse::<i32>()
         {
             break n;
         }

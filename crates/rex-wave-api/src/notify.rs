@@ -27,7 +27,7 @@ pub struct NotificationId(pub u64);
 #[serde(transparent)]
 pub struct Rank(pub u16);
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NotifyKind {
     Mention {
@@ -111,7 +111,7 @@ pub enum NotifyKind {
 }
 
 /// A button on a card. `run` is sent verbatim through `Client::call_wire`.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NotifyAction {
     pub label: String,
     /// Single-key accelerator in the TUI (`a`, `d`, `p`, ...).
@@ -128,7 +128,7 @@ pub enum NotifyState {
     Dismissed,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NotificationDraft {
     pub kind: NotifyKind,
     pub title: String,
@@ -139,7 +139,7 @@ pub struct NotificationDraft {
     pub dedupe: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Notification {
     pub id: NotificationId,
     pub at: UnixMs,
@@ -148,7 +148,7 @@ pub struct Notification {
     pub draft: NotificationDraft,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxList {
     #[serde(default)]
     pub include_done: bool,
@@ -156,19 +156,19 @@ pub struct InboxList {
     pub limit: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxAck {
     pub ids: Vec<NotificationId>,
     pub state: NotifyState,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxMarkRead {
     pub room: RoomId,
     pub upto: Seq,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxRaise {
     pub to: Principal,
     pub draft: NotificationDraft,

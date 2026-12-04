@@ -1,4 +1,5 @@
-use crate::file::{EntryKind, entry_kind, read_regular_string, real_path};
+use crate::at::write_temp_at;
+use crate::io::{EntryKind, entry_kind, read_regular_string, real_path};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -36,9 +37,10 @@ pub struct Protection {
 /// folder, so every later check sees the same answer.
 #[derive(Clone, Debug)]
 pub struct ProtectedRootsGuard {
-    roots: Vec<PathBuf>,
+    roots: Vec<(PathBuf, bool)>,
     names: Vec<String>,
-    homes: Vec<PathBuf>,
+    homes: Vec<(PathBuf, bool)>,
+    names_ci: bool,
 }
 
 /// Resolve every symlink on the way to `path`, component by component, the
@@ -250,6 +252,38 @@ pub fn load_protected_roots() -> Result<Protection, SandboxError> {
     load_protected_roots_from(&file, home.as_deref())
 }
 
+fn deepest_existing_ancestor(path: &Path) -> &Path {
+    let mut anc = path;
+    while !anc.exists() {
+        let Some(p) = anc.parent() else {
+            break;
+        };
+        anc = p;
+    }
+    anc
+}
+
+fn path_matches_prefix(path: &Path, prefix: &Path, ci: bool) -> bool {
+    path.starts_with(prefix) || (ci && starts_with_ascii_ci(path, prefix))
+}
+
+fn is_symlink_or_notdir(err: rustix::io::Errno) -> bool {
+    err == rustix::io::Errno::LOOP
+        || err == rustix::io::Errno::MLINK
+        || err == rustix::io::Errno::NOTDIR
+}
+
+fn readlink_path(
+    dir_fd: &rustix::fd::OwnedFd,
+    seg: &std::ffi::OsStr,
+) -> Result<PathBuf, rustix::io::Errno> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let cstr = rustix::fs::readlinkat(dir_fd, seg, Vec::new())?;
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(
+        cstr.into_bytes(),
+    )))
+}
+
 impl ProtectedRootsGuard {
     pub fn resolve(protection: &Protection) -> Result<Self, SandboxError> {
         if protection.roots.len() + protection.names.len() > MAX_PROTECTED_ROOTS {
@@ -259,20 +293,51 @@ impl ProtectedRootsGuard {
         }
         // Hold each folder under both its given and its resolved name, so a
         // symlinked location cannot be used to step around it.
-        let mut roots = BTreeSet::new();
+        let mut roots_set = BTreeSet::new();
         for root in &protection.roots {
             let given = checked_root(root)?;
-            roots.insert(resolve_links(&given)?);
-            roots.insert(given);
+            roots_set.insert(resolve_links(&given)?);
+            roots_set.insert(given);
         }
         let mut names = BTreeSet::new();
         for name in &protection.names {
             names.insert(checked_name(name)?);
         }
+        let roots: Vec<(PathBuf, bool)> = roots_set
+            .into_iter()
+            .map(|p| {
+                let ci = is_case_insensitive_volume(deepest_existing_ancestor(&p));
+                (p, ci)
+            })
+            .collect();
+        let homes: Vec<(PathBuf, bool)> = home_dirs()
+            .into_iter()
+            .map(|h| {
+                let ci = is_case_insensitive_volume(deepest_existing_ancestor(&h));
+                (h, ci)
+            })
+            .collect();
+        let names_ci = roots.iter().any(|(_, ci)| *ci)
+            || homes.iter().any(|(_, ci)| *ci)
+            || is_case_insensitive_volume(deepest_existing_ancestor(&std::env::temp_dir()));
         Ok(Self {
-            roots: roots.into_iter().collect(),
+            roots,
             names: names.into_iter().collect(),
-            homes: home_dirs().into_iter().collect(),
+            homes,
+            names_ci,
+        })
+    }
+
+    fn has_protected_name(&self, candidate: &Path, ci: bool) -> bool {
+        let ignore_case = self.names_ci || ci;
+        candidate.components().any(|c| {
+            self.names.iter().any(|name| {
+                c.as_os_str() == name.as_str()
+                    || (ignore_case
+                        && c.as_os_str()
+                            .to_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(name)))
+            })
         })
     }
 
@@ -281,33 +346,35 @@ impl ProtectedRootsGuard {
     /// sits under a protected folder.
     pub fn check(&self, candidate: &Path, reported: &Path) -> Result<(), SandboxError> {
         let refused = || Err(SandboxError::Production(reported.to_path_buf()));
-        if candidate.parent().is_none() || self.homes.iter().any(|home| home.starts_with(candidate))
+        let cand_ci = is_case_insensitive_volume(deepest_existing_ancestor(candidate));
+        if candidate.parent().is_none()
+            || self
+                .homes
+                .iter()
+                .any(|(home, hci)| path_matches_prefix(home, candidate, *hci || cand_ci))
         {
             return refused();
         }
-        if candidate
-            .components()
-            .any(|c| self.names.iter().any(|name| c.as_os_str() == name.as_str()))
-        {
+        if self.has_protected_name(candidate, cand_ci) {
             return refused();
         }
-        for prod in &self.roots {
-            if candidate.starts_with(prod) || prod.starts_with(candidate) {
+        for (prod, pci) in &self.roots {
+            let ci = *pci || cand_ci;
+            if path_matches_prefix(candidate, prod, ci) || path_matches_prefix(prod, candidate, ci)
+            {
                 return refused();
             }
         }
         Ok(())
     }
 
-    /// Judge an existing directory by its spelling, the target of a symlink
-    /// at it, its deepest existing ancestor and its real location, and
-    /// return that real location.
-    pub fn verify_dir(&self, path: &Path) -> Result<PathBuf, SandboxError> {
+    /// Judge a target path (whether or not it exists on disk yet) by its
+    /// lexical spelling, any symlink at `path`, and its deepest existing
+    /// canonical ancestor.
+    pub fn verify_target_path(&self, path: &Path) -> Result<(), SandboxError> {
         let lex = lexical_normalize(path)?;
         self.check(&lex, path)?;
 
-        // Judge a symlink by where it points, so the verdict is the same
-        // whether or not its target exists on this machine.
         if let Ok(target) = std::fs::read_link(path) {
             let base = lex.parent().unwrap_or(Path::new("/"));
             let pointed = lexical_normalize(&base.join(target))?;
@@ -326,6 +393,14 @@ impl ProtectedRootsGuard {
             }
             ancestor = parent;
         }
+        Ok(())
+    }
+
+    /// Judge an existing directory by its spelling, the target of a symlink
+    /// at it, its deepest existing ancestor and its real location, and
+    /// return that real location.
+    pub fn verify_dir(&self, path: &Path) -> Result<PathBuf, SandboxError> {
+        self.verify_target_path(path)?;
 
         let canon = real_path(path).map_err(|e| SandboxError::Io(e.to_string()))?;
         self.check(&canon, path)?;
@@ -346,7 +421,7 @@ impl ProtectedRootsGuard {
     /// against protected roots at every step, and returns the held directory
     /// handle `(File, real_path)` so callers never reopen by pathname.
     pub fn open_verified_dir(&self, path: &Path) -> Result<(std::fs::File, PathBuf), SandboxError> {
-        use rustix::fs::{Mode, OFlags, fstat, openat, readlinkat};
+        use rustix::fs::{Mode, OFlags, fstat, openat};
         use std::os::unix::fs::MetadataExt as _;
 
         let abs_path = if path.is_absolute() {
@@ -368,13 +443,13 @@ impl ProtectedRootsGuard {
         let _ = self.verify_dir(&abs_path)?;
 
         let mut forbidden_inodes = BTreeSet::new();
-        for prod in &self.roots {
+        for (prod, _) in &self.roots {
             if let Ok(m) = std::fs::metadata(prod) {
                 forbidden_inodes.insert((m.dev(), m.ino()));
             }
         }
         let mut home_inodes = BTreeSet::new();
-        for home in &self.homes {
+        for (home, _) in &self.homes {
             if let Ok(m) = std::fs::metadata(home) {
                 home_inodes.insert((m.dev(), m.ino()));
             }
@@ -394,14 +469,13 @@ impl ProtectedRootsGuard {
                 if is_final && (cur.parent().is_none() || home_inodes.contains(&id)) {
                     return Err(SandboxError::Production(path.to_path_buf()));
                 }
-                if cur
-                    .components()
-                    .any(|c| self.names.iter().any(|name| c.as_os_str() == name.as_str()))
-                {
+                if self.has_protected_name(cur, false) {
                     return Err(SandboxError::Production(path.to_path_buf()));
                 }
-                for prod in &self.roots {
-                    if cur.starts_with(prod) || (is_final && prod.starts_with(cur)) {
+                for (prod, pci) in &self.roots {
+                    if path_matches_prefix(cur, prod, *pci)
+                        || (is_final && path_matches_prefix(prod, cur, *pci))
+                    {
                         return Err(SandboxError::Production(path.to_path_buf()));
                     }
                 }
@@ -441,24 +515,13 @@ impl ProtectedRootsGuard {
             let is_final_target = pending.is_empty() && !from_symlink;
             let next_fd = match openat(&dir_fd, &seg, dir_flags, Mode::empty()) {
                 Ok(fd) => fd,
-                Err(e)
-                    if !is_final_target
-                        && (e == rustix::io::Errno::LOOP
-                            || e == rustix::io::Errno::MLINK
-                            || e == rustix::io::Errno::NOTDIR) =>
-                {
-                    let target = match readlinkat(&dir_fd, &seg, Vec::new()) {
-                        Ok(cstr) => {
-                            use std::os::unix::ffi::OsStringExt as _;
-                            PathBuf::from(std::ffi::OsString::from_vec(cstr.into_bytes()))
-                        }
-                        Err(_) => {
-                            return Err(SandboxError::Io(format!(
-                                "{} is not a directory",
-                                cur_path.join(&seg).display()
-                            )));
-                        }
-                    };
+                Err(e) if !is_final_target && is_symlink_or_notdir(e) => {
+                    let target = readlink_path(&dir_fd, &seg).map_err(|_| {
+                        SandboxError::Io(format!(
+                            "{} is not a directory",
+                            cur_path.join(&seg).display()
+                        ))
+                    })?;
                     hops += 1;
                     if hops > MAX_LINK_HOPS {
                         return Err(SandboxError::Config(format!(
@@ -476,11 +539,7 @@ impl ProtectedRootsGuard {
                     }
                     continue;
                 }
-                Err(e)
-                    if e == rustix::io::Errno::LOOP
-                        || e == rustix::io::Errno::MLINK
-                        || e == rustix::io::Errno::NOTDIR =>
-                {
+                Err(e) if is_symlink_or_notdir(e) => {
                     return Err(SandboxError::Io(format!(
                         "refusing symlink or non-directory {}",
                         cur_path.join(&seg).display()
@@ -782,7 +841,7 @@ fn walk_outside_parent_confined(
     out: &Path,
     protected_root: &Path,
 ) -> Result<(rustix::fd::OwnedFd, PathBuf, std::ffi::OsString, PathBuf), OutsideError> {
-    use rustix::fs::{Mode, OFlags, fstat, mkdirat, openat, readlinkat};
+    use rustix::fs::{Mode, OFlags, fstat, mkdirat, openat};
     use std::os::unix::fs::MetadataExt as _;
 
     let _verified = OutsidePath::verify(out, protected_root)?;
@@ -798,16 +857,7 @@ fn walk_outside_parent_confined(
     let protected_dev_ino = std::fs::metadata(&canon_protected)
         .ok()
         .map(|m| (m.dev(), m.ino()));
-    let ci = {
-        let mut anc = canon_protected.as_path();
-        while !anc.exists() {
-            let Some(p) = anc.parent() else {
-                break;
-            };
-            anc = p;
-        }
-        is_case_insensitive_volume(anc)
-    };
+    let ci = is_case_insensitive_volume(deepest_existing_ancestor(&canon_protected));
 
     let open_root = || -> Result<rustix::fd::OwnedFd, OutsideError> {
         let f = std::fs::File::open("/").map_err(|e| OutsideError::Io(e.to_string()))?;
@@ -816,8 +866,7 @@ fn walk_outside_parent_confined(
     let check_dir = |fd: &rustix::fd::OwnedFd, path: &Path| -> Result<(), OutsideError> {
         let st = fstat(fd).map_err(|e| OutsideError::Io(e.to_string()))?;
         if Some((st.st_dev as u64, st.st_ino as u64)) == protected_dev_ino
-            || path.starts_with(&canon_protected)
-            || (ci && starts_with_ascii_ci(path, &canon_protected))
+            || path_matches_prefix(path, &canon_protected, ci)
         {
             return Err(OutsideError::Inside(
                 out.to_path_buf(),
@@ -859,9 +908,7 @@ fn walk_outside_parent_confined(
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => {
                 let candidate_dir = cur_path.join(&seg);
-                if candidate_dir.starts_with(&canon_protected)
-                    || (ci && starts_with_ascii_ci(&candidate_dir, &canon_protected))
-                {
+                if path_matches_prefix(&candidate_dir, &canon_protected, ci) {
                     return Err(OutsideError::Inside(
                         out.to_path_buf(),
                         canon_protected.clone(),
@@ -877,33 +924,20 @@ fn walk_outside_parent_confined(
                     }
                 }
                 openat(&dir_fd, &seg, dir_flags, Mode::empty()).map_err(|e| {
-                    if e == rustix::io::Errno::LOOP
-                        || e == rustix::io::Errno::MLINK
-                        || e == rustix::io::Errno::NOTDIR
-                    {
+                    if is_symlink_or_notdir(e) {
                         OutsideError::Symlink(candidate_dir.clone())
                     } else {
                         OutsideError::Io(format!("open dir {}: {e}", candidate_dir.display()))
                     }
                 })?
             }
-            Err(e)
-                if e == rustix::io::Errno::LOOP
-                    || e == rustix::io::Errno::MLINK
-                    || e == rustix::io::Errno::NOTDIR =>
-            {
-                let target = match readlinkat(&dir_fd, &seg, Vec::new()) {
-                    Ok(cstr) => {
-                        use std::os::unix::ffi::OsStringExt as _;
-                        PathBuf::from(std::ffi::OsString::from_vec(cstr.into_bytes()))
-                    }
-                    Err(_) => {
-                        return Err(OutsideError::Io(format!(
-                            "{} is not a directory",
-                            cur_path.join(&seg).display()
-                        )));
-                    }
-                };
+            Err(e) if is_symlink_or_notdir(e) => {
+                let target = readlink_path(&dir_fd, &seg).map_err(|_| {
+                    OutsideError::Io(format!(
+                        "{} is not a directory",
+                        cur_path.join(&seg).display()
+                    ))
+                })?;
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
                     return Err(OutsideError::Io("too many symlinks".into()));
@@ -934,9 +968,7 @@ fn walk_outside_parent_confined(
     }
 
     let final_path = cur_path.join(&file_name);
-    if final_path.starts_with(&canon_protected)
-        || (ci && starts_with_ascii_ci(&final_path, &canon_protected))
-    {
+    if path_matches_prefix(&final_path, &canon_protected, ci) {
         return Err(OutsideError::Inside(
             out.to_path_buf(),
             canon_protected.clone(),
@@ -969,19 +1001,30 @@ pub fn open_outside_rw_append_confined(
         | OFlags::CLOEXEC;
     #[allow(clippy::unnecessary_cast)]
     let raw_mode = mode as rustix::fs::RawMode;
-    let leaf_fd = openat(
-        &dir_fd,
-        &file_name,
-        leaf_flags,
-        Mode::from_raw_mode(raw_mode),
-    )
-    .map_err(|e| {
-        if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::MLINK {
-            OutsideError::Symlink(out.to_path_buf())
-        } else {
-            OutsideError::Io(format!("open {}: {e}", final_path.display()))
+    let mut leaf_attempt = 0u8;
+    let leaf_fd = loop {
+        match openat(
+            &dir_fd,
+            &file_name,
+            leaf_flags,
+            Mode::from_raw_mode(raw_mode),
+        ) {
+            Ok(fd) => break fd,
+            Err(rustix::io::Errno::NOENT) if leaf_attempt < 4 => {
+                leaf_attempt += 1;
+                continue;
+            }
+            Err(e) if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::MLINK => {
+                return Err(OutsideError::Symlink(out.to_path_buf()));
+            }
+            Err(e) => {
+                return Err(OutsideError::Io(format!(
+                    "open {}: {e}",
+                    final_path.display()
+                )));
+            }
         }
-    })?;
+    };
     let file = std::fs::File::from(leaf_fd);
     let meta = file
         .metadata()
@@ -1006,11 +1049,7 @@ pub fn write_outside_atomic_confined(
     bytes: &[u8],
     mode: u32,
 ) -> Result<PathBuf, OutsideError> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unlinkat};
-    use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    use rustix::fs::{AtFlags, FileType, renameat, statat, unlinkat};
 
     let (dir_fd, _parent_path, file_name, final_path) =
         walk_outside_parent_confined(out, protected_root)?;
@@ -1029,35 +1068,8 @@ pub fn write_outside_atomic_confined(
     };
     check_not_symlink()?;
 
-    #[allow(clippy::unnecessary_cast)]
-    let raw_mode = mode as rustix::fs::RawMode;
-    let tmp_flags =
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let pid = std::process::id();
-    let (tmp_name, mut tmp_file) = loop {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let cand = format!(".rex-wave-tmp.{pid}.{seq}");
-        match openat(&dir_fd, &cand, tmp_flags, Mode::from_raw_mode(raw_mode)) {
-            Ok(fd) => break (cand, std::fs::File::from(fd)),
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(e) => {
-                return Err(OutsideError::Io(format!(
-                    "create temp in {}: {e}",
-                    final_path.display()
-                )));
-            }
-        }
-    };
-
-    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-    if let Err(e) = write_res {
-        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-        return Err(OutsideError::Io(format!(
-            "write {}: {e}",
-            final_path.display()
-        )));
-    }
+    let tmp_name = write_temp_at(&dir_fd, "rex-wave", bytes, mode)
+        .map_err(|e| OutsideError::Io(format!("write {}: {e}", final_path.display())))?;
 
     if let Err(e) = check_not_symlink() {
         let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
@@ -1151,6 +1163,16 @@ mod tests {
         assert!(guard.check(&base, &base).is_err());
         assert!(guard.check(&base.join("a/secret/b"), &base).is_err());
         assert!(guard.check(&base.join("sandbox"), &base).is_ok());
+        if is_case_insensitive_volume(&base) {
+            assert!(
+                guard.check(&base.join("PROD/x"), &prot).is_err(),
+                "case-variant of protected root must be refused on case-insensitive volume"
+            );
+            assert!(
+                guard.check(&base.join("a/SECRET/b"), &base).is_err(),
+                "case-variant of protected folder name must be refused on case-insensitive volume"
+            );
+        }
     }
 
     #[test]

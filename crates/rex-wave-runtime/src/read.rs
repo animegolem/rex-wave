@@ -247,31 +247,13 @@ pub struct ReadSide {
 }
 
 impl ReadSide {
-    /// Resolve `room` for `viewer`, routing `@<peer>` (`RoomRef::Dm`) to an
-    /// existing pre-PR-26 `(Operator, peer)` DM stream when the canonical
-    /// `(Seat, peer)` stream does not exist yet, while keeping explicit
-    /// `RoomRef::Id` targets pinned to their exact stream (matching writes).
+    /// Resolve `room` for `viewer`.
     pub fn resolve_room_ref(
         &self,
         room: &rex_wave_api::room::RoomRef,
         viewer: &Principal,
     ) -> Result<RoomId, ApiError> {
-        let resolved = room.resolve(viewer)?;
-        match room {
-            rex_wave_api::room::RoomRef::Dm { .. } => {
-                self.journal.resolve_dm_room(resolved).map_err(store_error)
-            }
-            _ => Ok(resolved),
-        }
-    }
-
-    pub fn resolve_stream(&self, stream: StreamId) -> Result<StreamId, ApiError> {
-        match stream {
-            StreamId::Room { room } => Ok(StreamId::Room {
-                room: self.journal.resolve_dm_room(room).map_err(store_error)?,
-            }),
-            other => Ok(other),
-        }
+        Ok(room.resolve(viewer)?)
     }
 
     /// Tap first, replay second, dedupe by `(stream, seq)`.
@@ -471,39 +453,8 @@ impl ReadSide {
         can_read_in(viewer, stream, &self.journal, Some(&self.sidebar))
     }
 
-    fn sanitize_and_remap_cursor(
-        &self,
-        viewer: &Principal,
-        from: &Cursor,
-        remap_dm_cursor: bool,
-    ) -> Result<Cursor, ApiError> {
-        let mut store_err: Option<ApiError> = None;
-        let out = from.filter_map_streams(|s| {
-            if self.can_viewer_read(viewer, s).is_err() {
-                return None;
-            }
-            let mapped = if remap_dm_cursor {
-                match self.resolve_stream(s.clone()) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        if store_err.is_none() {
-                            store_err = Some(e);
-                        }
-                        return None;
-                    }
-                }
-            } else {
-                s.clone()
-            };
-            if self.can_viewer_read(viewer, &mapped).is_err() {
-                return None;
-            }
-            Some(mapped)
-        });
-        if let Some(e) = store_err {
-            return Err(e);
-        }
-        Ok(out)
+    fn sanitize_cursor(&self, viewer: &Principal, from: &Cursor) -> Cursor {
+        from.filter_map_streams(|s| self.can_viewer_read(viewer, s).ok().map(|()| s.clone()))
     }
 
     fn watch_journal_with_baseline(
@@ -519,17 +470,8 @@ impl ReadSide {
             }
             _ => false,
         };
-        let remap_dm_cursor = matches!(
-            &interest,
-            Interest::Room {
-                room: rex_wave_api::room::RoomRef::Dm { .. }
-            } | Interest::RoomFiltered {
-                room: rex_wave_api::room::RoomRef::Dm { .. },
-                ..
-            } | Interest::Mentions
-        );
-        let mut filter = Filter::build(&viewer, interest, &self.journal, self.sidebar.clone())?;
-        let from = self.sanitize_and_remap_cursor(&viewer, &from, remap_dm_cursor)?;
+        let mut filter = Filter::build(&viewer, interest, &self.journal, &self.sidebar)?;
+        let from = self.sanitize_cursor(&viewer, &from);
         let mut tap = self.hub.tap();
         let exact_streams: Option<Vec<StreamId>> = match &filter {
             Filter::Exact(set) => Some(set.iter().cloned().collect()),
@@ -690,15 +632,31 @@ impl ReadSide {
                             if can_read_in(&viewer, &env.stream, &journal, Some(&sidebar)).is_err() {
                                 continue;
                             }
-                            filter.observe(&env);
-                            if !filter.considers_stream(&viewer, &env.stream, &journal, &sidebar) {
-                                continue;
-                            }
-                            let cur = *seen.entry(env.stream.clone()).or_insert_with(|| start_seq_scoped(&from, &initial, &snap_project_waves, &env.stream));
+                            let cur = match seen.get(&env.stream).copied() {
+                                Some(c) => c,
+                                None => {
+                                    let start = start_seq_scoped(
+                                        &from,
+                                        &initial,
+                                        &snap_project_waves,
+                                        &env.stream,
+                                    );
+                                    if let Err(e) = filter.seed_stream(&journal, &env.stream, start) {
+                                        let _ = tx.send(Err(e)).await;
+                                        break;
+                                    }
+                                    seen.insert(env.stream.clone(), start);
+                                    start
+                                }
+                            };
                             if env.seq <= cur {
                                 continue;
                             }
                             if env.seq == cur.next() {
+                                filter.observe(&env);
+                                if !filter.considers_stream(&viewer, &env.stream, &journal, &sidebar) {
+                                    continue;
+                                }
                                 seen.insert(env.stream.clone(), env.seq);
                                 cursor.advance(&env.stream, env.seq);
                                 if filter.matches(&viewer, &env, &journal, &sidebar)
@@ -712,8 +670,21 @@ impl ReadSide {
                                 {
                                     break;
                                 }
-                            } else if !replay_stream(&journal, &sidebar, &env.stream, &viewer, &mut filter, &mut seen, &mut cursor, &tx).await {
-                                break;
+                            } else {
+                                if !filter.considers_stream(&viewer, &env.stream, &journal, &sidebar) {
+                                    // For `Filter::Project`, wave header at seq 1 might not have been
+                                    // seen yet when the wave was created after startup.
+                                    if let Err(e) = filter.seed_stream(&journal, &env.stream, cur) {
+                                        let _ = tx.send(Err(e)).await;
+                                        break;
+                                    }
+                                    if !filter.considers_stream(&viewer, &env.stream, &journal, &sidebar) {
+                                        continue;
+                                    }
+                                }
+                                if !replay_stream(&journal, &sidebar, &env.stream, &viewer, &mut filter, &mut seen, &mut cursor, &tx).await {
+                                    break;
+                                }
                             }
                         }
                         Err(RecvError::Lagged(_)) => {
@@ -770,15 +741,6 @@ impl ReadSide {
         viewer: &Principal,
         req: &read::Wait,
     ) -> Result<Cursor, ApiError> {
-        let remap_dm_cursor = matches!(
-            req.interest,
-            Interest::Room {
-                room: rex_wave_api::room::RoomRef::Dm { .. }
-            } | Interest::RoomFiltered {
-                room: rex_wave_api::room::RoomRef::Dm { .. },
-                ..
-            }
-        ) || matches!(req.room, Some(rex_wave_api::room::RoomRef::Dm { .. }));
         let target_stream = match &req.room {
             Some(room_ref) => Some(StreamId::Room {
                 room: self.resolve_room_ref(room_ref, viewer)?,
@@ -786,7 +748,7 @@ impl ReadSide {
             None => None,
         };
         if let Some(ref c) = req.cursor {
-            let mut out = self.sanitize_and_remap_cursor(viewer, c, remap_dm_cursor)?;
+            let mut out = self.sanitize_cursor(viewer, c);
             if let Some(ref target) = target_stream
                 && self.can_viewer_read(viewer, target).is_ok()
             {
@@ -813,7 +775,7 @@ impl ReadSide {
             }
             return Ok(base);
         }
-        self.sanitize_and_remap_cursor(viewer, &req.after, remap_dm_cursor)
+        Ok(self.sanitize_cursor(viewer, &req.after))
     }
 
     pub fn parked_room_and_since(
@@ -840,13 +802,7 @@ impl ReadSide {
                 let id = self.resolve_room_ref(room, worker).ok()?;
                 let stream = StreamId::Room { room: id.clone() };
                 self.can_viewer_read(worker, &stream).ok()?;
-                let mapped = if matches!(room, rex_wave_api::room::RoomRef::Dm { .. }) {
-                    self.sanitize_and_remap_cursor(worker, &effective, true)
-                        .ok()?
-                } else {
-                    effective
-                };
-                Some((Some(id), resolve_since(&mapped, &stream)?))
+                Some((Some(id), resolve_since(&effective, &stream)?))
             }
             Interest::Streams { streams } => {
                 for s in streams {
@@ -891,135 +847,16 @@ impl ReadSide {
             timeout_ms,
             limit,
         } = prepared;
-        let cap = limit.map(|n| n.clamp(1, 1000) as usize);
-        let mut entries = Vec::new();
-        let mut total_matched = 0usize;
-        let mut cursor = baseline.clone();
-        let mut retained_cursor = baseline;
-        let mut caught_up = false;
         let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut acc = WaitAccumulator::new(viewer, baseline, limit);
 
-        let finalize_page = |entries: Vec<Envelope>,
-                             cursor: Cursor,
-                             retained_cursor: Cursor,
-                             total_matched: usize,
-                             timed_out: bool| {
-            let total_count = total_matched.max(entries.len());
-            let truncated = entries.len() < total_count;
-            Page {
-                entries,
-                cursor: if truncated { retained_cursor } else { cursor },
-                timed_out,
-                total_count,
-                truncated,
-            }
-        };
-
-        let handle_committed = |env: Envelope,
-                                entries: &mut Vec<Envelope>,
-                                cursor: &mut Cursor,
-                                retained_cursor: &mut Cursor,
-                                total_matched: &mut usize|
-         -> bool {
-            if is_own_wait_bookkeeping(&viewer, &env) {
-                cursor.advance(&env.stream, env.seq);
-                if *total_matched == entries.len() {
-                    retained_cursor.advance(&env.stream, env.seq);
+        match drain_catch_up(&mut stream, &mut acc).await? {
+            CatchUpOutcome::Done(page) => Ok(page),
+            CatchUpOutcome::Live => {
+                if timeout_ms == Some(0) {
+                    return Ok(acc.into_page(true));
                 }
-                return false;
-            }
-            cursor.advance(&env.stream, env.seq);
-            *total_matched += 1;
-            if cap.is_none_or(|c| entries.len() < c) {
-                retained_cursor.advance(&env.stream, env.seq);
-                entries.push(env);
-            }
-            true
-        };
-
-        loop {
-            let next = match deadline {
-                Some(until) if caught_up => {
-                    match tokio::time::timeout_at(until, stream.next()).await {
-                        Ok(item) => item,
-                        Err(_) => {
-                            return Ok(finalize_page(
-                                entries,
-                                cursor,
-                                retained_cursor,
-                                total_matched,
-                                true,
-                            ));
-                        }
-                    }
-                }
-                _ => stream.next().await,
-            };
-            match next {
-                Some(Ok(Frame::Committed(env))) => {
-                    let matched = handle_committed(
-                        env,
-                        &mut entries,
-                        &mut cursor,
-                        &mut retained_cursor,
-                        &mut total_matched,
-                    );
-                    if matched && caught_up {
-                        tokio::task::yield_now().await;
-                        while let Ok(Some(Ok(Frame::Committed(extra)))) =
-                            tokio::time::timeout(Duration::ZERO, stream.next()).await
-                        {
-                            handle_committed(
-                                extra,
-                                &mut entries,
-                                &mut cursor,
-                                &mut retained_cursor,
-                                &mut total_matched,
-                            );
-                        }
-                        return Ok(finalize_page(
-                            entries,
-                            cursor,
-                            retained_cursor,
-                            total_matched,
-                            false,
-                        ));
-                    }
-                }
-                Some(Ok(Frame::CaughtUp { cursor: c })) => {
-                    cursor = c;
-                    caught_up = true;
-                    if total_matched > 0 {
-                        return Ok(finalize_page(
-                            entries,
-                            cursor,
-                            retained_cursor,
-                            total_matched,
-                            false,
-                        ));
-                    }
-                    retained_cursor = cursor.clone();
-                    if timeout_ms == Some(0) {
-                        return Ok(Page {
-                            entries,
-                            cursor,
-                            timed_out: true,
-                            total_count: 0,
-                            truncated: false,
-                        });
-                    }
-                }
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e),
-                None => {
-                    return Ok(finalize_page(
-                        entries,
-                        cursor,
-                        retained_cursor,
-                        total_matched,
-                        false,
-                    ));
-                }
+                wait_for_live_match(&mut stream, &mut acc, deadline).await
             }
         }
     }
@@ -1027,6 +864,150 @@ impl ReadSide {
     async fn wait_for(&self, viewer: Principal, req: read::Wait) -> Result<Page, ApiError> {
         let prepared = self.prepare_wait(viewer, req)?;
         self.run_prepared_wait(prepared).await
+    }
+}
+
+struct WaitAccumulator {
+    viewer: Principal,
+    cap: Option<usize>,
+    entries: Vec<Envelope>,
+    total_matched: usize,
+    cursor: Cursor,
+    retained_cursor: Cursor,
+}
+
+impl WaitAccumulator {
+    fn new(viewer: Principal, baseline: Cursor, limit: Option<u32>) -> Self {
+        Self {
+            viewer,
+            cap: limit.map(|n| n.clamp(1, 1000) as usize),
+            entries: Vec::new(),
+            total_matched: 0,
+            retained_cursor: baseline.clone(),
+            cursor: baseline,
+        }
+    }
+
+    fn record_committed(&mut self, env: Envelope) -> bool {
+        if is_own_wait_bookkeeping(&self.viewer, &env) {
+            self.cursor.advance(&env.stream, env.seq);
+            if self.total_matched == self.entries.len() {
+                self.retained_cursor.advance(&env.stream, env.seq);
+            }
+            return false;
+        }
+        self.cursor.advance(&env.stream, env.seq);
+        self.total_matched += 1;
+        if self.cap.is_none_or(|c| self.entries.len() < c) {
+            self.retained_cursor.advance(&env.stream, env.seq);
+            self.entries.push(env);
+        }
+        true
+    }
+
+    fn into_page(self, timed_out: bool) -> Page {
+        let total_count = self.total_matched.max(self.entries.len());
+        let truncated = self.entries.len() < total_count;
+        Page {
+            entries: self.entries,
+            cursor: if truncated {
+                self.retained_cursor
+            } else {
+                self.cursor
+            },
+            timed_out,
+            total_count,
+            truncated,
+        }
+    }
+}
+
+enum CatchUpOutcome {
+    Done(Page),
+    Live,
+}
+
+async fn drain_catch_up(
+    stream: &mut FrameStream,
+    acc: &mut WaitAccumulator,
+) -> Result<CatchUpOutcome, ApiError> {
+    loop {
+        match stream.next().await {
+            Some(Ok(Frame::Committed(env))) => {
+                acc.record_committed(env);
+            }
+            Some(Ok(Frame::CaughtUp { cursor })) => {
+                acc.cursor = cursor;
+                if acc.total_matched > 0 {
+                    let page = std::mem::replace(
+                        acc,
+                        WaitAccumulator::new(acc.viewer.clone(), Cursor::default(), None),
+                    )
+                    .into_page(false);
+                    return Ok(CatchUpOutcome::Done(page));
+                }
+                acc.retained_cursor = acc.cursor.clone();
+                return Ok(CatchUpOutcome::Live);
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => {
+                let page = std::mem::replace(
+                    acc,
+                    WaitAccumulator::new(acc.viewer.clone(), Cursor::default(), None),
+                )
+                .into_page(false);
+                return Ok(CatchUpOutcome::Done(page));
+            }
+        }
+    }
+}
+
+async fn wait_for_live_match(
+    stream: &mut FrameStream,
+    acc: &mut WaitAccumulator,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Page, ApiError> {
+    loop {
+        let next = match deadline {
+            Some(until) => match tokio::time::timeout_at(until, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    return Ok(std::mem::replace(
+                        acc,
+                        WaitAccumulator::new(acc.viewer.clone(), Cursor::default(), None),
+                    )
+                    .into_page(true));
+                }
+            },
+            None => stream.next().await,
+        };
+        match next {
+            Some(Ok(Frame::Committed(env))) => {
+                if acc.record_committed(env) {
+                    tokio::task::yield_now().await;
+                    while let Ok(Some(Ok(Frame::Committed(extra)))) =
+                        tokio::time::timeout(Duration::ZERO, stream.next()).await
+                    {
+                        acc.record_committed(extra);
+                    }
+                    return Ok(std::mem::replace(
+                        acc,
+                        WaitAccumulator::new(acc.viewer.clone(), Cursor::default(), None),
+                    )
+                    .into_page(false));
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Ok(std::mem::replace(
+                    acc,
+                    WaitAccumulator::new(acc.viewer.clone(), Cursor::default(), None),
+                )
+                .into_page(false));
+            }
+        }
     }
 }
 
@@ -1126,8 +1107,8 @@ enum Filter {
         seeded_upto: Seq,
     },
     Mentions {
-        sidebar: Arc<SidebarProjection>,
         joined: BTreeMap<RoomId, BTreeSet<Principal>>,
+        seeded_upto: BTreeMap<RoomId, Seq>,
     },
     Project {
         project: BbProjectId,
@@ -1142,36 +1123,27 @@ impl Filter {
         viewer: &Principal,
         interest: Interest,
         journal: &Journal,
-        sidebar: Arc<SidebarProjection>,
+        sidebar: &SidebarProjection,
     ) -> Result<Self, ApiError> {
-        let resolve_ref = |room: &rex_wave_api::room::RoomRef| -> Result<RoomId, ApiError> {
-            let resolved = room.resolve(viewer)?;
-            match room {
-                rex_wave_api::room::RoomRef::Dm { .. } => {
-                    journal.resolve_dm_room(resolved).map_err(store_error)
-                }
-                _ => Ok(resolved),
-            }
-        };
         match interest {
             Interest::Streams { streams } => {
                 for s in &streams {
-                    can_read_in(viewer, s, journal, Some(&sidebar))?;
+                    can_read_in(viewer, s, journal, Some(sidebar))?;
                 }
                 Ok(Filter::Exact(streams.into_iter().collect()))
             }
             Interest::Room { room } => {
                 let s = StreamId::Room {
-                    room: resolve_ref(&room)?,
+                    room: room.resolve(viewer)?,
                 };
-                can_read_in(viewer, &s, journal, Some(&sidebar))?;
+                can_read_in(viewer, &s, journal, Some(sidebar))?;
                 Ok(Filter::Exact(BTreeSet::from([s])))
             }
             Interest::RoomFiltered { room, re, labels } => {
                 let s = StreamId::Room {
-                    room: resolve_ref(&room)?,
+                    room: room.resolve(viewer)?,
                 };
-                can_read_in(viewer, &s, journal, Some(&sidebar))?;
+                can_read_in(viewer, &s, journal, Some(sidebar))?;
                 Ok(Filter::RoomFiltered {
                     stream: s,
                     re,
@@ -1185,8 +1157,8 @@ impl Filter {
                 owner: viewer.clone(),
             }]))),
             Interest::Mentions => Ok(Filter::Mentions {
-                sidebar,
                 joined: BTreeMap::new(),
+                seeded_upto: BTreeMap::new(),
             }),
             Interest::Project { project } => {
                 let board = project_board(&project);
@@ -1211,8 +1183,8 @@ impl Filter {
         }
     }
 
-    /// Learn stream-header facts (like which project owns a wave, or prior thread
-    /// membership and labels before a mid-stream resume point).
+    /// Learn stream-header facts (like which project owns a wave, prior thread
+    /// membership and labels, or channel membership at a mid-stream resume point).
     fn seed_stream(
         &mut self,
         journal: &Journal,
@@ -1240,6 +1212,21 @@ impl Filter {
             {
                 Some(*seeded_upto)
             }
+            Filter::Mentions {
+                joined,
+                seeded_upto,
+            } => {
+                if let StreamId::Room {
+                    room: room @ RoomId::Channel { .. },
+                } = stream
+                {
+                    joined.entry(room.clone()).or_default();
+                    let cur = seeded_upto.get(room).copied().unwrap_or(Seq::ORIGIN);
+                    (upto > cur).then_some(cur)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         let Some(mut after) = seed_start else {
@@ -1254,19 +1241,30 @@ impl Filter {
             }
             for env in &page {
                 if env.seq > upto {
-                    if let Filter::RoomFiltered { seeded_upto, .. } = self {
-                        *seeded_upto = (*seeded_upto).max(upto);
-                    }
+                    self.mark_seeded_upto(stream, upto);
                     return Ok(());
                 }
                 self.observe(env);
                 after = env.seq;
             }
         }
-        if let Filter::RoomFiltered { seeded_upto, .. } = self {
-            *seeded_upto = (*seeded_upto).max(upto);
-        }
+        self.mark_seeded_upto(stream, upto);
         Ok(())
+    }
+
+    fn mark_seeded_upto(&mut self, stream: &StreamId, upto: Seq) {
+        match self {
+            Filter::RoomFiltered { seeded_upto, .. } => {
+                *seeded_upto = (*seeded_upto).max(upto);
+            }
+            Filter::Mentions { seeded_upto, .. } => {
+                if let StreamId::Room { room } = stream {
+                    let slot = seeded_upto.entry(room.clone()).or_insert(Seq::ORIGIN);
+                    *slot = (*slot).max(upto);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn observe(&mut self, env: &Envelope) {
@@ -1328,23 +1326,35 @@ impl Filter {
                 waves.insert(wave.clone());
             }
             (
-                Filter::Mentions { joined, .. },
+                Filter::Mentions {
+                    joined,
+                    seeded_upto,
+                },
                 StreamId::Room { room },
                 Event::Room(RoomEvent::MemberJoined { member, .. }),
             ) => {
+                let slot = seeded_upto.entry(room.clone()).or_insert(Seq::ORIGIN);
+                *slot = (*slot).max(env.seq);
                 joined
                     .entry(room.clone())
                     .or_default()
                     .insert(member.clone());
             }
             (
-                Filter::Mentions { joined, .. },
+                Filter::Mentions {
+                    joined,
+                    seeded_upto,
+                },
                 StreamId::Room { room },
                 Event::Room(RoomEvent::MemberLeft { member }),
             ) => {
-                if let Some(m) = joined.get_mut(room) {
-                    m.remove(member);
-                }
+                let slot = seeded_upto.entry(room.clone()).or_insert(Seq::ORIGIN);
+                *slot = (*slot).max(env.seq);
+                joined.entry(room.clone()).or_default().remove(member);
+            }
+            (Filter::Mentions { seeded_upto, .. }, StreamId::Room { room }, _) => {
+                let slot = seeded_upto.entry(room.clone()).or_insert(Seq::ORIGIN);
+                *slot = (*slot).max(env.seq);
             }
             _ => {}
         }
@@ -1449,7 +1459,7 @@ impl Filter {
                 ) => re.is_none() && labels.is_empty(),
                 _ => false,
             },
-            Filter::Mentions { sidebar, joined } => match (&env.stream, &env.event) {
+            Filter::Mentions { joined, .. } => match (&env.stream, &env.event) {
                 (
                     StreamId::Room {
                         room: RoomId::Direct { pair },
@@ -1463,8 +1473,7 @@ impl Filter {
                     if mentions.principals.contains(viewer) {
                         return true;
                     }
-                    let in_room = joined.get(room).is_some_and(|m| m.contains(viewer))
-                        || sidebar.is_member(room, viewer);
+                    let in_room = joined.get(room).is_some_and(|m| m.contains(viewer));
                     mentions.all && in_room
                 }
                 _ => false,
@@ -1490,13 +1499,7 @@ impl Service<ReadCommand> for ReadSide {
                     };
                     self.can_viewer_read(ctx.by(), &target_stream)?;
                     let head = self.journal.head(&target_stream).map_err(store_error)?;
-                    let remap_dm_cursor =
-                        matches!(&r.room, Some(rex_wave_api::room::RoomRef::Dm { .. }));
-                    let c_clean = r
-                        .cursor
-                        .as_ref()
-                        .map(|c| self.sanitize_and_remap_cursor(ctx.by(), c, remap_dm_cursor))
-                        .transpose()?;
+                    let c_clean = r.cursor.as_ref().map(|c| self.sanitize_cursor(ctx.by(), c));
                     let after = if let Some(ref c) = c_clean {
                         if c.lists(&target_stream) {
                             c.at(&target_stream)

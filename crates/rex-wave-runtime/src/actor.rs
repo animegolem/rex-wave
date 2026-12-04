@@ -224,6 +224,22 @@ impl<D: Decider> Drop for GoneOnDrop<D> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum ActorStep {
+    Continue,
+    Stale,
+}
+
+async fn fail_queued_stale<C>(mut inbox: mpsc::Receiver<ActorMsg<C>>) {
+    inbox.close();
+    while let Some(msg) = inbox.recv().await {
+        let _ = msg.reply.send(Err(ApiError::conflict(
+            "stream head moved underneath actor; retry",
+        )));
+    }
+}
+
 async fn run_actor<D: Decider>(
     stream: StreamId,
     journal: Journal,
@@ -247,7 +263,8 @@ async fn run_actor<D: Decider>(
     loop {
         match tokio::time::timeout(idle, inbox.recv()).await {
             Ok(Some(msg)) => {
-                if !actor.handle(msg) {
+                if actor.handle(msg) == ActorStep::Stale {
+                    fail_queued_stale(inbox).await;
                     break;
                 }
             }
@@ -255,7 +272,10 @@ async fn run_actor<D: Decider>(
             Err(_idle) => {
                 inbox.close();
                 while let Some(msg) = inbox.recv().await {
-                    actor.handle(msg);
+                    if actor.handle(msg) == ActorStep::Stale {
+                        fail_queued_stale(inbox).await;
+                        break;
+                    }
                 }
                 break;
             }
@@ -336,12 +356,16 @@ impl<D: Decider> StreamActor<D> {
         }
     }
 
-    /// Returns false when the actor must stop because its view of the
-    /// journal is stale (another process wrote the stream).
-    fn handle(&mut self, msg: ActorMsg<D::Cmd>) -> bool {
+    /// Returns [`ActorStep::Stale`] when the actor must stop because its view
+    /// of the journal is stale (another process wrote the stream).
+    fn handle(&mut self, msg: ActorMsg<D::Cmd>) -> ActorStep {
         let ActorMsg { cmd, ctx, reply } = msg;
         let _ = reply.send(self.execute(cmd, &ctx));
-        !self.stale
+        if self.stale {
+            ActorStep::Stale
+        } else {
+            ActorStep::Continue
+        }
     }
 
     fn execute(&mut self, cmd: D::Cmd, ctx: &DecideCtx) -> Result<WireReply, ApiError> {
@@ -351,11 +375,11 @@ impl<D: Decider> StreamActor<D> {
         {
             D::authorize_replay(&self.state, &cmd, ctx)?;
             ensure_dm_idem_author(self.writer.stream(), ctx.by(), &prior)?;
-            return Ok(D::reply(&self.state, cmd, &prior));
+            return Ok(D::reply(&self.state, cmd, &prior, ctx));
         }
         let events = D::decide(&self.state, &cmd, ctx)?;
         if events.is_empty() {
-            return Ok(D::reply(&self.state, cmd, &[]));
+            return Ok(D::reply(&self.state, cmd, &[], ctx));
         }
         let events = events.into_iter().map(D::wrap).collect();
         let appended = self
@@ -371,12 +395,12 @@ impl<D: Decider> StreamActor<D> {
                     self.evolve(e);
                 }
                 self.hub.publish(&committed);
-                Ok(D::reply(&self.state, cmd, &committed))
+                Ok(D::reply(&self.state, cmd, &committed, ctx))
             }
             Appended::Replayed(prior) => {
                 D::authorize_replay(&self.state, &cmd, ctx)?;
                 ensure_dm_idem_author(self.writer.stream(), ctx.by(), &prior)?;
-                Ok(D::reply(&self.state, cmd, &prior))
+                Ok(D::reply(&self.state, cmd, &prior, ctx))
             }
         }
     }

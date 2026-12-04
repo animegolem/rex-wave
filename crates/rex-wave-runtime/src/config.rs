@@ -76,7 +76,12 @@ impl Decider for ConfigDecider {
         state.config = event.config().clone();
     }
 
-    fn reply(state: &ConfigState, cmd: ConfigCommand, _committed: &[Envelope]) -> WireReply {
+    fn reply(
+        state: &ConfigState,
+        cmd: ConfigCommand,
+        _committed: &[Envelope],
+        _ctx: &DecideCtx,
+    ) -> WireReply {
         let mk_snapshot = || ConfigSnapshot {
             head: state.head,
             config: state.config.clone(),
@@ -115,6 +120,15 @@ impl Decider for ConfigDecider {
     }
 }
 
+/// Validated 2-phase export plan produced by [`ConfigHook::validate_candidate`]
+/// and consumed by [`ConfigHook::on_committed`] while [`ConfigService`] holds its
+/// write lock, avoiding double reads/renders and stale cross-call state.
+#[derive(Clone, Debug)]
+pub struct ConfigExportPlan {
+    pub base_sha: Option<String>,
+    pub rendered_toml: String,
+}
+
 /// Optional boundary & persistence hook used by the daemon composition root to:
 /// 1. enforce `protected-roots` and TOML limits before any journal append,
 /// 2. sync `config.toml` atomically in monotonic `Seq` order after commit, and
@@ -125,8 +139,13 @@ pub trait ConfigHook: Send + Sync + 'static {
         current: &'a RexConfig,
         next: &'a RexConfig,
         will_export: bool,
+    ) -> BoxFut<'a, Result<Option<ConfigExportPlan>, ApiError>>;
+    fn on_committed<'a>(
+        &'a self,
+        head: Seq,
+        config: &'a RexConfig,
+        plan: Option<ConfigExportPlan>,
     ) -> BoxFut<'a, Result<(), ApiError>>;
-    fn on_committed(&self, head: Seq, config: &RexConfig) -> BoxFut<'_, Result<(), ApiError>>;
     fn augment_snapshot<'a>(&'a self, snap: &'a mut ConfigSnapshot) -> BoxFut<'a, ()>;
 }
 
@@ -234,21 +253,23 @@ impl Service<ConfigCommand> for ConfigService {
                     let hook = self.hook.clone();
                     let join = tokio::spawn(async move {
                         let mut state = coord.lock().await;
-                        if let Some(ref h) = hook {
+                        let export_plan = if let Some(ref h) = hook {
                             let cur = tx.borrow().clone();
                             match &cmd {
                                 ConfigCommand::ConfigSet(c) => {
                                     let mut candidate = cur.clone();
                                     candidate.set_key(&c.key, c.value.as_deref())?;
-                                    h.validate_candidate(&cur, &candidate, true).await?;
+                                    h.validate_candidate(&cur, &candidate, true).await?
                                 }
                                 ConfigCommand::ConfigSyncFile(c) => {
                                     c.config.validate()?;
-                                    h.validate_candidate(&cur, &c.config, false).await?;
+                                    h.validate_candidate(&cur, &c.config, false).await?
                                 }
-                                ConfigCommand::ConfigShow(_) | ConfigCommand::ConfigGet(_) => {}
+                                ConfigCommand::ConfigShow(_) | ConfigCommand::ConfigGet(_) => None,
                             }
-                        }
+                        } else {
+                            None
+                        };
 
                         let mut reply = inner.dispatch(cmd, ctx).await?;
                         match &mut reply {
@@ -256,7 +277,10 @@ impl Service<ConfigCommand> for ConfigService {
                                 if snap.head > state.synced_seq {
                                     tx.send_replace(snap.config.clone());
                                     if let Some(ref h) = hook {
-                                        match h.on_committed(snap.head, &snap.config).await {
+                                        match h
+                                            .on_committed(snap.head, &snap.config, export_plan)
+                                            .await
+                                        {
                                             Ok(()) => {
                                                 state.synced_seq = snap.head;
                                                 state.persist_error = None;
@@ -264,10 +288,6 @@ impl Service<ConfigCommand> for ConfigService {
                                             }
                                             Err(err) => {
                                                 let msg = err.to_string();
-                                                eprintln!(
-                                                    "rex-wave config: committed seq #{} to journal, but config.toml sync failed: {msg}",
-                                                    snap.head.0
-                                                );
                                                 state.persist_error =
                                                     Some((snap.head, msg.clone()));
                                                 persist_err_tx.send_replace(Some(msg.clone()));

@@ -8,7 +8,7 @@
 //! The buffer only ever holds printable characters and `'\n'`; tabs become
 //! four spaces and every other control character is dropped on the way in.
 
-use ratatui::text::Span;
+use crate::richtext::{char_width, display_width};
 
 /// Spaces inserted for a tab, whether typed or pasted.
 const TAB: &str = "    ";
@@ -255,15 +255,6 @@ impl Composer {
         }
         line_end
     }
-}
-
-fn char_width(c: char) -> usize {
-    let mut buf = [0u8; 4];
-    Span::raw(&*c.encode_utf8(&mut buf)).width()
-}
-
-fn display_width(s: &str) -> usize {
-    Span::raw(s).width()
 }
 
 fn saturate(n: usize) -> u16 {

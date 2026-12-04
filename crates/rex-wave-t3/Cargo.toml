@@ -1,6 +1,6 @@
 [package]
 name = "rex-wave-t3"
-description = "T3 Code 0.1.11 host bridge: AgentHost, AgentFeed, worker token files, and CompositeHost/CompositeFeed routing."
+description = "T3 Code 0.1.11 host bridge: AgentHost, AgentFeed, and worker token files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,10 @@ publish.workspace = true
 
 [dependencies]
 rex-wave-fs.workspace = true
-base64.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 rex-wave-api.workspace = true
+rex-wave-host-common.workspace = true
 rex-wave-runtime.workspace = true
 rex-wave-transport.workspace = true
 rex-wave-waves.workspace = true

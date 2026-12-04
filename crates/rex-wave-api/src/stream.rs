@@ -14,8 +14,10 @@ use crate::read::{AgentEvent, SidebarTreeSnapshot};
 use crate::room::{RoomEvent, RoomId, RoomRef};
 use crate::stage::{FocusGeneration, StageTarget};
 use crate::wave::WaveEvent;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// The identity of one single-writer log. Also the actor address.
 #[derive(
@@ -136,9 +138,19 @@ pub enum SnapshotScope {
     Everything,
 }
 
+/// Starting position for streams not explicitly listed in [`Cursor`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UnlistedStart {
+    #[default]
+    Origin,
+    Head,
+    Snapshot(SnapshotScope),
+}
+
 /// A multi-stream resume position. Missing streams mean `Seq::ORIGIN`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Cursor {
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Cursor")]
+struct CursorWire {
     positions: Vec<(StreamId, Seq)>,
     /// Streams not listed start at their head at subscribe time instead of origin.
     #[serde(default)]
@@ -150,56 +162,114 @@ pub struct Cursor {
     snapshot: Option<SnapshotScope>,
 }
 
+/// A multi-stream resume position. Missing streams default according to [`UnlistedStart`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    positions: BTreeMap<StreamId, Seq>,
+    unlisted: UnlistedStart,
+}
+
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (from_head, snapshot) = match &self.unlisted {
+            UnlistedStart::Origin => (false, None),
+            UnlistedStart::Head => (true, None),
+            UnlistedStart::Snapshot(scope) => (false, Some(scope.clone())),
+        };
+        let wire = CursorWire {
+            positions: self
+                .positions
+                .iter()
+                .map(|(s, q)| (s.clone(), *q))
+                .collect(),
+            from_head,
+            snapshot,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CursorWire::deserialize(deserializer)?;
+        let unlisted = if wire.from_head {
+            UnlistedStart::Head
+        } else if let Some(scope) = wire.snapshot {
+            UnlistedStart::Snapshot(scope)
+        } else {
+            UnlistedStart::Origin
+        };
+        let mut cursor = Cursor {
+            positions: BTreeMap::new(),
+            unlisted,
+        };
+        for (stream, seq) in wire.positions {
+            cursor.advance(&stream, seq);
+        }
+        Ok(cursor)
+    }
+}
+
+impl JsonSchema for Cursor {
+    fn schema_name() -> Cow<'static, str> {
+        "Cursor".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        CursorWire::json_schema(generator)
+    }
+}
+
 impl Cursor {
     /// Start from now: only frames committed after subscription.
     pub fn live() -> Self {
         Cursor {
-            positions: Vec::new(),
-            from_head: true,
-            snapshot: None,
+            positions: BTreeMap::new(),
+            unlisted: UnlistedStart::Head,
         }
     }
+    pub fn unlisted(&self) -> &UnlistedStart {
+        &self.unlisted
+    }
     pub fn from_head(&self) -> bool {
-        self.from_head
+        matches!(self.unlisted, UnlistedStart::Head)
     }
     pub fn snapshot(&self) -> Option<&SnapshotScope> {
-        self.snapshot.as_ref()
+        match &self.unlisted {
+            UnlistedStart::Snapshot(scope) => Some(scope),
+            UnlistedStart::Origin | UnlistedStart::Head => None,
+        }
     }
     pub fn with_from_head(mut self, from_head: bool) -> Self {
-        self.from_head = from_head;
         if from_head {
-            self.snapshot = None;
+            self.unlisted = UnlistedStart::Head;
+        } else if matches!(self.unlisted, UnlistedStart::Head) {
+            self.unlisted = UnlistedStart::Origin;
         }
         self
     }
     pub fn with_snapshot(mut self, scope: SnapshotScope) -> Self {
-        self.from_head = false;
-        self.snapshot = Some(scope);
+        self.unlisted = UnlistedStart::Snapshot(scope);
         self
     }
     /// Is `stream` positioned explicitly (rather than by the default)?
     pub fn lists(&self, stream: &StreamId) -> bool {
-        self.positions.iter().any(|(s, _)| s == stream)
+        self.positions.contains_key(stream)
     }
     pub fn with(mut self, stream: StreamId, seq: Seq) -> Self {
         self.advance(&stream, seq);
         self
     }
     pub fn at(&self, stream: &StreamId) -> Seq {
-        self.positions
-            .iter()
-            .find(|(s, _)| s == stream)
-            .map(|(_, q)| *q)
-            .unwrap_or(Seq::ORIGIN)
+        self.positions.get(stream).copied().unwrap_or(Seq::ORIGIN)
     }
     pub fn try_map_streams<F, E>(&self, mut f: F) -> Result<Cursor, E>
     where
         F: FnMut(StreamId) -> Result<StreamId, E>,
     {
         let mut out = Cursor {
-            positions: Vec::with_capacity(self.positions.len()),
-            from_head: self.from_head,
-            snapshot: self.snapshot.clone(),
+            positions: BTreeMap::new(),
+            unlisted: self.unlisted.clone(),
         };
         for (stream, seq) in &self.positions {
             out.advance(&f(stream.clone())?, *seq);
@@ -211,9 +281,8 @@ impl Cursor {
         F: FnMut(&StreamId) -> Option<StreamId>,
     {
         let mut out = Cursor {
-            positions: Vec::with_capacity(self.positions.len()),
-            from_head: self.from_head,
-            snapshot: self.snapshot.clone(),
+            positions: BTreeMap::new(),
+            unlisted: self.unlisted.clone(),
         };
         for (stream, seq) in &self.positions {
             if let Some(mapped) = f(stream) {
@@ -224,11 +293,14 @@ impl Cursor {
     }
     /// Advance monotonically (never moves backwards; idempotent on replays).
     pub fn advance(&mut self, stream: &StreamId, seq: Seq) {
-        match self.positions.iter_mut().find(|(s, _)| s == stream) {
-            Some((_, q)) if *q < seq => *q = seq,
-            Some(_) => {}
-            None => self.positions.push((stream.clone(), seq)),
-        }
+        self.positions
+            .entry(stream.clone())
+            .and_modify(|q| {
+                if *q < seq {
+                    *q = seq;
+                }
+            })
+            .or_insert(seq);
     }
 }
 

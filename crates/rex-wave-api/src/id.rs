@@ -102,6 +102,17 @@ macro_rules! branded_str {
                 v.0
             }
         }
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+        impl std::str::FromStr for $name {
+            type Err = InvalidId;
+            fn from_str(s: &str) -> Result<Self, InvalidId> {
+                Self::parse(s)
+            }
+        }
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(&self.0)
@@ -553,5 +564,25 @@ mod compat_tests {
             RunnerKind::from_thread_bytes(b"plain-bb-id"),
             RunnerKind::Bb
         );
+    }
+
+    #[test]
+    fn principal_ord_variant_order_is_pinned() {
+        let op = Principal::Operator {
+            seat: SeatName::parse("owner").unwrap(),
+        };
+        let seat = Principal::Seat {
+            seat: SeatName::parse("alice").unwrap(),
+        };
+        let worker = Principal::Worker {
+            wave: WaveSlug::parse("w1").unwrap(),
+            role: RoleName::parse("r1").unwrap(),
+        };
+        let sys = Principal::System {
+            part: SystemPart::Herald,
+        };
+        assert!(op < seat);
+        assert!(seat < worker);
+        assert!(worker < sys);
     }
 }

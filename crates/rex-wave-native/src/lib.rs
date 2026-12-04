@@ -3,8 +3,7 @@
 pub mod claude;
 pub mod codex;
 pub mod common;
-pub mod process;
-pub mod workspace;
+pub use rex_wave_host_common::{process, workspace};
 
 pub use claude::{
     CLAUDE_BIN_ENV, ClaudeBridge, ClaudeFeed, ClaudeHost, ClaudeRunnerConfig, build_claude_args,

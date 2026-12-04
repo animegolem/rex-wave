@@ -14,10 +14,11 @@ use rex_wave_api::{
 };
 use rex_wave_runtime::{DecideCtx, Service};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use tokio::sync::watch;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,10 +270,6 @@ impl WaveService {
         })
     }
 
-    pub fn with_state_dir(self: Arc<Self>, _state_dir: PathBuf) -> Arc<Self> {
-        self
-    }
-
     pub fn bind_host(&self, host: Arc<dyn AgentHost>) {
         let _ = self.host.set(host);
     }
@@ -474,7 +471,7 @@ fn load_router_pins(path: &Path) -> PinnedRouterStore {
     store
 }
 
-fn save_router_pins(path: &Path, store: &PinnedRouterStore) -> io::Result<()> {
+fn encode_router_pins(store: &PinnedRouterStore) -> io::Result<Vec<u8>> {
     let rows: Vec<PinnedRouterRow> = store
         .order
         .iter()
@@ -485,22 +482,54 @@ fn save_router_pins(path: &Path, store: &PinnedRouterStore) -> io::Result<()> {
                 .map(|(runner, agent)| (k.0.clone(), k.1.clone(), k.2, *runner, agent.clone()))
         })
         .collect();
-    let bytes = serde_json::to_vec(&rows).map_err(io::Error::other)?;
-    rex_wave_fs::write_atomic_path(path, &bytes, 0o600, false)
+    serde_json::to_vec(&rows).map_err(io::Error::other)
 }
 
-/// Looks up a persisted runner pin for a legacy bare-provider worker attempt.
+type PinCacheSig = (u64, u64, Option<SystemTime>, u64);
+type PinCacheEntry = (PinCacheSig, BTreeMap<PinnedAttemptKey, RunnerKind>);
+
+fn pin_lookup_cache() -> &'static Mutex<HashMap<PathBuf, PinCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PinCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Looks up a persisted runner pin for a legacy bare-provider worker attempt,
+/// caching the parsed table by file `(dev, ino, mtime, len)` to avoid re-reading
+/// disk on every bridge signal.
 pub fn lookup_pinned_runner(
     path: &Path,
     wave: &WaveSlug,
     role: &RoleName,
     attempt: u32,
 ) -> Option<RunnerKind> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok((_file, meta)) = rex_wave_fs::open_regular_nofollow(path) else {
+        return None;
+    };
+    let sig: PinCacheSig = (meta.dev(), meta.ino(), meta.modified().ok(), meta.len());
+    let key = (wave.clone(), role.clone(), attempt);
+    {
+        let cache = pin_lookup_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_sig, entries)) = cache.get(path)
+            && *cached_sig == sig
+        {
+            return entries.get(&key).copied();
+        }
+    }
     let store = load_router_pins(path);
-    store
+    let runners: BTreeMap<PinnedAttemptKey, RunnerKind> = store
         .entries
-        .get(&(wave.clone(), role.clone(), attempt))
-        .map(|(r, _)| *r)
+        .into_iter()
+        .map(|(k, (r, _))| (k, r))
+        .collect();
+    let found = runners.get(&key).copied();
+    let mut cache = pin_lookup_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (sig, runners));
+    found
 }
 
 /// N-way `AgentHost` multiplexer backed by `Arc<dyn AgentHost>` slots per [`RunnerKind`].
@@ -511,6 +540,7 @@ pub struct HostRouter {
     config_rx: Option<watch::Receiver<RexConfig>>,
     pin_store: Option<PathBuf>,
     pinned_attempts: Arc<Mutex<PinnedRouterStore>>,
+    pin_io_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HostRouter {
@@ -521,6 +551,7 @@ impl HostRouter {
             config_rx: None,
             pin_store: None,
             pinned_attempts: Arc::new(Mutex::new(PinnedRouterStore::default())),
+            pin_io_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -534,6 +565,7 @@ impl HostRouter {
             config_rx: None,
             pin_store: None,
             pinned_attempts: Arc::new(Mutex::new(PinnedRouterStore::default())),
+            pin_io_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -572,64 +604,108 @@ impl HostRouter {
 
 impl AgentHost for HostRouter {
     fn spawn(&self, mut req: SpawnRequest) -> BoxFut<'_, Result<HostThreadId, HostError>> {
-        let resolved: Result<(RunnerKind, AgentSpec), HostError> =
-            if RunnerKind::strip_provider_prefix(req.agent.provider.as_str()).is_some() {
-                let mut effective_agent = req.agent.clone();
-                route_provider_with_config(&effective_agent.provider, self.default_runner, None)
-                    .map(|routed| {
-                        effective_agent.provider = routed.provider;
-                        (routed.target, effective_agent)
-                    })
-            } else {
-                let key = (req.wave.clone(), req.role.clone(), req.attempt);
-                let mut pinned = self
-                    .pinned_attempts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = pinned.entries.get(&key).cloned() {
-                    Ok(existing)
-                } else {
-                    let cfg = self.config_rx.as_ref().map(|rx| rx.borrow().clone());
+        Box::pin(async move {
+            let (target, effective_agent) =
+                if RunnerKind::strip_provider_prefix(req.agent.provider.as_str()).is_some() {
                     let mut effective_agent = req.agent.clone();
-                    match route_provider_with_config(
+                    let routed = route_provider_with_config(
                         &effective_agent.provider,
                         self.default_runner,
-                        cfg.as_ref(),
-                    ) {
-                        Ok(routed) => {
+                        None,
+                    )?;
+                    effective_agent.provider = routed.provider;
+                    (routed.target, effective_agent)
+                } else {
+                    let key = (req.wave.clone(), req.role.clone(), req.attempt);
+                    if let Some(existing) = self
+                        .pinned_attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .get(&key)
+                        .cloned()
+                    {
+                        existing
+                    } else {
+                        let _io_guard = self.pin_io_lock.lock().await;
+                        let maybe_existing = self
+                            .pinned_attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entries
+                            .get(&key)
+                            .cloned();
+                        if let Some(existing) = maybe_existing {
+                            existing
+                        } else {
+                            let cfg = self.config_rx.as_ref().map(|rx| rx.borrow().clone());
+                            let mut effective_agent = req.agent.clone();
+                            let routed = route_provider_with_config(
+                                &effective_agent.provider,
+                                self.default_runner,
+                                cfg.as_ref(),
+                            )?;
                             effective_agent.provider = routed.provider;
                             let pair = (routed.target, effective_agent);
-                            let mut evicted: Option<(PinnedAttemptKey, (RunnerKind, AgentSpec))> =
-                                None;
-                            if pinned.entries.len() >= 1024
-                                && let Some(oldest) = pinned.order.pop_front()
-                                && let Some(val) = pinned.entries.remove(&oldest)
-                            {
-                                evicted = Some((oldest, val));
-                            }
-                            pinned.order.push_back(key.clone());
-                            pinned.entries.insert(key.clone(), pair.clone());
-                            if let Some(ref path) = self.pin_store
-                                && let Err(e) = save_router_pins(path, &pinned)
-                            {
-                                pinned.entries.remove(&key);
-                                pinned.order.pop_back();
-                                if let Some((old_k, old_v)) = evicted {
-                                    pinned.order.push_front(old_k.clone());
-                                    pinned.entries.insert(old_k, old_v);
+                            let (evicted, encoded) = {
+                                let mut pinned = self
+                                    .pinned_attempts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut evicted: Option<(
+                                    PinnedAttemptKey,
+                                    (RunnerKind, AgentSpec),
+                                )> = None;
+                                if pinned.entries.len() >= 1024
+                                    && let Some(oldest) = pinned.order.pop_front()
+                                    && let Some(val) = pinned.entries.remove(&oldest)
+                                {
+                                    evicted = Some((oldest, val));
                                 }
-                                return Box::pin(async move {
-                                    Err(HostError::Unreachable(format!("persist router pin: {e}")))
-                                });
+                                pinned.order.push_back(key.clone());
+                                pinned.entries.insert(key.clone(), pair.clone());
+                                let encoded = if self.pin_store.is_some() {
+                                    Some(encode_router_pins(&pinned))
+                                } else {
+                                    None
+                                };
+                                (evicted, encoded)
+                            };
+                            if let (Some(path), Some(bytes_res)) = (self.pin_store.clone(), encoded)
+                            {
+                                let write_res: io::Result<()> = match bytes_res {
+                                    Ok(bytes) => tokio::task::spawn_blocking(move || {
+                                        rex_wave_fs::write_atomic_path(&path, &bytes, 0o600, false)
+                                    })
+                                    .await
+                                    .map_err(io::Error::other)
+                                    .and_then(|r| r),
+                                    Err(e) => Err(e),
+                                };
+                                if let Err(e) = write_res {
+                                    let mut pinned = self
+                                        .pinned_attempts
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    pinned.entries.remove(&key);
+                                    if pinned.order.back() == Some(&key) {
+                                        pinned.order.pop_back();
+                                    } else {
+                                        pinned.order.retain(|k| k != &key);
+                                    }
+                                    if let Some((old_k, old_v)) = evicted {
+                                        pinned.order.push_front(old_k.clone());
+                                        pinned.entries.insert(old_k, old_v);
+                                    }
+                                    return Err(HostError::Unreachable(format!(
+                                        "persist router pin: {e}"
+                                    )));
+                                }
                             }
-                            Ok(pair)
+                            pair
                         }
-                        Err(e) => Err(e),
                     }
-                }
-            };
-        Box::pin(async move {
-            let (target, effective_agent) = resolved?;
+                };
             let is_bare_antigravity = target == RunnerKind::T3
                 && effective_agent
                     .provider

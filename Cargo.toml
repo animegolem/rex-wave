@@ -11,6 +11,7 @@ members = [
     "crates/rex-wave-waves",
     "crates/rex-wave-notify",
     "crates/rex-wave-mailbridge",
+    "crates/rex-wave-host-common",
     "crates/rex-wave-bb",
     "crates/rex-wave-t3",
     "crates/rex-wave-acp",
@@ -43,7 +44,7 @@ getrandom = "0.3.4"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 schemars = "=1.2.2"
 tempfile = "3.24.0"
-rquickjs = { version = "0.14.0", default-features = false, features = ["futures", "parallel", "array-buffer", "properties"] }
+rquickjs = { version = "0.14.0", default-features = false, features = ["futures", "parallel"] }
 ratatui = "0.30.0"
 crossterm = "0.29.0"
 clap = { version = "4.6.1", features = ["derive", "env"] }
@@ -62,6 +63,7 @@ rex-wave-board = { path = "crates/rex-wave-board" }
 rex-wave-waves = { path = "crates/rex-wave-waves" }
 rex-wave-notify = { path = "crates/rex-wave-notify" }
 rex-wave-mailbridge = { path = "crates/rex-wave-mailbridge" }
+rex-wave-host-common = { path = "crates/rex-wave-host-common" }
 rex-wave-bb = { path = "crates/rex-wave-bb" }
 rex-wave-t3 = { path = "crates/rex-wave-t3" }
 rex-wave-acp = { path = "crates/rex-wave-acp" }
@@ -78,3 +80,12 @@ unsafe_code = "forbid"
 # would add an allocation per message.
 large_enum_variant = "allow"
 type_complexity = "allow"
+
+# Keep file:line backtraces for workspace crates while stripping full DWARF
+# from debug/test builds and external dependencies. This cuts target/ size,
+# link time, CI cache transfer, and macOS test-subprocess launch overhead.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

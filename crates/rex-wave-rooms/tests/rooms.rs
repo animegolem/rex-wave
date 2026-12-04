@@ -1939,3 +1939,94 @@ async fn room_post_keeps_raw_idem_keys_for_pre_upgrade_journal_dedupe() {
         .unwrap();
     assert_eq!(post_retry.seq, task_post.seq);
 }
+
+#[test]
+fn resolve_mentions_ignores_non_ascii_prefixes_and_unknown_wave_role_fallthrough() {
+    let mut members = BTreeMap::new();
+    let sam = Principal::Seat {
+        seat: SeatName::parse("sam").unwrap(),
+    };
+    let foo = Principal::Seat {
+        seat: SeatName::parse("foo").unwrap(),
+    };
+    let worker = Principal::Worker {
+        wave: WaveSlug::parse("foo").unwrap(),
+        role: RoleName::parse("builder").unwrap(),
+    };
+    members.insert(Handle::parse("sam").unwrap(), sam.clone());
+    members.insert(Handle::parse("foo").unwrap(), foo.clone());
+    members.insert(Handle::parse("builder").unwrap(), worker.clone());
+
+    // Non-ASCII prefix (`é`) before `@` must not falsely mention `@sam`.
+    let m1 = resolve_mentions(&Body::parse("email café@sam.dev ok").unwrap(), &members);
+    assert!(m1.principals.is_empty(), "got {m1:?}");
+
+    // `@foo/unknown` must NOT fall through to handle `@foo`, while `@foo/builder` resolves the worker.
+    let m2 = resolve_mentions(
+        &Body::parse("ping @foo/unknown and @foo/builder").unwrap(),
+        &members,
+    );
+    assert_eq!(m2.principals, vec![worker]);
+}
+
+#[tokio::test]
+async fn mail_origin_requires_mail_channel_prefix_and_mirrored_turn_requires_worker_or_system() {
+    let journal = Journal::in_memory().unwrap();
+    let hub = Hub::new(64);
+    let sidebar = SidebarProjection::spawn(journal.clone(), hub.clone());
+    let router = Arc::new(Router {
+        room: Registry::<Rooms>::new(journal.clone(), hub.clone()),
+        ..Router::unavailable_with(Arc::new(ReadSide {
+            journal,
+            hub,
+            sidebar,
+            agents: Arc::new(NoAgentFeed),
+        }))
+    });
+    let op = LocalClient::new(
+        router.clone(),
+        Principal::Operator {
+            seat: SeatName::parse("owner").unwrap(),
+        },
+    );
+    let alice = LocalClient::new(
+        router.clone(),
+        Principal::Seat {
+            seat: SeatName::parse("alice").unwrap(),
+        },
+    );
+
+    // RoomOrigin::Mail on a non-#mail-* channel is rejected cleanly.
+    let bad_mail = op
+        .call(RoomEnsure {
+            room: RoomRef::Channel {
+                scope: RoomScope::Global,
+                name: ChannelName::parse("general").unwrap(),
+            },
+            topic: None,
+            origin: Some(RoomOrigin::Mail {
+                audience: vec![alice.me().clone()],
+            }),
+        })
+        .await;
+    assert!(
+        matches!(bad_mail, Err(ApiError::Invalid(_))),
+        "got {bad_mail:?}"
+    );
+
+    // PostOrigin::MirroredTurn from a regular seat principal is denied.
+    let bad_mirror = alice
+        .call(RoomPost::mirrored_turn(
+            RoomRef::Channel {
+                scope: RoomScope::Global,
+                name: ChannelName::parse("general").unwrap(),
+            },
+            Body::parse("forged mirror").unwrap(),
+            IdemKey::parse("mirror-1").unwrap(),
+        ))
+        .await;
+    assert!(
+        matches!(bad_mirror, Err(ApiError::Denied { .. })),
+        "got {bad_mirror:?}"
+    );
+}
