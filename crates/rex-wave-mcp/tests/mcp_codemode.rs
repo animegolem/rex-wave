@@ -1948,3 +1948,142 @@ async fn mcp_read_room_tail_seeks_last_200_entries() {
     drop(cli_w);
     server_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn codemode_handles_rquickjs_015_memory_safety_vectors_and_failed_microtasks() {
+    let harness = TestHarness::new();
+    let sam = harness.client(seat_principal("sam"));
+
+    let safety_out = run_code(
+        &sam,
+        r#"
+            const mapVisited = [];
+            const map = new Map([[1, "a"], [2, "b"], [3, "c"]]);
+            for (const [k, v] of map) {
+                mapVisited.push(`${k}:${v}`);
+                if (k === 1) {
+                    map.clear();
+                    map.set(4, "d");
+                }
+            }
+
+            const iterCascadeMap = new Map();
+            iterCascadeMap.set("dead", 1);
+            iterCascadeMap.set("holder", 2);
+            let CascadeIt = iterCascadeMap.keys();
+            CascadeIt.next();
+            iterCascadeMap.delete("dead");
+            iterCascadeMap.set("holder", CascadeIt);
+            CascadeIt = null;
+            iterCascadeMap.clear();
+            const iterCascadeSize = iterCascadeMap.size;
+
+            const setVisited = [];
+            const set = new Set(["x", "y", "z"]);
+            for (const item of set) {
+                setVisited.push(item);
+                if (item === "x") {
+                    set.clear();
+                    set.add("w");
+                }
+            }
+
+            const fr = new FinalizationRegistry(() => {});
+            const tokenA = {};
+            const tokenB = {};
+            const liveTargets = [];
+            for (let i = 0; i < 8; i += 1) {
+                const targetA = { i };
+                const targetB = { i };
+                liveTargets.push(targetA, targetB);
+                fr.register(targetA, i, tokenA);
+                fr.register(targetB, i, tokenB);
+            }
+            let chainedTarget = {};
+            const anchorTarget = {};
+            liveTargets.push(anchorTarget);
+            fr.register(anchorTarget, chainedTarget, tokenA);
+            fr.register(chainedTarget, "tail", tokenA);
+            chainedTarget = null;
+            const unregFirst = fr.unregister(tokenA);
+            const unregSecond = fr.unregister(tokenA);
+            const unregB = fr.unregister(tokenB);
+            liveTargets.length = 0;
+
+            function* prologueGen(a = (() => 11)(), b = (() => a * 2)()) {
+                yield a + b;
+            }
+            const genVal = prologueGen().next().value;
+
+            function outerClosure(seed) {
+                let acc = seed;
+                const bump = (d) => { acc += d; return acc; };
+                return [bump(3), (() => bump(4))()];
+            }
+            const closureVals = outerClosure(10);
+
+            const emptyEvalVal = (() => {
+                let local = 9;
+                return [typeof eval(), local];
+            })();
+
+            const longKey = ("p".repeat(20000)).slice(3, 18503);
+            const bag = {};
+            bag[longKey] = 77;
+
+            return {
+                mapVisited,
+                iterCascadeSize,
+                setVisited,
+                unregFirst,
+                unregSecond,
+                unregB,
+                genVal,
+                closureVals,
+                emptyEvalVal,
+                longKeyHit: bag[longKey],
+                longKeyLen: Object.keys(bag)[0].length,
+            };
+        "#,
+        Budget::default(),
+    )
+    .await
+    .expect("RUSTSEC-2026-0709 regression vectors execute cleanly");
+
+    assert_eq!(
+        safety_out.value,
+        json!({
+            "mapVisited": ["1:a", "4:d"],
+            "iterCascadeSize": 0,
+            "setVisited": ["x", "w"],
+            "unregFirst": true,
+            "unregSecond": false,
+            "unregB": true,
+            "genVal": 33,
+            "closureVals": [13, 17],
+            "emptyEvalVal": ["undefined", 9],
+            "longKeyHit": 77,
+            "longKeyLen": 18500,
+        })
+    );
+
+    let job_err = run_code(
+        &sam,
+        r#"
+            queueMicrotask(() => {
+                throw new Error("queued microtask failure");
+            });
+            await new Promise(() => {});
+        "#,
+        Budget::default(),
+    )
+    .await
+    .expect_err("unhandled microtask exception must fail immediately via JobError");
+    match job_err {
+        CodeError::Thrown(msg) => assert!(
+            msg.contains("queued microtask failure"),
+            "unexpected microtask error message: {msg}"
+        ),
+        other => panic!("expected CodeError::Thrown, got {other:?}"),
+    }
+}

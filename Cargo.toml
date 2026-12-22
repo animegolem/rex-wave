@@ -44,7 +44,7 @@ getrandom = "0.3.4"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 schemars = "=1.2.2"
 tempfile = "3.24.0"
-rquickjs = { version = "0.14.0", default-features = false, features = ["futures", "parallel"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["futures", "parallel"] }
 ratatui = "0.30.0"
 crossterm = "0.29.0"
 clap = { version = "4.6.1", features = ["derive", "env"] }

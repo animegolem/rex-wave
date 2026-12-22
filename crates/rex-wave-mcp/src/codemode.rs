@@ -9,7 +9,9 @@ use crate::{allowed_tools, parse_wire_command, to_camel_case, unwrap_wire_reply}
 use futures_util::stream::{FuturesUnordered, Stream};
 use rex_wave_api::*;
 use rquickjs::prelude::Async;
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function, Promise};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Exception, Function, JobError, Promise,
+};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
@@ -226,7 +228,7 @@ pub async fn run_code<C: Client>(
     });
 
     let mut calls: Vec<CallTrace> = Vec::new();
-    let outcome_json = {
+    let outcome_res: Result<Result<String, CodeError>, JobError> = {
         let mut eval_pin = std::pin::pin!(eval_fut);
         let mut sleep_pin = std::pin::pin!(tokio::time::sleep_until(deadline_tokio));
         let mut in_flight: FuturesUnordered<PendingCallFut<'_>> = FuturesUnordered::new();
@@ -236,7 +238,7 @@ pub async fn run_code<C: Client>(
             loop {
                 if Instant::now() >= deadline_std {
                     interrupted.store(true, Ordering::Relaxed);
-                    return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
+                    return Poll::Ready(Ok(Err(CodeError::Deadline(budget.deadline))));
                 }
 
                 if let Poll::Ready(res) = eval_pin.as_mut().poll(cx) {
@@ -249,7 +251,7 @@ pub async fn run_code<C: Client>(
                     made_progress = true;
                     if started_calls >= budget.max_host_calls {
                         interrupted.store(true, Ordering::Relaxed);
-                        return Poll::Ready(Err(CodeError::HostCallBudget));
+                        return Poll::Ready(Ok(Err(CodeError::HostCallBudget)));
                     }
                     started_calls += 1;
 
@@ -343,7 +345,7 @@ pub async fn run_code<C: Client>(
 
                 if sleep_pin.as_mut().poll(cx).is_ready() {
                     interrupted.store(true, Ordering::Relaxed);
-                    return Poll::Ready(Err(CodeError::Deadline(budget.deadline)));
+                    return Poll::Ready(Ok(Err(CodeError::Deadline(budget.deadline))));
                 }
 
                 if !made_progress {
@@ -356,7 +358,19 @@ pub async fn run_code<C: Client>(
 
     rt.set_interrupt_handler(None).await;
 
-    let raw_json = outcome_json?;
+    let raw_json = match outcome_res {
+        Ok(res) => res?,
+        Err(job_err) => {
+            return Err(classify_job_error(
+                &ctx,
+                job_err,
+                &interrupted,
+                deadline_std,
+                budget.deadline,
+            )
+            .await);
+        }
+    };
     let value: Value = serde_json::from_str(&raw_json)
         .map_err(|e| CodeError::Thrown(format!("invalid return JSON: {e}")))?;
 
@@ -473,6 +487,35 @@ fn classify_rquickjs_err(
     }
     let msg = err.to_string();
     classify_message(&msg, deadline)
+}
+
+async fn classify_job_error(
+    ctx: &AsyncContext,
+    job_err: JobError,
+    interrupted: &AtomicBool,
+    deadline_at: Instant,
+    deadline: Duration,
+) -> CodeError {
+    if interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline_at {
+        return CodeError::Deadline(deadline);
+    }
+    ctx.with(|qctx| {
+        let caught = match job_err.into_value(&qctx) {
+            Ok(value) => {
+                if let Some(ex) = value
+                    .as_object()
+                    .and_then(|obj| Exception::from_object(obj.clone()))
+                {
+                    CaughtError::Exception(ex)
+                } else {
+                    CaughtError::Value(value)
+                }
+            }
+            Err(err) => CaughtError::Error(err),
+        };
+        classify_caught_error(&qctx, caught, interrupted, deadline_at, deadline)
+    })
+    .await
 }
 
 fn classify_caught_error<'js>(
