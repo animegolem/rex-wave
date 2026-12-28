@@ -77,8 +77,16 @@ pub(super) fn authenticate_request(
     headers: &RequestHeaders,
     auth: &dyn Authenticator,
     operator: &SeatName,
+    allow_unauthenticated_operator: bool,
 ) -> Result<(Principal, Option<BbThreadId>), HttpError> {
     let Some(raw_auth) = headers.authorization.as_deref() else {
+        if !allow_unauthenticated_operator {
+            return Err(HttpError::new(
+                "401 Unauthorized",
+                "unauthorized",
+                "Authorization: Bearer <token> required",
+            ));
+        }
         return Ok((
             Principal::Operator {
                 seat: operator.clone(),

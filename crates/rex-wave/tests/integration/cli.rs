@@ -96,6 +96,7 @@ async fn all_cli_verbs_round_trip_over_real_unix_socket() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens: PrincipalTokenTable::new(),
     });
     let server = tokio::spawn(serve_listener(listener, router, auth));
@@ -294,6 +295,7 @@ async fn cli_watch_streams_live_room_frames_over_uds() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens: PrincipalTokenTable::new(),
     });
     let server = tokio::spawn(serve_listener(listener, router, auth));

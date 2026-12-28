@@ -22,6 +22,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import socket
 import stat
 import sys
@@ -30,6 +31,7 @@ from pathlib import Path
 
 FORK_MARKER = "\u2442"  # '⑂'
 ALLOWED_KINDS = {"interactive", "bg"}
+MAX_DIGESTS = 64
 
 
 def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> int:
@@ -100,30 +102,36 @@ def find_name_collision(sdir: Path, display_name: str, expected_session_id: str)
     return None
 
 
+def matches(pattern: str, value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
 def format_nudge(claim: dict) -> dict:
-    seat = claim.get("seat", "unknown")
-    incarnation = claim.get("incarnation_id", "unknown")
-    canary = claim.get("canary_token")
-    if canary:
-        text = (
-            f"[rex-wave canary] Confirm route for @{seat} ({incarnation}): "
-            f"rex-wave presence confirm-canary --seat {seat} --incarnation {incarnation} --canary {canary}"
-        )
-    else:
-        refs = claim.get("referents") or []
-        parts = [
-            f"{str(r.get('sha256', ''))[:16]} from @{r.get('from', 'unknown')}: {r.get('subject', '')}"
-            for r in refs[:5]
-        ]
-        summary = "; ".join(parts)
-        text = f"[rex-wave mail] {len(refs)} letter(s) for @{seat}: {summary}. Run `rex-wave mail check --seat {seat}`."
-    return {
-        "schema": 1,
-        "type": "rex_wave_nudge",
-        "seat": seat,
-        "incarnation_id": incarnation,
-        "text": text,
-    }
+    seat = claim.get("seat")
+    refs = claim.get("referents")
+    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+        raise ValueError("invalid pointer")
+    payload = {"schema": 1, "type": "rex_wave_nudge", "seat": seat}
+    incarnation = claim.get("incarnation_id")
+    if matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation):
+        payload["incarnation_id"] = incarnation
+    if "canary_token" in claim:
+        canary = claim["canary_token"]
+        if refs or not matches(r"rwc_[0-9a-f]{32}", canary) or "incarnation_id" not in payload:
+            raise ValueError("invalid canary")
+        payload["text"] = f"[rex-wave canary]\nseat: {seat}\nincarnation: {incarnation}\nchallenge: {canary}"
+        return payload
+    if not refs or any(
+        not isinstance(ref, dict) or not matches(r"[0-9a-f]{64}", ref.get("sha256"))
+        for ref in refs
+    ):
+        raise ValueError("invalid referents")
+    lines = ["[rex-wave mail]", f"seat: {seat}", f"count: {len(refs)}", "sha256:"]
+    lines.extend(ref["sha256"] for ref in refs[:MAX_DIGESTS])
+    if len(refs) > MAX_DIGESTS:
+        lines.append(f"omitted: {len(refs) - MAX_DIGESTS}")
+    payload["text"] = "\n".join(lines)
+    return payload
 
 
 def main() -> int:
@@ -132,13 +140,22 @@ def main() -> int:
     except Exception as err:
         return emit("unknown", "invalid-claim", str(err))
 
+    if not isinstance(claim, dict):
+        return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
         return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
+
+    try:
+        message = format_nudge(claim)
+    except ValueError:
+        return emit("refused", "invalid-pointer")
 
     if os.environ.get("BELL_GUARD") == "1":
         return emit("deferred", "bell-guard", "BELL_GUARD=1 suppresses Claude session rings")
 
-    endpoint = claim.get("endpoint") or {}
+    endpoint = claim.get("endpoint")
+    if not isinstance(endpoint, dict):
+        return emit("unknown", "wrong-transport")
     if endpoint.get("transport") != "claude_session":
         return emit(
             "unknown",
@@ -206,7 +223,7 @@ def main() -> int:
     if not stat.S_ISSOCK(st.st_mode):
         return emit("refused", "address-gone", f"{sock_path} is not a Unix socket")
 
-    payload_bytes = (json.dumps(format_nudge(claim), separators=(",", ":")) + "\n").encode("utf-8")
+    payload_bytes = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
     timeout = float(os.environ.get("CLAUDE_SOCKET_TIMEOUT_SECS", "4"))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)

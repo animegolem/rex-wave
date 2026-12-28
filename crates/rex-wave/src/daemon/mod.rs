@@ -75,7 +75,7 @@ use rex_wave_runtime::{
 use rex_wave_store::Journal;
 use rex_wave_t3::{T3Bridge, T3Feed, T3Host};
 use rex_wave_transport::{
-    Authenticator, ConnectionHooks, StateDirAuthenticator, bind_unix_prepared,
+    Authenticator, ConnectionHooks, PeerUidPolicy, StateDirAuthenticator, bind_unix_prepared,
     serve_listener_with_hooks,
 };
 use rex_wave_waves::{HostRouter, WaveConductor, Waves};
@@ -99,6 +99,12 @@ struct DaemonSignalListeners {
     sigterm: tokio::signal::unix::Signal,
     #[cfg(unix)]
     sighup: Option<tokio::signal::unix::Signal>,
+}
+
+struct NativeBridges {
+    acp: Arc<AcpBridge>,
+    claude: Arc<ClaudeBridge>,
+    codex: Arc<CodexBridge>,
 }
 
 impl DaemonSignalListeners {
@@ -272,6 +278,11 @@ pub async fn run_classified(
     }
     let house =
         rex_wave_mailbridge::load_house_profile().map_err(|e| format!("house profile: {e}"))?;
+    let peer_uid_policy = args.peer_uid_policy.unwrap_or(if house.peer_uid_tui_only {
+        PeerUidPolicy::TuiOnly
+    } else {
+        PeerUidPolicy::All
+    });
     let sock_path = resolve_socket_path(socket_override.as_deref());
     let state_dir = state_dir_for(&sock_path);
     let journal_path = args
@@ -340,7 +351,8 @@ pub async fn run_classified(
         RunnerMode::Acp => RunnerKind::Acp,
         RunnerMode::Claude | RunnerMode::Native => RunnerKind::Claude,
         RunnerMode::Codex => RunnerKind::Codex,
-        RunnerMode::Bb | RunnerMode::Both => RunnerKind::Bb,
+        // The router needs a default kind even when it has no registered hosts.
+        RunnerMode::Bb | RunnerMode::Both | RunnerMode::None => RunnerKind::Bb,
     };
     let t3_cfg = match runner_mode {
         RunnerMode::T3 | RunnerMode::Both => {
@@ -350,7 +362,8 @@ pub async fn run_classified(
         | RunnerMode::Acp
         | RunnerMode::Claude
         | RunnerMode::Codex
-        | RunnerMode::Native => None,
+        | RunnerMode::Native
+        | RunnerMode::None => None,
     };
 
     let http_listener = match args.http {
@@ -467,31 +480,37 @@ pub async fn run_classified(
         | RunnerMode::Acp
         | RunnerMode::Claude
         | RunnerMode::Codex
-        | RunnerMode::Native => None,
+        | RunnerMode::Native
+        | RunnerMode::None => None,
     };
 
     let t3_bridge = t3_cfg.map(|cfg| T3Bridge::new(cfg.with_config_watch(config_svc.subscribe())));
-    let acp_bridge = AcpBridge::new(
-        AcpConfig::from_env()
+    let native = (runner_mode != RunnerMode::None).then(|| {
+        let acp = AcpBridge::new(
+            AcpConfig::from_env()
+                .with_state_dir(state_dir.clone())
+                .with_socket_path(sock_path.clone())
+                .with_default_runner(default_target)
+                .with_config_watch(config_svc.subscribe()),
+        );
+        let mut claude_cfg = ClaudeRunnerConfig::from_env()
             .with_state_dir(state_dir.clone())
             .with_socket_path(sock_path.clone())
-            .with_default_runner(default_target)
-            .with_config_watch(config_svc.subscribe()),
-    );
-    let mut claude_cfg = ClaudeRunnerConfig::from_env()
-        .with_state_dir(state_dir.clone())
-        .with_socket_path(sock_path.clone())
-        .with_config_watch(config_svc.subscribe());
-    let mut codex_cfg = CodexRunnerConfig::from_env()
-        .with_state_dir(state_dir.clone())
-        .with_socket_path(sock_path.clone())
-        .with_config_watch(config_svc.subscribe());
-    if let Ok(exe) = std::env::current_exe() {
-        claude_cfg = claude_cfg.with_rex_wave_bin(exe.clone());
-        codex_cfg = codex_cfg.with_rex_wave_bin(exe);
-    }
-    let claude_bridge = ClaudeBridge::new(claude_cfg);
-    let codex_bridge = CodexBridge::new(codex_cfg);
+            .with_config_watch(config_svc.subscribe());
+        let mut codex_cfg = CodexRunnerConfig::from_env()
+            .with_state_dir(state_dir.clone())
+            .with_socket_path(sock_path.clone())
+            .with_config_watch(config_svc.subscribe());
+        if let Ok(exe) = std::env::current_exe() {
+            claude_cfg = claude_cfg.with_rex_wave_bin(exe.clone());
+            codex_cfg = codex_cfg.with_rex_wave_bin(exe);
+        }
+        NativeBridges {
+            acp,
+            claude: ClaudeBridge::new(claude_cfg),
+            codex: CodexBridge::new(codex_cfg),
+        }
+    });
     config_hook.bind_runner_liveness(
         bb_bridge.as_ref().map(|b| {
             let b = b.clone();
@@ -506,18 +525,22 @@ pub async fn run_classified(
     let t3_conn_rx = t3_bridge.as_ref().map(|t| t.watch_connected());
 
     let mut feed_entries: Vec<(RunnerKind, Arc<dyn AgentFeed>)> = Vec::new();
-    feed_entries.push((RunnerKind::Acp, Arc::new(AcpFeed(acp_bridge.clone()))));
+    if let Some(native) = &native {
+        feed_entries.push((RunnerKind::Acp, Arc::new(AcpFeed(native.acp.clone()))));
+    }
     if let Some(ref t) = t3_bridge {
         feed_entries.push((RunnerKind::T3, Arc::new(T3Feed(t.clone()))));
     }
     if let Some(ref b) = bb_bridge {
         feed_entries.push((RunnerKind::Bb, b.clone()));
     }
-    feed_entries.push((
-        RunnerKind::Claude,
-        Arc::new(ClaudeFeed(claude_bridge.clone())),
-    ));
-    feed_entries.push((RunnerKind::Codex, Arc::new(CodexFeed(codex_bridge.clone()))));
+    if let Some(native) = &native {
+        feed_entries.push((
+            RunnerKind::Claude,
+            Arc::new(ClaudeFeed(native.claude.clone())),
+        ));
+        feed_entries.push((RunnerKind::Codex, Arc::new(CodexFeed(native.codex.clone()))));
+    }
     let composite_feed: Arc<dyn AgentFeed> = Arc::new(
         FeedRouter::new(feed_entries)
             .with_thread_resolver(journal_thread_resolver(journal.clone())),
@@ -591,25 +614,22 @@ pub async fn run_classified(
         }),
     });
 
-    acp_bridge.attach_backend(router.clone());
-    claude_bridge.attach_router(router.clone());
-    codex_bridge.attach_router(router.clone());
-
-    let host_router = Arc::new(
-        HostRouter::new(default_target)
+    let mut hosts = HostRouter::new(default_target);
+    if let Some(native) = &native {
+        native.acp.attach_backend(router.clone());
+        native.claude.attach_router(router.clone());
+        native.codex.attach_router(router.clone());
+        hosts = hosts
             .with_config_watch(config_svc.subscribe())
             .with_pin_store(state_dir.join("router-pins.json"))
-            .with_host(RunnerKind::Acp, AcpHost(acp_bridge.clone()))
-            .with_host(RunnerKind::Claude, ClaudeHost(claude_bridge.clone()))
-            .with_host(RunnerKind::Codex, CodexHost(codex_bridge.clone()))
-            .with_optional_host(
-                RunnerKind::Bb,
-                bb_bridge.as_ref().map(|b| BbHost(b.clone())),
-            )
-            .with_optional_host(
-                RunnerKind::T3,
-                t3_bridge.as_ref().map(|t| T3Host(t.clone())),
-            ),
+            .with_host(RunnerKind::Acp, AcpHost(native.acp.clone()))
+            .with_host(RunnerKind::Claude, ClaudeHost(native.claude.clone()))
+            .with_host(RunnerKind::Codex, CodexHost(native.codex.clone()));
+    }
+    let host_router = Arc::new(
+        hosts
+            .with_optional_host(RunnerKind::Bb, bb_bridge.clone().map(BbHost))
+            .with_optional_host(RunnerKind::T3, t3_bridge.clone().map(T3Host)),
     );
     wave_svc.bind_host(host_router.clone());
 
@@ -658,10 +678,12 @@ pub async fn run_classified(
     if let Some(t) = t3_bridge {
         supervisor.track_managed("t3-bridge", tokio::spawn(t.run(router.clone())));
     }
-    supervisor.track_managed(
-        "acp-bridge",
-        tokio::spawn(acp_bridge.clone().run(router.clone())),
-    );
+    if let Some(native) = &native {
+        supervisor.track_managed(
+            "acp-bridge",
+            tokio::spawn(native.acp.clone().run(router.clone())),
+        );
+    }
     for (transport, label, rx_opt) in [
         (TransportKind::BbThread, "BB", bb_conn_rx),
         (TransportKind::T3Thread, "T3 Code", t3_conn_rx),
@@ -701,11 +723,10 @@ pub async fn run_classified(
         disconnect_tx,
     });
 
-    let auth: Arc<dyn Authenticator> = Arc::new(StateDirAuthenticator::from_state_dir(
-        operator.clone(),
-        Some(daemon_uid),
-        &state_dir,
-    ));
+    let auth: Arc<dyn Authenticator> = Arc::new(
+        StateDirAuthenticator::from_state_dir(operator.clone(), Some(daemon_uid), &state_dir)
+            .with_peer_uid_policy(peer_uid_policy),
+    );
 
     let sink_client = system(SystemPart::WakeBell);
     let sink_shutdown = supervisor.shutdown_rx();
@@ -742,11 +763,13 @@ pub async fn run_classified(
 
     let serve_result = supervisor.run_until_shutdown(signals).await;
 
-    tokio::join!(
-        acp_bridge.shutdown_all(),
-        claude_bridge.shutdown(),
-        codex_bridge.shutdown(),
-    );
+    if let Some(native) = native {
+        tokio::join!(
+            native.acp.shutdown_all(),
+            native.claude.shutdown(),
+            native.codex.shutdown(),
+        );
+    }
     // Remove daemon.pid and wake-bell.addr BEFORE releasing bound_sock's exclusive
     // startup lock so a successor daemon's runtime files can never be deleted.
     drop(runtime_files);
@@ -786,6 +809,7 @@ mod tests {
             t3_url: None,
             t3_token: None,
             operator: "ops".into(),
+            peer_uid_policy: None,
             machine_id: None,
             wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,
@@ -816,6 +840,7 @@ mod tests {
             t3_url: None,
             t3_token: None,
             operator: "intruder".into(),
+            peer_uid_policy: None,
             machine_id: None,
             wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,
@@ -868,6 +893,7 @@ mod tests {
             t3_url: None,
             t3_token: None,
             operator: "owner".into(),
+            peer_uid_policy: None,
             machine_id: None,
             wake_bell: Some("127.0.0.1:0".parse().unwrap()),
             http: None,

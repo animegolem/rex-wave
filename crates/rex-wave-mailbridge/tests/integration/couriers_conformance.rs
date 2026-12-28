@@ -53,6 +53,8 @@ fn inc(s: &str) -> IncarnationId {
     IncarnationId::parse(s).expect("valid incarnation")
 }
 
+const TEST_CANARY: &str = "rwc_0123456789abcdef0123456789abcdef";
+
 fn sha(n: u64) -> Sha256Hex {
     Sha256Hex::parse(format!("{n:064x}")).expect("valid sha256")
 }
@@ -2101,7 +2103,7 @@ async fn reference_courier_scripts_enforce_body_blind_dry_run_and_claude_safety_
             display_name: Some("⑂ Bob-fork".into()),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let reply =
         invoke_courier_script(&claude_script, &fork_claim, Duration::from_secs(3), None).await;
@@ -2147,7 +2149,7 @@ async fn reference_courier_scripts_enforce_body_blind_dry_run_and_claude_safety_
             display_name: Some("SharedDesk".into()),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut cmd = tokio::process::Command::new(&claude_script);
     cmd.env("CLAUDE_SESSIONS_DIR", tmp.path())
@@ -3444,7 +3446,7 @@ async fn reference_adapters_speak_real_t3_cli_bb_send_and_codex_jsonrpc_contract
     let examples_dir = manifest_dir.join("../../examples/couriers.d");
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
 
-    // 1. `t3-thread`: verify positional `<thread> -` CLI contract + `--canary` confirmation flag!
+    // 1. `t3-thread`: verify positional `<thread> -` CLI contract and data-only canary.
     let t3_args_log = tmp.path().join("t3-cli.json");
     let fake_t3 = write_executable_script(
         tmp.path(),
@@ -3469,7 +3471,7 @@ print(json.dumps({{'ok': True}}))
             thread_id: T3ThreadId::parse("mcp:thr-xyz").unwrap(),
         },
         referents: vec![],
-        canary_token: Some("rwc_testcanary999".into()),
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c1 = tokio::process::Command::new(examples_dir.join("t3-thread"));
     c1.env("T3_BIN", &fake_t3)
@@ -3494,12 +3496,9 @@ print(json.dumps({{'ok': True}}))
         captured_t3["argv"],
         serde_json::json!(["thread", "send", "--json", "--", "mcp:thr-xyz", "-"])
     );
-    assert!(
-        captured_t3["stdin"]
-            .as_str()
-            .unwrap()
-            .contains("--canary rwc_testcanary999"),
-        "canary nudge must use --canary (never colliding with global --token)"
+    assert_eq!(
+        captured_t3["stdin"],
+        format!("[rex-wave canary]\nseat: bob\nincarnation: inc-t3-1\nchallenge: {TEST_CANARY}")
     );
 
     // 2. `bb-thread`: verify `POST /api/v1/threads/<encoded>/send` with `input` + `mode: "auto"`!
@@ -3527,7 +3526,7 @@ print(json.dumps({{'ok': True}}))
             thread_id: BbThreadId::parse("thr_bb_42").unwrap(),
         },
         referents: vec![],
-        canary_token: Some("rwc_bbcanary".into()),
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c2 = tokio::process::Command::new(examples_dir.join("bb-thread"));
     c2.env("BB_URL", format!("http://{addr}"))
@@ -3555,15 +3554,13 @@ print(json.dumps({{'ok': True}}))
     let parsed_bb_body: serde_json::Value = serde_json::from_str(http_body).unwrap();
     assert_eq!(parsed_bb_body["mode"], "auto");
     assert_eq!(parsed_bb_body["input"][0]["type"], "text");
-    assert!(
-        parsed_bb_body["input"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("--canary rwc_bbcanary")
+    assert_eq!(
+        parsed_bb_body["input"][0]["text"],
+        format!("[rex-wave canary]\nseat: bob\nincarnation: inc-bb-1\nchallenge: {TEST_CANARY}")
     );
 
     // 3. `codex-app-server`: verify RFC 6455 WebSocket upgrade + masked JSON-RPC 2.0
-    //    `initialize` -> `initialized` -> `turn/start` over Unix socket (`unix://...`)!
+    //    `initialize` -> `initialized` -> `thread/read` -> `turn/start` over Unix socket (`unix://...`)!
     let codex_sock = tmp.path().join("codex-app.sock");
     let uds_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
     let codex_server = tokio::spawn(async move {
@@ -3730,10 +3727,16 @@ print(json.dumps({{'ok': True}}))
                     r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock"}}}"#,
                 )
                 .await;
+            } else if method == "thread/read" {
+                write_ws_text(
+                    &mut stream,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"codex-thr-77","status":"idle"}}}"#,
+                )
+                .await;
             } else if method == "turn/start" {
                 write_ws_text(
                     &mut stream,
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"turnId":"t-1"}}"#,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"turnId":"t-1"}}"#,
                 )
                 .await;
                 break;
@@ -3752,7 +3755,7 @@ print(json.dumps({{'ok': True}}))
             client: "codex:codex-thr-77".into(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c3 = tokio::process::Command::new(examples_dir.join("codex-app-server"));
     c3.env(
@@ -3778,11 +3781,14 @@ print(json.dumps({{'ok': True}}))
         String::from_utf8_lossy(&out3.stderr),
     );
     let rpc_frames = codex_server.await.unwrap();
-    assert_eq!(rpc_frames.len(), 3);
+    assert_eq!(rpc_frames.len(), 4);
     assert_eq!(rpc_frames[0]["method"], "initialize");
     assert_eq!(rpc_frames[1]["method"], "initialized");
-    assert_eq!(rpc_frames[2]["method"], "turn/start");
+    assert_eq!(rpc_frames[2]["method"], "thread/read");
+    assert_eq!(rpc_frames[2]["params"]["includeTurns"], false);
     assert_eq!(rpc_frames[2]["params"]["threadId"], "codex-thr-77");
+    assert_eq!(rpc_frames[3]["method"], "turn/start");
+    assert_eq!(rpc_frames[3]["params"]["threadId"], "codex-thr-77");
 
     // 4. Tilde expansion parity (`Astra S13`): `~/...` in `mail.couriers_dir` resolves identically!
     let mut tilde_cfg = RexConfig::default();
@@ -4983,7 +4989,7 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
             thread_id: BbThreadId::parse("thr_bb_1").unwrap(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let t3_claim = DeliveryClaim {
         schema: 1,
@@ -4994,7 +5000,7 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
             thread_id: T3ThreadId::parse("thr_t3_1").unwrap(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
 
     for (script_name, env_key, claim_ref, url) in [

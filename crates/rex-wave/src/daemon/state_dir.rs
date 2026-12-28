@@ -2,7 +2,8 @@ use super::args::{DEFAULT_BB_URL, DaemonArgs, RunnerMode};
 use rex_wave_api::{HostThreadId, Principal, RoleName, SeatName, WaveSlug};
 use rex_wave_mailbridge::{default_machine_id, sanitize_machine_id};
 use rex_wave_transport::{
-    Endpoint, PrincipalTokenTable, is_safe_worker_token_id, mint_random_token, read_private_file,
+    Endpoint, PeerUidPolicy, PrincipalTokenTable, is_safe_worker_token_id, mint_random_token,
+    read_private_file,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -32,6 +33,8 @@ pub struct PersistedDaemonProfile {
     pub t3_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_uid_policy: Option<PeerUidPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,7 @@ impl PersistedDaemonProfile {
                 .map(sanitize_persisted_url)
                 .filter(|s| !s.is_empty()),
             operator: Some(operator.as_str().to_owned()),
+            peer_uid_policy: args.peer_uid_policy,
             machine_id: args.machine_id.as_deref().and_then(sanitize_machine_id),
             wake_bell: args.wake_bell,
         }

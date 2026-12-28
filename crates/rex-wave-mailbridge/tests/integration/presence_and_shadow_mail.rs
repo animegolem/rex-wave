@@ -80,6 +80,7 @@ fn test_house() -> HouseProfile {
         .into_iter()
         .collect(),
         fixture_id_aliases: Default::default(),
+        peer_uid_tui_only: false,
     }
 }
 
