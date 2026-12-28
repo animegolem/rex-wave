@@ -53,9 +53,7 @@ def format_nudge(claim: dict) -> str:
         or len(seat) > 32
         or not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*", seat)
         or not isinstance(refs, list)
-        # IncarnationId is opaque, with a UTF-8 byte limit and no control characters.
-        or not matches(r"[^\x00-\x1f\x7f-\x9f]+", incarnation)
-        or len(incarnation.encode("utf-8")) > 256
+        or not matches(r"[-a-zA-Z0-9_.:/]{1,128}", incarnation)
     ):
         raise ValueError("invalid pointer")
     if claim.get("canary_token") is not None:
@@ -147,7 +145,8 @@ def main() -> int:
                 return emit("rung")
             return emit("unknown", f"http-{resp.status}")
     except urllib.error.HTTPError as err:
-        if err.code in (409, 429) or 500 <= err.code < 600:
+        # Other 5xx responses can arrive after BB accepted the message.
+        if err.code in (409, 429, 503):
             return emit("deferred", f"http-{err.code}", str(err))
         raw_err = err.read().decode("utf-8", errors="replace").strip()
         detail = raw_err[:240]
@@ -155,8 +154,6 @@ def main() -> int:
             return emit("refused", "address-gone", detail or f"bb thread {thread_id} not found")
         return emit("unknown", f"http-{err.code}", detail or str(err))
     except urllib.error.URLError as err:
-        if isinstance(err.reason, TimeoutError):
-            return emit("unknown", "timeout", "bb HTTP request timed out")
         return emit("deferred", "bb-offline", str(err.reason))
     except (ValueError, http.client.InvalidURL, OverflowError):
         return emit("deferred", "invalid-request")

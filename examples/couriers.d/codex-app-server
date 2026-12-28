@@ -63,9 +63,7 @@ def format_nudge(claim: dict) -> str:
         or len(seat) > 32
         or not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*", seat)
         or not isinstance(refs, list)
-        # IncarnationId is opaque, with a UTF-8 byte limit and no control characters.
-        or not matches(r"[^\x00-\x1f\x7f-\x9f]+", incarnation)
-        or len(incarnation.encode("utf-8")) > 256
+        or not matches(r"[-a-zA-Z0-9_.:/]{1,128}", incarnation)
     ):
         raise ValueError("invalid pointer")
     if claim.get("canary_token") is not None:
@@ -270,7 +268,7 @@ def thread_gone(message: str, thread_id: str) -> bool:
     # An unrelated "not found" in a thread diagnostic must not expire the route.
     target = re.escape(thread_id.replace("_", " "))
     return re.search(
-        r"\b(?:threadnotfound|invalid thread id"
+        r"\b(?:threadnotfound|invalid thread id|no rollout found"
         rf"|(?:unknown|no such|archived|deleted) thread(?: id)?(?=$|[.:,;]|\s+['\"]?{target}\b)"
         rf"|thread(?: with id| id)?(?: ['\"]?{target}['\"]?)?(?: is| was| has been)?"
         r" (?:not found|unknown|archived|deleted|does not exist))\b",

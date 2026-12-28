@@ -4958,8 +4958,8 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
         "inc-bob-10 (epoch 10) must not be dominated by inc-bob-9's same-ms tombstone (`Opus N1`)"
     );
 
-    // BB retries explicit server errors. T3 gateway timeouts and generic BB 404s
-    // remain ambiguous. Only a thread-specific BB 404 expires the binding.
+    // A server or gateway error can arrive after acceptance. Retry only known
+    // busy responses. Only a thread-specific BB 404 expires the binding.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let examples_dir = manifest_dir.join("../../examples/couriers.d");
 
@@ -5008,22 +5008,29 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
             "bb-thread",
             "BB_URL",
             &bb_claim,
-            serve_single_http_status("500 Internal Server Error", "{}").await,
+            serve_single_http_status("503 Service Unavailable", "{}").await,
             CourierOutcome::Deferred,
+        ),
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("500 Internal Server Error", "{}").await,
+            CourierOutcome::Unknown,
         ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("502 Bad Gateway", "{}").await,
-            CourierOutcome::Deferred,
+            CourierOutcome::Unknown,
         ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("504 Gateway Timeout", r#"{"error":"gateway timeout"}"#).await,
-            CourierOutcome::Deferred,
+            CourierOutcome::Unknown,
         ),
         (
             "t3-thread",
@@ -5054,6 +5061,7 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
                 .unwrap();
         }
         let out = ch.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{script_name} failed: {out:?}");
         assert_eq!(
             rex_wave_mailbridge::parse_courier_stdout(&out.stdout).outcome,
             expected,

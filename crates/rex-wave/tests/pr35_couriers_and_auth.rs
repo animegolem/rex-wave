@@ -98,8 +98,9 @@ for name, endpoint in endpoints.items():
         assert invoke(dict(mail, canary_token=None))["outcome"] == "rung", name
     for valid in ["x", "_", "0", "a-b_", "1.2.3", "x"*32]:
         assert invoke(dict(mail, seat=valid))["outcome"] == "rung", (name, valid)
-    for valid in ["one/a", "session:Ab3_1.2", "a b", "a"*256, "é"*128]:
-        assert invoke(dict(canary, incarnation_id=valid))["outcome"] == "rung", (name, valid)
+    for valid in ["a", "one/a", "session:Ab3_1.2-test", "a"*128]:
+        for claim in (mail, canary):
+            assert invoke(dict(claim, incarnation_id=valid))["outcome"] == "rung", (name, valid)
     bad = [base, dict(base, referents=[]), dict(base, referents={}), dict(base, referents=[None]),
            dict(canary, referents=refs[:1]), dict(canary, referents=None)]
     bad += [dict(mail, seat=s) for s in ["", "x"*33, "a b", "a\n", "a\x00", "A", "@a", 2,
@@ -107,7 +108,8 @@ for name, endpoint in endpoints.items():
     bad += [dict(canary, canary_token=t) for t in [None, "", 3, token[:-1], token.upper(), token+"\n"]]
     bad += [dict(mail, canary_token=t) for t in ["", "wrong", 0]]
     bad += [dict(claim, incarnation_id=i) for claim in (mail, canary)
-            for i in ["", "a"*257, "é"*129, inc+"\n", "a\rb", "\0", "\t", "\x7f", "\x80", None]]
+            for i in ["", "a"*129, "a b", "é", "a@b", "a;run", inc+"\n", "a\rb",
+                      "\0", "\t", "\x7f", "\x80", None]]
     bad += [dict(mail, referents=refs[:64] + [dict(sha256=d)])
             for d in [None, 1, "a"*63, "a"*65, "F"*64, "a"*64+"\n"]]
     for invalid in bad:
@@ -123,6 +125,7 @@ fn couriers_retry_missing_configuration_and_failed_writes() {
         r#"
 import contextlib, io, json, os, runpy, socket, sys
 from pathlib import Path
+from urllib.error import URLError
 from unittest.mock import patch
 
 def check(name, endpoint, reason, outcome="deferred"):
@@ -143,6 +146,8 @@ bb = dict(transport="bb_thread", thread_id="example")
 os.environ["BB_URL"] = "no-scheme"
 check("bb-thread", bb, "invalid-request")
 os.environ["BB_URL"] = "http://127.0.0.1:1"
+with patch("urllib.request.urlopen", side_effect=URLError(TimeoutError())):
+    check("bb-thread", bb, "bb-offline")
 with patch("urllib.request.urlopen", side_effect=TimeoutError()):
     check("bb-thread", bb, "timeout", "unknown")
 
@@ -449,6 +454,7 @@ async fn codex_does_not_dispatch_to_a_missing_blocked_or_transitioning_thread() 
     for message in [
         "thread not found",
         "thread example-thread not found",
+        "no rollout found for thread id example-thread",
         "unknown thread",
         "no such thread",
         "thread is archived",
