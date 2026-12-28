@@ -2,8 +2,8 @@
 
 use crate::acks::{AliasMap, normalize_seat_token};
 use crate::frontmatter::{
-    FrontmatterDoc, is_receipt_only_entry, parse_recipient_list, unquote_yaml,
-    yaml_quote_if_needed, yaml_quote_inline,
+    FrontmatterDoc, is_receipt_only_entry, parse_addressee_list, parse_recipient_list,
+    resolve_addressees, unquote_yaml, yaml_quote_if_needed, yaml_quote_inline,
 };
 use crate::shadow::extract_letter_timestamp_detailed;
 use crate::{MAX_LETTER_BYTES, sanitize_topic_for_file, sha256_bytes};
@@ -300,7 +300,7 @@ pub fn synthesize_mail_message(
     refs: &[String],
     created_at: UnixMs,
 ) -> Result<MailMessage, ApiError> {
-    if to.is_empty() {
+    if to.is_empty() && cc.is_empty() {
         return Err(ApiError::Invalid(InvalidId {
             what: "to".into(),
             reason: "at least one recipient seat is required".into(),
@@ -422,7 +422,11 @@ pub fn synthesize_mail_message(
     let short8 = &fp_hex[..8];
 
     let from_slug = sanitize_slug_segment(&from_clean, 24);
-    let to_slug = sanitize_slug_segment(unique_to[0].as_str(), 24);
+    let first_recipient = unique_to
+        .first()
+        .or_else(|| unique_cc.first())
+        .expect("non-empty recipients");
+    let to_slug = sanitize_slug_segment(first_recipient.as_str(), 24);
     let mut id = match &topic_clean {
         Some(t) => format!(
             "{}-{}-to-{}-{}-{short8}",
@@ -488,6 +492,7 @@ pub fn synthesize_mail_message(
         from: from_clean,
         to: unique_to,
         cc: unique_cc,
+        unseated_recipients: Vec::new(),
         subject: subject_clean,
         body: body_normalized,
         path,
@@ -647,8 +652,8 @@ pub fn parse_mail_message_from_bytes(
                     from_raw = Some(val);
                 }
             }
-            "to" => to_cands.extend(parse_recipient_list(&val)),
-            "cc" => cc_cands.extend(parse_recipient_list(&val)),
+            "to" => to_cands.extend(parse_addressee_list(&raw_val)),
+            "cc" => cc_cands.extend(parse_addressee_list(&raw_val)),
             "subject" => subject = Some(val),
             "id" => id_field = Some(val),
             "date_ms" => date_ms = Some(val),
@@ -707,24 +712,14 @@ pub fn parse_mail_message_from_bytes(
     if let Some(seat) = box_seat {
         to_seats.push(seat.clone());
     }
-    for cand in &to_cands {
-        if cand.require_known_alias && !aliases.contains_known(&cand.raw) {
-            continue;
-        }
-        if let Some(seat) = aliases.canonical_seat_name(&cand.raw)
-            && !to_seats.contains(&seat)
-        {
+    let mut unseated_recipients = Vec::new();
+    for seat in resolve_addressees(&to_cands, aliases, &mut unseated_recipients) {
+        if !to_seats.contains(&seat) {
             to_seats.push(seat);
         }
     }
-    for cand in &cc_cands {
-        if cand.require_known_alias && !aliases.contains_known(&cand.raw) {
-            continue;
-        }
-        if let Some(seat) = aliases.canonical_seat_name(&cand.raw)
-            && !to_seats.contains(&seat)
-            && !cc_seats.contains(&seat)
-        {
+    for seat in resolve_addressees(&cc_cands, aliases, &mut unseated_recipients) {
+        if !to_seats.contains(&seat) && !cc_seats.contains(&seat) {
             cc_seats.push(seat);
         }
     }
@@ -765,6 +760,7 @@ pub fn parse_mail_message_from_bytes(
         from,
         to: to_seats,
         cc: cc_seats,
+        unseated_recipients,
         subject,
         body,
         path: PathBuf::from(rel_path),

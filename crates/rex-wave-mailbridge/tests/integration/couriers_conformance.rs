@@ -53,6 +53,8 @@ fn inc(s: &str) -> IncarnationId {
     IncarnationId::parse(s).expect("valid incarnation")
 }
 
+const TEST_CANARY: &str = "rwc_0123456789abcdef0123456789abcdef";
+
 fn sha(n: u64) -> Sha256Hex {
     Sha256Hex::parse(format!("{n:064x}")).expect("valid sha256")
 }
@@ -1195,6 +1197,69 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 #[tokio::test]
+async fn unseated_recipient_escalates_once_to_sender_and_hub_owner() {
+    let h = E2eHarness::new("machine-a", Duration::from_secs(2)).await;
+    let mail = h._tmp.path().join("sandbox/mail");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(
+        mail.join("bad-address.md"),
+        b"---\nfrom: alice\nto: notes.md\ncc: notes.md\n---\nprivate letter body\n",
+    )
+    .unwrap();
+    assert_eq!(h.mail_bridge.reconcile().await.unwrap().files_ingested, 1);
+    wait_for(Duration::from_secs(5), || async {
+        let state = h.mail_bridge.mail_state_snapshot().await;
+        state.delivery_failures.len() == 1 && state.unreconciled_failures.is_empty()
+    })
+    .await;
+    h.mail_bridge.reconcile().await.unwrap();
+    h.sweep_now().await;
+    let state = h.mail_bridge.mail_state_snapshot().await;
+    assert_eq!(state.delivery_failures.len(), 1);
+    assert_eq!(
+        state.messages.len(),
+        3,
+        "one original and two escalation letters"
+    );
+    for name in ["alice", "postmaster"] {
+        let client = h.seat_client(name);
+        let inbox = client
+            .call(InboxList {
+                include_done: true,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        let alerts: Vec<_> = inbox
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    &i.draft.kind,
+                    NotifyKind::MailDeliveryFailed {
+                        failure_kind: DeliveryFailureKind::UnseatedRecipient,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].draft.preview.contains("notes.md"));
+        assert!(!alerts[0].draft.preview.contains("private letter body"));
+        let view = client.call(MailCheck::default()).await.unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert!(view.messages[0].subject.contains("unseated recipient"));
+        assert_eq!(
+            view.delivery_notices
+                .iter()
+                .filter(|n| n.status == "unseated_recipient")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn e2e_canary_lifecycle_gates_mail_until_confirmed_then_rings_once_body_blind() {
     let h = E2eHarness::new("node-a", Duration::from_secs(5)).await;
     let log_file = h._tmp.path().join("t3-thread.jsonl");
@@ -2038,7 +2103,7 @@ async fn reference_courier_scripts_enforce_body_blind_dry_run_and_claude_safety_
             display_name: Some("⑂ Bob-fork".into()),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let reply =
         invoke_courier_script(&claude_script, &fork_claim, Duration::from_secs(3), None).await;
@@ -2084,7 +2149,7 @@ async fn reference_courier_scripts_enforce_body_blind_dry_run_and_claude_safety_
             display_name: Some("SharedDesk".into()),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut cmd = tokio::process::Command::new(&claude_script);
     cmd.env("CLAUDE_SESSIONS_DIR", tmp.path())
@@ -3381,7 +3446,7 @@ async fn reference_adapters_speak_real_t3_cli_bb_send_and_codex_jsonrpc_contract
     let examples_dir = manifest_dir.join("../../examples/couriers.d");
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
 
-    // 1. `t3-thread`: verify positional `<thread> -` CLI contract + `--canary` confirmation flag!
+    // 1. `t3-thread`: verify positional `<thread> -` CLI contract and data-only canary.
     let t3_args_log = tmp.path().join("t3-cli.json");
     let fake_t3 = write_executable_script(
         tmp.path(),
@@ -3406,7 +3471,7 @@ print(json.dumps({{'ok': True}}))
             thread_id: T3ThreadId::parse("mcp:thr-xyz").unwrap(),
         },
         referents: vec![],
-        canary_token: Some("rwc_testcanary999".into()),
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c1 = tokio::process::Command::new(examples_dir.join("t3-thread"));
     c1.env("T3_BIN", &fake_t3)
@@ -3431,12 +3496,9 @@ print(json.dumps({{'ok': True}}))
         captured_t3["argv"],
         serde_json::json!(["thread", "send", "--json", "--", "mcp:thr-xyz", "-"])
     );
-    assert!(
-        captured_t3["stdin"]
-            .as_str()
-            .unwrap()
-            .contains("--canary rwc_testcanary999"),
-        "canary nudge must use --canary (never colliding with global --token)"
+    assert_eq!(
+        captured_t3["stdin"],
+        format!("[rex-wave canary]\nseat: bob\nincarnation: inc-t3-1\nchallenge: {TEST_CANARY}")
     );
 
     // 2. `bb-thread`: verify `POST /api/v1/threads/<encoded>/send` with `input` + `mode: "auto"`!
@@ -3464,7 +3526,7 @@ print(json.dumps({{'ok': True}}))
             thread_id: BbThreadId::parse("thr_bb_42").unwrap(),
         },
         referents: vec![],
-        canary_token: Some("rwc_bbcanary".into()),
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c2 = tokio::process::Command::new(examples_dir.join("bb-thread"));
     c2.env("BB_URL", format!("http://{addr}"))
@@ -3492,15 +3554,13 @@ print(json.dumps({{'ok': True}}))
     let parsed_bb_body: serde_json::Value = serde_json::from_str(http_body).unwrap();
     assert_eq!(parsed_bb_body["mode"], "auto");
     assert_eq!(parsed_bb_body["input"][0]["type"], "text");
-    assert!(
-        parsed_bb_body["input"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("--canary rwc_bbcanary")
+    assert_eq!(
+        parsed_bb_body["input"][0]["text"],
+        format!("[rex-wave canary]\nseat: bob\nincarnation: inc-bb-1\nchallenge: {TEST_CANARY}")
     );
 
     // 3. `codex-app-server`: verify RFC 6455 WebSocket upgrade + masked JSON-RPC 2.0
-    //    `initialize` -> `initialized` -> `turn/start` over Unix socket (`unix://...`)!
+    //    `initialize` -> `initialized` -> `thread/read` -> `turn/start` over Unix socket (`unix://...`)!
     let codex_sock = tmp.path().join("codex-app.sock");
     let uds_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
     let codex_server = tokio::spawn(async move {
@@ -3667,10 +3727,16 @@ print(json.dumps({{'ok': True}}))
                     r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock"}}}"#,
                 )
                 .await;
+            } else if method == "thread/read" {
+                write_ws_text(
+                    &mut stream,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"codex-thr-77","status":"idle"}}}"#,
+                )
+                .await;
             } else if method == "turn/start" {
                 write_ws_text(
                     &mut stream,
-                    r#"{"jsonrpc":"2.0","id":2,"result":{"turnId":"t-1"}}"#,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"turnId":"t-1"}}"#,
                 )
                 .await;
                 break;
@@ -3689,7 +3755,7 @@ print(json.dumps({{'ok': True}}))
             client: "codex:codex-thr-77".into(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let mut c3 = tokio::process::Command::new(examples_dir.join("codex-app-server"));
     c3.env(
@@ -3715,11 +3781,14 @@ print(json.dumps({{'ok': True}}))
         String::from_utf8_lossy(&out3.stderr),
     );
     let rpc_frames = codex_server.await.unwrap();
-    assert_eq!(rpc_frames.len(), 3);
+    assert_eq!(rpc_frames.len(), 4);
     assert_eq!(rpc_frames[0]["method"], "initialize");
     assert_eq!(rpc_frames[1]["method"], "initialized");
-    assert_eq!(rpc_frames[2]["method"], "turn/start");
+    assert_eq!(rpc_frames[2]["method"], "thread/read");
+    assert_eq!(rpc_frames[2]["params"]["includeTurns"], false);
     assert_eq!(rpc_frames[2]["params"]["threadId"], "codex-thr-77");
+    assert_eq!(rpc_frames[3]["method"], "turn/start");
+    assert_eq!(rpc_frames[3]["params"]["threadId"], "codex-thr-77");
 
     // 4. Tilde expansion parity (`Astra S13`): `~/...` in `mail.couriers_dir` resolves identically!
     let mut tilde_cfg = RexConfig::default();
@@ -4889,8 +4958,8 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
         "inc-bob-10 (epoch 10) must not be dominated by inc-bob-9's same-ms tombstone (`Opus N1`)"
     );
 
-    // 2 (`Astra B5` + `S11`): HTTP 504 -> `unknown` (never `deferred`), generic BB 404 -> `unknown`,
-    //    and thread-specific BB 404 -> `refused`!
+    // A server or gateway error can arrive after acceptance. Retry only known
+    // busy responses. Only a thread-specific BB 404 expires the binding.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let examples_dir = manifest_dir.join("../../examples/couriers.d");
 
@@ -4920,7 +4989,7 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
             thread_id: BbThreadId::parse("thr_bb_1").unwrap(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
     let t3_claim = DeliveryClaim {
         schema: 1,
@@ -4931,27 +5000,51 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
             thread_id: T3ThreadId::parse("thr_t3_1").unwrap(),
         },
         referents: vec![],
-        canary_token: None,
+        canary_token: Some(TEST_CANARY.into()),
     };
 
-    for (script_name, env_key, claim_ref, url) in [
+    for (script_name, env_key, claim_ref, url, expected) in [
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("503 Service Unavailable", "{}").await,
+            CourierOutcome::Deferred,
+        ),
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("500 Internal Server Error", "{}").await,
+            CourierOutcome::Unknown,
+        ),
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("502 Bad Gateway", "{}").await,
+            CourierOutcome::Unknown,
+        ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("504 Gateway Timeout", r#"{"error":"gateway timeout"}"#).await,
+            CourierOutcome::Unknown,
         ),
         (
             "t3-thread",
             "T3_URL",
             &t3_claim,
             serve_single_http_status("504 Gateway Timeout", r#"{"error":"gateway timeout"}"#).await,
+            CourierOutcome::Unknown,
         ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("404 Not Found", r#"{"error":"Not Found"}"#).await,
+            CourierOutcome::Unknown,
         ),
     ] {
         let mut cmd = tokio::process::Command::new(examples_dir.join(script_name));
@@ -4968,10 +5061,11 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
                 .unwrap();
         }
         let out = ch.wait_with_output().await.unwrap();
+        assert!(out.status.success(), "{script_name} failed: {out:?}");
         assert_eq!(
             rex_wave_mailbridge::parse_courier_stdout(&out.stdout).outcome,
-            CourierOutcome::Unknown,
-            "{script_name} must classify ambiguous 504 / generic 404 as unknown"
+            expected,
+            "{script_name} response: {out:?}"
         );
     }
 

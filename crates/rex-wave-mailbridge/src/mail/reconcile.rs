@@ -70,20 +70,27 @@ pub(super) fn build_sha16_index<'a>(
     map
 }
 
-/// Resolves one parsed `acks.jsonl` row into `(seat, sha256, rel_path, at_ms, note)`.
+pub(super) type ResolvedAck = (SeatName, Sha256Hex, String, UnixMs, Option<String>);
+
+/// Resolve one receipt, preserving the reason for any exclusion. Live callers
+/// only resolve historical 16-hex prefixes. Migration has a complete blob index.
 pub(super) fn resolve_ack_record(
     rec: &AckRecord,
-    sha16_index: &BTreeMap<String, Option<Sha256Hex>>,
+    resolve_prefix: impl FnOnce(&str) -> Option<Sha256Hex>,
     fallback_path: impl FnOnce(&Sha256Hex) -> Option<String>,
     default_at: UnixMs,
-) -> Option<(SeatName, Sha256Hex, String, UnixMs, Option<String>)> {
-    let raw_seat = rec.seat.as_ref()?;
-    let seat = SeatName::parse(raw_seat).ok()?;
-    let sha = rec.sha256_full.clone().or_else(|| {
-        rec.sha16
-            .as_deref()
-            .and_then(|s| sha16_index.get(s).and_then(Clone::clone))
-    })?;
+) -> Result<ResolvedAck, &'static str> {
+    let raw_seat = rec.seat.as_ref().ok_or("missing_acker")?;
+    let seat = SeatName::parse(raw_seat).map_err(|_| "unseated_acker")?;
+    let sha = if let Some(full) = &rec.sha256_full {
+        full.clone()
+    } else if let Some(prefix) = rec.sha16.as_deref().or(rec.short_prefix.as_deref()) {
+        resolve_prefix(prefix).ok_or("unresolved_short_sha")?
+    } else if rec.legacy_inline_sha16 {
+        return Err("legacy_inline_sha16");
+    } else {
+        return Err("missing_or_invalid_digest");
+    };
     let rel = rec
         .path
         .as_ref()
@@ -98,7 +105,7 @@ pub(super) fn resolve_ack_record(
                 .and_then(crate::shadow::parse_recorded_datetime_ms)
         })
         .unwrap_or(default_at);
-    Some((seat, sha, rel, ack_at, rec.note.clone()))
+    Ok((seat, sha, rel, ack_at, rec.note.clone()))
 }
 
 /// Converts resolved `(seat, sha256) -> (path, at_ms, note)` tuples into a
@@ -116,6 +123,8 @@ pub(super) fn build_canonical_ack_index(
             path: normalize_letter_path(rel),
             sha256_full: Some(sha.clone()),
             sha16: Some(sha.as_str()[..16].to_owned()),
+            short_prefix: None,
+            legacy_inline_sha16: false,
             ts: None,
             at_ms: Some(*at_ms),
             note: note.clone(),
@@ -125,11 +134,64 @@ pub(super) fn build_canonical_ack_index(
     (AckIndex::from_records(records), acked_shas)
 }
 
+/// Bank the complete message and its notices in the same idempotent append.
+/// A header error must never suppress a real seat's delivery or expire a route.
+fn ingest_events(
+    message: MailMessage,
+    mutated_after_ack: bool,
+    prior_ack_sha: Option<String>,
+    send_idem: Option<IdemKey>,
+    hub_owner_seat: &SeatName,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, token) in message.unseated_recipients.iter().enumerate() {
+        if !seen.insert(token) {
+            continue;
+        }
+        // An address can span nearly the entire input file. Keep the complete
+        // token on the message, and bound the escalation so it too can be sent.
+        // Its position distinguishes even tokens with identical long prefixes.
+        let display = truncate_with_notice(&format!("{token:?}"), 4096);
+        let sender_seat = SeatName::parse(&message.from)
+            .ok()
+            .filter(|s| s.as_str() != "unknown" && !presence::is_non_seat_target(s.as_str()));
+        events.push(Event::Mail(MailEvent::DeliveryFailed {
+            kind: DeliveryFailureKind::UnseatedRecipient,
+            courier: "ingest".into(),
+            seat: SeatName::parse("unregistered-addressee").expect("reserved non-seat"),
+            incarnation_id: None,
+            expected_epoch: None,
+            is_canary: false,
+            sha256s: vec![message.sha256.clone()],
+            sender_seat,
+            hub_owner_seat: hub_owner_seat.clone(),
+            reason: "unseated recipient".into(),
+            detail: Some(format!(
+                "#{} {display} in letter {}",
+                index + 1,
+                message.sha256
+            )),
+        }));
+    }
+    events.insert(
+        0,
+        Event::Mail(MailEvent::MessageCommitted {
+            message: Box::new(message),
+            mutated_after_ack,
+            prior_ack_sha,
+            send_idem,
+        }),
+    );
+    events
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_disk_message(
     state: &mut MailState,
     writer: &mut StreamWriter,
     hub: Option<&Hub>,
+    hub_owner_seat: &SeatName,
     report: &mut MailReconcileReport,
     fresh_envelopes: &mut Vec<Envelope>,
     sys_by: &Principal,
@@ -200,12 +262,13 @@ fn ingest_disk_message(
             by,
             msg_at,
             Some(&idem),
-            vec![Event::Mail(MailEvent::MessageCommitted {
-                message: Box::new(msg),
+            ingest_events(
+                msg,
                 mutated_after_ack,
                 prior_ack_sha,
                 send_idem,
-            })],
+                hub_owner_seat,
+            ),
         )
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     if let Appended::Fresh(envs) = appended {
@@ -353,6 +416,29 @@ pub fn reconcile_commit_phase(
     now: UnixMs,
     hub: Option<&Hub>,
 ) -> Result<PendingReconcileWork, ApiError> {
+    reconcile_commit_phase_with_owner(
+        state,
+        writer,
+        inputs,
+        aliases,
+        export_enabled,
+        now,
+        hub,
+        &config::MailConfig::default().hub_owner_seat,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_commit_phase_with_owner(
+    state: &mut MailState,
+    writer: &mut StreamWriter,
+    inputs: DiskReconcileInputs,
+    aliases: &AliasMap,
+    export_enabled: bool,
+    now: UnixMs,
+    hub: Option<&Hub>,
+    hub_owner_seat: &SeatName,
+) -> Result<PendingReconcileWork, ApiError> {
     let mut report = MailReconcileReport::default();
     let mut fresh_envelopes = Vec::new();
     let sys_by = Principal::System {
@@ -411,9 +497,9 @@ pub fn reconcile_commit_phase(
     let mut disk_ack_keys: HashSet<(SeatName, Sha256Hex)> = HashSet::new();
     let mut path_hint_by_sha: BTreeMap<Sha256Hex, String> = BTreeMap::new();
     for rec in &inputs.disk_acks {
-        let Some((seat, sha, rel_path, ack_at, note)) = resolve_ack_record(
+        let Ok((seat, sha, rel_path, ack_at, note)) = resolve_ack_record(
             rec,
-            &sha16_index,
+            |s| sha16_index.get(s).and_then(Clone::clone),
             |sha| {
                 index_by_sha.get(sha).map(|i| i.path.clone()).or_else(|| {
                     state
@@ -483,6 +569,7 @@ pub fn reconcile_commit_phase(
             state,
             writer,
             hub,
+            hub_owner_seat,
             &mut report,
             &mut fresh_envelopes,
             &sys_by,
@@ -543,6 +630,7 @@ pub fn reconcile_commit_phase(
             state,
             writer,
             hub,
+            hub_owner_seat,
             &mut report,
             &mut fresh_envelopes,
             &sys_by,
@@ -659,12 +747,13 @@ pub fn reconcile_commit_phase(
                     &sys_by,
                     parsed.created_at,
                     Some(&idem),
-                    vec![Event::Mail(MailEvent::MessageCommitted {
-                        message: Box::new(parsed.clone()),
+                    ingest_events(
+                        parsed.clone(),
                         mutated_after_ack,
                         prior_ack_sha,
-                        send_idem: None,
-                    })],
+                        None,
+                        hub_owner_seat,
+                    ),
                 )
                 .map_err(|e| ApiError::Internal(e.to_string()))?;
             if let Appended::Fresh(envs) = appended {

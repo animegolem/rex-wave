@@ -44,6 +44,8 @@ REX_WAVE_BB_TOKEN="$BB_PLUGIN_TOKEN" rex-wave daemon \
 	--http 127.0.0.1:7783
 ```
 
+Use `rex-wave daemon --runner none` to run mail, presence, and couriers without connecting to worker bridges or starting native runners.
+
 The daemon refuses a sandbox that is the filesystem root, your home folder, or anything you have protected. Place `--mail-sandbox` outside your house folder (for example `~/mail-house`) and every other path listed in `protected-roots`—never inside a seat's own room under the house folder. It reads what to protect from `$XDG_CONFIG_HOME/rex-wave/protected-roots` (`~/.config/rex-wave/protected-roots` by default) and will not start without that file. If you have nothing to protect, create it empty:
 
 ```sh
@@ -75,6 +77,8 @@ Facts about your house live in an optional `$XDG_CONFIG_HOME/rex-wave/house.json
 ```
 
 The operator surface seat can never be bound or claimed as an active seat, and letters to it never ring or raise `MailUnrung`. `aliases` folds historical names into a canonical seat when `presence seed-interchange` runs. `excluded_herdr_targets` lists multiplexer panes that never name a seat. The daemon and CLI refuse a `house.json` that is a symlink, malformed, larger than 64 KiB, or names an invalid seat.
+
+`--peer-uid-policy <all|tui-only|disabled>` controls tokenless operator access. The default `all` allows same-UID Unix clients and unauthenticated loopback HTTP. Set `"peer_uid_tui_only": true` in `house.json` for `tui-only`, which trusts the Unix client's self-reported `tui` label. Choose `disabled` to require tokens everywhere. Both restricted modes require HTTP bearer tokens.
 
 By default, the daemon listens on `$XDG_STATE_HOME/rex-wave/daemon.sock`, stores its SQLite WAL journal in `journal.sqlite3` beside that socket, auto-initializes a private `<state_dir>/mail-sandbox` when `--mail-sandbox` is omitted, and binds `wake-bell` HTTP `/sink` on `127.0.0.1:7781` (falling back to an ephemeral loopback port recorded in `<state_dir>/wake-bell.addr` when busy). Pass `--socket <path>` to any `rex-wave` command to target a custom Unix socket (on macOS and targets without `/proc/self/fd`, the socket parent directory must reside on the same filesystem as `/tmp` so staging stays descriptor-anchored).
 
@@ -179,6 +183,12 @@ rex-wave mail score --shadow /tmp/shadow.jsonl --acks /path/to/interchange/state
 ```
 
 When `--http 127.0.0.1:<port>` is enabled, the daemon serves `/v1/health`, `/v1/sidebar`, `/v1/inbox`, `/v1/presence`, `/v1/rooms/<room>/messages`, `/v1/rooms/<room>/tasks`, `/v1/call/<tool>`, and `/v1/events` (SSE with `id: <cursor>` and `Last-Event-ID` resume). Loopback HTTP enforces loopback `Host`, matching `Origin`, `Sec-Fetch-Site`, CSRF headers on mutations, `StateDirAuthenticator` bearer auth, and `404 Not Found` masking on unauthorized DMs and inboxes.
+
+## Read and verify mail
+
+`rex-wave mail read <sha256> [--offset <n>]` and MCP `mail_read` let an addressed seat read a letter without acknowledging it. Resume with `next_offset`. Thread and session couriers send data-only nudges with full 64-hex digests and an `omitted` count when truncated. They include no shell commands or sender text. Codex uses `thread/read` to choose `turn/start` for an idle thread or `turn/steer` for a confirmed active turn.
+
+`rex-wave mail migrate-verify` reports source receipts by reason in `ack_reason_counts`. Unaccounted rows, any `unseated_acker`, or any entry in `unseated_recipients` fail parity. See the [mail guide](./docs/MAIL.md) for the receipt buckets and courier protocol.
 
 ## Run waves on multiple agent hosts
 

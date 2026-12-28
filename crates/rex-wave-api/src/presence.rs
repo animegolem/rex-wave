@@ -48,6 +48,8 @@ pub struct HouseProfile {
     pub aliases: BTreeMap<SeatName, Vec<SeatName>>,
     #[serde(default)]
     pub fixture_id_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub peer_uid_tui_only: bool,
 }
 
 fn default_operator_surface_seat() -> SeatName {
@@ -66,6 +68,7 @@ impl Default for HouseProfile {
             excluded_herdr_targets: Vec::new(),
             aliases: BTreeMap::new(),
             fixture_id_aliases: BTreeMap::new(),
+            peer_uid_tui_only: false,
         }
     }
 }

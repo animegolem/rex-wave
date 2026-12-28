@@ -11,9 +11,11 @@
 - **Lossless offline `rebuild` (`RebuildParity`):** Deleting `journal.sqlite3` and running `rex-wave mail rebuild --from <mirror> --journal <db>` reproduces 100% of messages, `sha256`s, ACKs, `mutated_after_ack` flags, FTS5 search index, and DM/channel projections.
 - **`protected-roots` enforcement:** Mirror, drop, and rebuild journal targets are checked against `$XDG_CONFIG_HOME/rex-wave/protected-roots` (or `~/.config/rex-wave/protected-roots`) before any write.
 
-## Four-Verb CLI
+## Mail CLI
 
-Global flags: `--socket <path>`, `--token <tok>` (`REX_WAVE_TOKEN`), `--json`.
+Use `--socket <path>`, `--token <tok>` (`REX_WAVE_TOKEN`), and `--json` as global flags.
+
+For mail and presence without worker hosts or runner bridges, start `rex-wave daemon --runner none`. Couriers remain available. The daemon's `--peer-uid-policy <all|tui-only|disabled>` controls tokenless operator access. By default `all` allows same-UID Unix clients and unauthenticated loopback HTTP. With `tui-only`, only a same-UID Unix client identifying itself as `tui` qualifies. That label is self-reported. Use `disabled` to require tokens for every client. Both restricted policies require HTTP bearer tokens. The flag overrides `REX_WAVE_PEER_UID_POLICY`, which overrides `"peer_uid_tui_only": true` in `house.json`.
 
 ### 1. `rex-wave mail send`
 
@@ -47,7 +49,15 @@ rex-wave mail check [--seat <seat>] [--all] [--limit <n>]
 - Fast session-start hook returning unread/unacked letters for `<seat>` plus sender `delivery_notices` for previously sent letters whose recipients are unregistered, dormant, retired, or offline.
 - Non-Operator seats may only check their own seat.
 
-### 3. `rex-wave mail ack`
+### 3. `rex-wave mail read`
+
+```sh
+rex-wave mail read <sha256> [--offset <n>]
+```
+
+Use the full 64-hex digest from a nudge or `mail check --json`. Only a seat in `to` or `cc` can read the letter. The CLI and MCP `mail_read` return up to 4096 bytes from the journal without acknowledging the letter. Resume at `next_offset` until it is null in JSON or `end` in the CLI's stderr summary. Offsets count bytes of Markdown, or of the encoded text when `base64` is true.
+
+### 4. `rex-wave mail ack`
 
 ```sh
 rex-wave mail ack <sha256-or-path> [--seat <seat>] [--sha256 <hex>] [--note <note>]
@@ -57,7 +67,7 @@ rex-wave mail ack <sha256-or-path> [--seat <seat>] [--sha256 <hex>] [--note <not
 - Commits the immutable receipt to SQLite first, then appends idempotently to `<mirror>/state/acks.jsonl`.
 - Refuses (`exit 2`) to acknowledge `mutated_after_ack` messages, `sha256` mismatches, or mail not addressed to the caller's seat.
 
-### 4. `rex-wave mail search`
+### 5. `rex-wave mail search`
 
 ```sh
 rex-wave mail search <query> [--seat <seat>] [--limit <n>]
@@ -91,6 +101,10 @@ rex-wave mail migrate-verify --interchange <ro-dir> [--work-dir <tmp-dir>] [--js
 ```
 
 Opens `<ro-dir>` strictly read-only, imports all letters and `state/acks.jsonl` into an isolated temporary SQLite journal + mirror outside `protected-roots` and `<ro-dir>`, verifies 100% `sha256` parity, deletes the journal, runs `rebuild`, and asserts 100% parity across `db`, `acked`, `mutated_after_ack`, and `Direct Messages` rooms.
+
+`ack_reason_counts` assigns one reason to each receipt after expanding batches, or to each line without receipts. The buckets are `imported`, `duplicate`, `unseated_acker`, `operator_surface`, `missing_acker`, `legacy_inline_sha16`, `unresolved_short_sha`, `missing_or_invalid_digest`, `malformed_json`, `blank_line`, and `non_ack_row`.
+
+Even if the rebuild matches, `parity_ok` is false when `unaccounted_ack_rows` or `unseated_acker` is nonzero, or when `unseated_recipients` lists any unresolved `to` or `cc` token. The map counts occurrences by token across scanned letters.
 
 ### Legacy Shadow & Promotion Verbs (Preserved)
 
@@ -155,7 +169,7 @@ Executable reference scripts are shipped in `examples/couriers.d/`: `t3-thread`,
   "endpoint": { "transport": "t3_thread", "thread_id": "thr-42" },
   "referents": [
     {
-      "sha256": "...",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "id": "1795261554000-alice-to-bob-a1b2c3d4",
       "from": "alice",
       "subject": "Design sign-off",
@@ -168,7 +182,11 @@ Executable reference scripts are shipped in `examples/couriers.d/`: `t3-thread`,
 }
 ```
 
-The adapter writes one JSON outcome object to `stdout`:
+An absent or null `canary_token` denotes ordinary mail with at least one referent. Thread and session adapters send data-only nudges with the destination seat, total count, and full 64-hex `sha256` digests. Above 64 digests they include the first 64 and an `omitted` count. They never forward shell commands, sender names, subjects, paths, or other sender text. The macOS toast shows a count and the first digest prefix.
+
+Codex checks `thread/read` before dispatch. An idle thread gets `turn/start`. For an active thread without blocking flags, `thread/turns/list` must confirm the latest turn is in progress before `turn/steer` with `expectedTurnId`. Setup failures and transient rejections defer delivery. A lost reply after sending the turn leaves delivery `unknown`. The whole exchange shares one timeout (`CODEX_APP_SERVER_TIMEOUT_SECS`, 6 seconds by default, capped at 8).
+
+The adapter writes one JSON outcome object to `stdout`.
 
 ```json
 { "outcome": "rung" | "deferred" | "refused" | "unknown", "reason": "optional", "detail": "optional" }

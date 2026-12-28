@@ -3,7 +3,7 @@
 //! `run_shadow_pass`). Zero write paths exist in this module.
 
 use crate::acks::{AckIndex, AcksParseReport, AliasMap, parse_acks_jsonl};
-use crate::frontmatter::ParsedLetterHeaders;
+use crate::frontmatter::{ParsedLetterHeaders, resolve_addressees};
 use crate::presence::{
     IncarnationAffinity, PresenceState, select_binding_for_delivery, sender_delivery_notice,
 };
@@ -537,6 +537,7 @@ pub struct ScannedLetter {
     pub sha16: String,
     pub from: Option<String>,
     pub recipients: Vec<SeatName>,
+    pub unseated_recipients: Vec<String>,
     pub subject: Option<String>,
     pub letter_id: Option<String>,
     pub in_reply_to: Option<String>,
@@ -598,21 +599,16 @@ fn read_scanned_letter_raw(
     );
 
     let mut recipients = BTreeSet::new();
+    let mut unseated_recipients = Vec::new();
+    let addressed = resolve_addressees(
+        fm.to.iter().chain(&fm.cc),
+        aliases,
+        &mut unseated_recipients,
+    );
     if let Some(seat) = box_seat {
         recipients.insert(seat.clone());
     } else {
-        for cand in fm.to.iter().chain(fm.cc.iter()) {
-            if cand.require_known_alias
-                && (aliases.is_operator_surface(&cand.raw)
-                    || is_non_seat_target(&cand.raw)
-                    || !aliases.contains_known(&cand.raw))
-            {
-                continue;
-            }
-            if let Some(seat) = aliases.canonical_seat_name(&cand.raw) {
-                recipients.insert(seat);
-            }
-        }
+        recipients.extend(addressed);
         // Per `mailwatch.py`'s shared-lane addressing law, a shared-lane letter
         // never rings any seat named in its own `from:` / `author:` fields.
         for cand in &fm.authors {
@@ -629,6 +625,7 @@ fn read_scanned_letter_raw(
             sha16,
             from: fm.from,
             recipients: recipients.into_iter().collect(),
+            unseated_recipients,
             subject: fm.subject,
             letter_id: fm.id,
             in_reply_to: fm.in_reply_to,
@@ -1536,6 +1533,8 @@ pub fn decide_mail_rings_for_seat(
 #[derive(Clone, Debug)]
 pub struct ShadowPassReport {
     pub letters_scanned: usize,
+    pub unseated_addressees: usize,
+    pub unseated_recipients: BTreeMap<String, usize>,
     pub acks_report: AcksParseReport,
     pub decisions: Vec<RingDecision>,
 }
@@ -1591,7 +1590,11 @@ pub fn run_shadow_pass(
     let letters_scanned = scanned.len();
 
     let mut by_seat: BTreeMap<SeatName, Vec<LetterCandidate>> = BTreeMap::new();
+    let mut unseated_recipients = BTreeMap::new();
     for letter in &scanned {
+        for token in &letter.unseated_recipients {
+            *unseated_recipients.entry(token.clone()).or_default() += 1;
+        }
         for cand in letter.into_candidates() {
             by_seat.entry(cand.to.clone()).or_default().push(cand);
         }
@@ -1614,6 +1617,8 @@ pub fn run_shadow_pass(
 
     Ok(ShadowPassReport {
         letters_scanned,
+        unseated_addressees: unseated_recipients.values().sum(),
+        unseated_recipients,
         acks_report,
         decisions,
     })

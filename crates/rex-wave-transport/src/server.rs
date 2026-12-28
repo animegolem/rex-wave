@@ -197,7 +197,7 @@ async fn handle_conn(
         daemon_log!("conn #{conn}: closed without hello");
         return Ok(());
     };
-    let welcome_session = auth.authenticate_session(peer_uid, &credential);
+    let welcome_session = auth.authenticate_client_session(peer_uid, &credential, &client);
     let welcome = welcome_session
         .as_ref()
         .map(|(p, _)| p.clone())

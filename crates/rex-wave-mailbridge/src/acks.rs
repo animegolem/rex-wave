@@ -220,6 +220,11 @@ pub struct AckRecord {
     pub path: Option<NormalizedLetterPath>,
     pub sha256_full: Option<Sha256Hex>,
     pub sha16: Option<String>,
+    /// Other short prefixes can only be resolved against a complete source scan.
+    /// Live ACK matching remains limited to the established full and 16-hex forms.
+    pub short_prefix: Option<String>,
+    /// A historical digest annotation in the letter spelling is not an ACK digest.
+    pub legacy_inline_sha16: bool,
     pub ts: Option<String>,
     pub at_ms: Option<rex_wave_api::UnixMs>,
     pub note: Option<String>,
@@ -266,6 +271,9 @@ pub struct SkippedAckLine {
 #[derive(Clone, Debug, Default)]
 pub struct AcksParseReport {
     pub total_lines: usize,
+    /// Physical lines plus extra batch members, counted from the raw JSON shape
+    /// before parsing or filtering any receipt fields.
+    pub expanded_rows: usize,
     pub blank_lines: usize,
     pub non_ack_rows: usize,
     pub records: Vec<AckRecord>,
@@ -282,70 +290,78 @@ impl AcksParseReport {
     }
 }
 
-fn parse_hex_digest(raw: &str) -> (Option<Sha256Hex>, Option<String>) {
-    let cleaned = raw
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or(raw.trim())
-        .to_ascii_lowercase();
-    if !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return (None, None);
-    }
-    if cleaned.len() == 64 {
-        let short = cleaned[..16].to_owned();
-        let full = Sha256Hex::parse(cleaned).ok();
-        (full, Some(short))
-    } else if cleaned.len() == 16 {
-        (None, Some(cleaned))
-    } else {
-        (None, None)
-    }
+const DIGEST_KEYS: [&str; 4] = ["sha256_full", "sha256", "sha256_16", "sha16"];
+const SEAT_KEYS: [&str; 3] = ["acked_by", "seat", "by"];
+const PATH_KEYS: [&str; 3] = ["letter", "path", "file"];
+
+fn has_direct_receipt(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    PATH_KEYS
+        .iter()
+        .chain(&DIGEST_KEYS)
+        .any(|key| obj.contains_key(*key))
 }
 
-fn extract_digests(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> (Option<Sha256Hex>, Option<String>) {
-    let mut full: Option<Sha256Hex> = None;
-    let mut short: Option<String> = None;
+fn inline_sha16(letter: &str) -> bool {
+    letter
+        .trim()
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (sha256 "))
+        .is_some_and(|(path, hex)| {
+            !path.is_empty() && hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
 
-    for key in ["sha256_full", "sha256", "sha256_16", "sha16"] {
-        let Some(val) = obj.get(key).and_then(|v| v.as_str()) else {
+fn extract_digests(obj: &serde_json::Map<String, serde_json::Value>, record: &mut AckRecord) {
+    record.sha256_full = None;
+    record.sha16 = None;
+    record.short_prefix = None;
+    for key in DIGEST_KEYS {
+        let Some(raw) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) else {
             continue;
         };
-        let (f, s) = parse_hex_digest(val);
-        if full.is_none() && f.is_some() {
-            full = f;
+        let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
         }
-        if short.is_none() && s.is_some() {
-            short = s;
+        match hex.len() {
+            64 => {
+                let full = hex.to_ascii_lowercase();
+                record.sha16 = Some(full[..16].to_owned());
+                record.sha256_full = Sha256Hex::parse(full).ok();
+                record.short_prefix = None;
+                break;
+            }
+            16 => {
+                record.sha16.get_or_insert_with(|| hex.to_ascii_lowercase());
+                record.short_prefix = None;
+            }
+            1..=63 if record.sha16.is_none() && record.short_prefix.is_none() => {
+                record.short_prefix = Some(hex.to_ascii_lowercase())
+            }
+            _ => {}
         }
     }
-    if let Some(f) = &full
-        && short.is_none()
-    {
-        short = Some(f.as_str()[..16].to_owned());
-    }
-    (full, short)
 }
 
 fn extract_seat(
     obj: &serde_json::Map<String, serde_json::Value>,
     aliases: &AliasMap,
 ) -> (Option<String>, Option<String>) {
-    for key in ["acked_by", "seat", "by"] {
-        if let Some(raw) = obj
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    let mut raw_field = None;
+    for key in SEAT_KEYS {
+        let Some(value) = obj.get(key) else {
+            continue;
+        };
+        let raw = value.as_str().unwrap_or_default().trim();
+        if !raw.is_empty() {
             let canon = aliases.canonicalize(raw);
-            if !canon.is_empty() {
-                return (Some(canon), Some(raw.to_owned()));
-            }
+            return (Some(canon), Some(raw.to_owned()));
         }
+        // A blank or malformed field is different from the historical schema
+        // with no seat field, for which sandbox matching is path-based.
+        raw_field = Some(String::new());
     }
-    (None, None)
+    (None, raw_field)
 }
 
 fn extract_ts(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -365,7 +381,7 @@ fn extract_ts(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String
 fn extract_single_path(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<NormalizedLetterPath> {
-    for key in ["letter", "path", "file"] {
+    for key in PATH_KEYS {
         if let Some(raw) = obj.get(key).and_then(|v| v.as_str())
             && let Some(norm) = normalize_letter_path(raw)
         {
@@ -395,78 +411,72 @@ pub fn parse_ack_value(
     aliases: &AliasMap,
 ) -> Option<Vec<AckRecord>> {
     let obj = val.as_object()?;
-    let (parent_seat, parent_raw_seat) = extract_seat(obj, aliases);
-    let ts = extract_ts(obj);
-    let at_ms = extract_at_ms(obj);
-    let note = extract_note(obj);
-    let (parent_full, parent_short) = extract_digests(obj);
+    let (seat, raw_seat) = extract_seat(obj, aliases);
+    let mut parent = AckRecord {
+        line_number,
+        seat,
+        raw_seat,
+        path: extract_single_path(obj),
+        sha256_full: None,
+        sha16: None,
+        short_prefix: None,
+        legacy_inline_sha16: obj
+            .get("letter")
+            .and_then(|v| v.as_str())
+            .is_some_and(inline_sha16),
+        ts: extract_ts(obj),
+        at_ms: extract_at_ms(obj),
+        note: extract_note(obj),
+    };
+    extract_digests(obj, &mut parent);
 
+    // Expand every item, including malformed receipts. An explicit invalid child
+    // digest or seat must never silently inherit a valid parent field.
     let mut out = Vec::new();
-
-    if let Some(path) = extract_single_path(obj) {
-        out.push(AckRecord {
-            line_number,
-            seat: parent_seat.clone(),
-            raw_seat: parent_raw_seat.clone(),
-            path: Some(path),
-            sha256_full: parent_full.clone(),
-            sha16: parent_short.clone(),
-            ts: ts.clone(),
-            at_ms,
-            note: note.clone(),
-        });
-    } else if parent_full.is_some() || parent_short.is_some() {
-        out.push(AckRecord {
-            line_number,
-            seat: parent_seat.clone(),
-            raw_seat: parent_raw_seat.clone(),
-            path: None,
-            sha256_full: parent_full.clone(),
-            sha16: parent_short.clone(),
-            ts: ts.clone(),
-            at_ms,
-            note: note.clone(),
-        });
-    }
-
     for array_key in ["letters", "items"] {
         let Some(arr) = obj.get(array_key).and_then(|v| v.as_array()) else {
             continue;
         };
         for item in arr {
+            let mut record = parent.clone();
+            record.path = None;
+            record.legacy_inline_sha16 = false;
             if let Some(raw_path) = item.as_str() {
-                if let Some(norm) = normalize_letter_path(raw_path) {
-                    out.push(AckRecord {
-                        line_number,
-                        seat: parent_seat.clone(),
-                        raw_seat: parent_raw_seat.clone(),
-                        path: Some(norm),
-                        sha256_full: parent_full.clone(),
-                        sha16: parent_short.clone(),
-                        ts: ts.clone(),
-                        at_ms,
-                        note: note.clone(),
-                    });
+                record.path = normalize_letter_path(raw_path);
+                record.legacy_inline_sha16 = inline_sha16(raw_path);
+            } else if let Some(child) = item.as_object() {
+                if SEAT_KEYS.iter().any(|key| child.contains_key(*key)) {
+                    (record.seat, record.raw_seat) = extract_seat(child, aliases);
                 }
-            } else if let Some(item_obj) = item.as_object() {
-                let (item_seat, item_raw_seat) = extract_seat(item_obj, aliases);
-                let (item_full, item_short) = extract_digests(item_obj);
-                let path = extract_single_path(item_obj);
-                if path.is_some() || item_full.is_some() || item_short.is_some() {
-                    out.push(AckRecord {
-                        line_number,
-                        seat: item_seat.or_else(|| parent_seat.clone()),
-                        raw_seat: item_raw_seat.or_else(|| parent_raw_seat.clone()),
-                        path,
-                        sha256_full: item_full.or_else(|| parent_full.clone()),
-                        sha16: item_short.or_else(|| parent_short.clone()),
-                        ts: extract_ts(item_obj).or_else(|| ts.clone()),
-                        at_ms: extract_at_ms(item_obj).or(at_ms),
-                        note: extract_note(item_obj).or_else(|| note.clone()),
-                    });
+                record.path = extract_single_path(child);
+                record.legacy_inline_sha16 = child
+                    .get("letter")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(inline_sha16);
+                if DIGEST_KEYS.iter().any(|key| child.contains_key(*key)) {
+                    extract_digests(child, &mut record);
                 }
+                record.ts = extract_ts(child).or(record.ts);
+                record.at_ms = extract_at_ms(child).or(record.at_ms);
+                record.note = extract_note(child).or(record.note);
             }
+            if record.path.is_none()
+                && !item
+                    .as_object()
+                    .is_some_and(|child| DIGEST_KEYS.iter().any(|key| child.contains_key(*key)))
+            {
+                record.sha256_full = None;
+                record.sha16 = None;
+                record.short_prefix = None;
+            }
+            out.push(record);
         }
+    }
+    // Container-level seats describe the batch, not an additional receipt.
+    if has_direct_receipt(obj)
+        || (out.is_empty() && SEAT_KEYS.iter().any(|key| obj.contains_key(*key)))
+    {
+        out.insert(0, parent);
     }
 
     Some(out)
@@ -492,6 +502,7 @@ pub fn parse_acks_jsonl(contents: &str, aliases: &AliasMap) -> AcksParseReport {
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_number = idx + 1;
         report.total_lines += 1;
+        report.expanded_rows += 1;
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             report.blank_lines += 1;
@@ -508,19 +519,21 @@ pub fn parse_acks_jsonl(contents: &str, aliases: &AliasMap) -> AcksParseReport {
                 continue;
             }
         };
+        if let Some(obj) = val.as_object() {
+            let members: usize = ["letters", "items"]
+                .iter()
+                .filter_map(|key| obj.get(*key)?.as_array())
+                .map(Vec::len)
+                .sum();
+            let receipts = members + usize::from(has_direct_receipt(obj));
+            report.expanded_rows += receipts.saturating_sub(1);
+        }
         match parse_ack_value(&val, line_number, aliases) {
             Some(records) if !records.is_empty() => {
                 report.records.extend(records);
             }
-            Some(_) => {
+            Some(_) | None => {
                 report.non_ack_rows += 1;
-            }
-            None => {
-                report.skipped_lines.push(SkippedAckLine {
-                    line_number,
-                    reason: "JSON value is not an object".into(),
-                    raw_preview: preview_line(trimmed, 120),
-                });
             }
         }
     }
@@ -542,6 +555,9 @@ pub fn ack_value_matches(
     };
     let target_seat = aliases.canonicalize(to_seat);
     for rec in records {
+        if rec.seat.is_none() && rec.raw_seat.is_some() {
+            continue;
+        }
         if let Some(rec_seat) = &rec.seat
             && rec_seat != &target_seat
         {
@@ -686,5 +702,60 @@ impl AckIndex {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_blank_batch_acker_does_not_match_other_sandbox_seats() {
+        let sha = Sha256Hex::parse("a".repeat(64)).unwrap();
+        let aliases = AliasMap::empty();
+        let mut row = serde_json::json!({"acked_by":"alice", "items":[{
+            "letter":"mail/a.md", "sha256":sha, "acked_by":" "
+        }]});
+        for name in ["alice", "bob"] {
+            assert!(!ack_value_matches(&row, name, "mail/a.md", &sha, &aliases));
+        }
+        let item = row["items"][0].as_object_mut().unwrap();
+        item.remove("acked_by");
+        assert!(ack_value_matches(
+            &row,
+            "alice",
+            "mail/a.md",
+            &sha,
+            &aliases
+        ));
+        assert!(!ack_value_matches(&row, "bob", "mail/a.md", &sha, &aliases));
+        // Legacy single receipts without a seat retain their path and digest match.
+        assert!(ack_value_matches(
+            &row["items"][0],
+            "bob",
+            "mail/a.md",
+            &sha,
+            &aliases
+        ));
+    }
+
+    #[test]
+    fn raw_row_accounting_survives_invalid_children_and_detects_a_dropped_record() {
+        let sha = "a".repeat(64);
+        let batch = serde_json::json!({
+            "acked_by":"alice", "sha256":sha,
+            "letters":["mail/a.md", {"letter":"mail/b.md","sha256":"invalid"}],
+            "items":[{"letter":"mail/c.md","acked_by":" "}, null]
+        });
+        let mut report = parse_acks_jsonl(&batch.to_string(), &AliasMap::empty());
+        assert_eq!(report.total_lines, 1);
+        assert_eq!(report.expanded_rows, 5);
+        assert_eq!(report.records.len(), report.expanded_rows);
+        assert_eq!(report.records[1].digest_display(), Some(sha.as_str()));
+        assert_eq!(report.records[2].digest_display(), None);
+        assert!(report.records[3].seat.is_none());
+        assert_eq!(report.records[4].digest_display(), None);
+        report.records.pop();
+        assert_eq!(report.expanded_rows.abs_diff(report.records.len()), 1);
     }
 }

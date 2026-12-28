@@ -7,6 +7,7 @@ use crate::room::RoomId;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// `item` object of `mailbox.item.schema.json` schema 1 (grounding #11), verbatim field names.
@@ -131,6 +132,9 @@ pub struct MailMessage {
     pub from: String,
     pub to: Vec<SeatName>,
     pub cc: Vec<SeatName>,
+    /// Explicit address tokens that could not be resolved during ingest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unseated_recipients: Vec<String>,
     pub subject: String,
     pub body: String,
     pub path: PathBuf,
@@ -157,6 +161,8 @@ struct WireMailMessageRef<'a> {
     to: &'a [SeatName],
     #[serde(skip_serializing_if = "<[SeatName]>::is_empty")]
     cc: &'a [SeatName],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unseated_recipients: &'a [String],
     subject: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<&'a str>,
@@ -191,6 +197,8 @@ struct WireMailMessageOwned {
     to: Vec<SeatName>,
     #[serde(default)]
     cc: Vec<SeatName>,
+    #[serde(default)]
+    unseated_recipients: Vec<String>,
     subject: String,
     #[serde(default)]
     body: Option<String>,
@@ -238,6 +246,7 @@ impl Serialize for MailMessage {
             from: &self.from,
             to: &self.to,
             cc: &self.cc,
+            unseated_recipients: &self.unseated_recipients,
             subject: &self.subject,
             body,
             body_suffix_len,
@@ -283,6 +292,7 @@ impl<'de> Deserialize<'de> for MailMessage {
             from: w.from,
             to: w.to,
             cc: w.cc,
+            unseated_recipients: w.unseated_recipients,
             subject: w.subject,
             body,
             path: w.path,
@@ -425,6 +435,30 @@ pub struct MailCheckView {
     pub delivery_notices: Vec<MailDeliveryNotice>,
 }
 
+/// Read an immutable letter as its addressed seat without acknowledging it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MailRead {
+    pub sha256: Sha256Hex,
+    /// Byte offset in the returned representation. Resume at the previous page's next_offset.
+    #[serde(default)]
+    pub offset: u32,
+}
+
+/// At most 4096 bytes of UTF-8 Markdown or, for non-UTF-8 mail, base64 text.
+/// Offsets and total_bytes refer to the encoded text when base64 is true.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MailReadPage {
+    pub sha256: Sha256Hex,
+    pub seat: SeatName,
+    pub offset: u32,
+    pub total_bytes: u32,
+    pub next_offset: Option<u32>,
+    pub base64: bool,
+    pub chunk: String,
+    pub mutated_after_ack: bool,
+    pub receipt_only: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailAck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +569,52 @@ pub struct MailReconcileReport {
     pub drop_files_consumed: usize,
 }
 
+/// Read-only source accounting and import/rebuild parity from `mail migrate-verify`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailMigrateVerifyReport {
+    pub interchange_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub source_files_scanned: usize,
+    pub unique_sha256_count: usize,
+    pub duplicate_content_copies: usize,
+    /// Number of physical lines with one or more receipt records.
+    pub source_ack_lines_parsed: usize,
+    pub source_ack_lines_skipped: usize,
+    #[serde(default)]
+    pub source_ack_lines_total: usize,
+    /// Receipt records after expanding batch rows.
+    #[serde(default)]
+    pub source_ack_records: usize,
+    /// One reason per expanded receipt or physical line without receipts.
+    #[serde(default)]
+    pub ack_reason_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub unaccounted_ack_rows: usize,
+    #[serde(default)]
+    pub unseated_recipient_tokens: usize,
+    #[serde(default)]
+    pub unseated_recipients: BTreeMap<String, usize>,
+    pub imported_messages: usize,
+    pub imported_acks: usize,
+    pub imported_mutated_after_ack: usize,
+    pub imported_dm_rooms: usize,
+    pub imported_thread_channels: usize,
+    pub rebuilt_messages: usize,
+    pub rebuilt_acks: usize,
+    pub rebuilt_mutated_after_ack: usize,
+    pub rebuilt_dm_rooms: usize,
+    pub rebuilt_thread_channels: usize,
+    pub blob_parity_count: usize,
+    pub working_tree_parity_count: usize,
+    pub expected_working_tree_count: usize,
+    pub fts_sample_query_hits: usize,
+    pub db_parity: bool,
+    pub ack_parity: bool,
+    pub flagged_parity: bool,
+    pub dm_room_parity: bool,
+    pub parity_ok: bool,
+}
+
 /// Matches wake-bell `host/sink.ts` `Sink.deliver` payload (entry id, seat, prompt).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MailWakeBell {
@@ -582,6 +662,8 @@ pub enum DeliveryFailureKind {
     Refused,
     GiveUp,
     AdapterDegraded,
+    /// Explicit header address could not be seated. No courier or binding failed.
+    UnseatedRecipient,
 }
 
 impl DeliveryFailureKind {
@@ -590,6 +672,7 @@ impl DeliveryFailureKind {
             DeliveryFailureKind::Refused => "refused",
             DeliveryFailureKind::GiveUp => "give_up",
             DeliveryFailureKind::AdapterDegraded => "adapter_degraded",
+            DeliveryFailureKind::UnseatedRecipient => "unseated_recipient",
         }
     }
 }
@@ -602,6 +685,7 @@ pub struct MailDeliveryFailure {
     pub at: UnixMs,
     pub kind: DeliveryFailureKind,
     pub courier: String,
+    /// Reserved non-seat `unregistered-addressee` for an unseated header token.
     pub seat: SeatName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation_id: Option<IncarnationId>,

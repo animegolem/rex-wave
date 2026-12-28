@@ -219,6 +219,7 @@ commands! {
         MailWakeBell   -> Ack                 : "mail_wake_bell",    System,   true,  "wake-bell Sink ingress: deliver a scheduled prompt into a seat's DM.";
         MailSend       -> MailSent            : "mail_send",         Member,   true,  "Send a content-addressed (sha256) dissolved mail message committed durably to SQLite before mirror export.";
         MailCheck      -> MailCheckView       : "mail_check",        Member,   false, "Fast check returning unread/unacked mail for a seat plus sender delivery notices.";
+        MailRead       -> MailReadPage        : "mail_read",         Member,   false, "Read up to 4096 bytes of addressed mail by full sha256 without acknowledging it. Resume at next_offset.";
         MailSearch     -> MailSearchView      : "mail_search",       Member,   false, "Full-text (SQLite FTS5) search across content-addressed mail messages.";
         MailReconcile  -> MailReconcileReport : "mail_reconcile",    Operator, true,  "Reconcile SQLite mail messages and acks with mirror blobs, working tree, acks.jsonl, and drop folder.";
         MailRecordRing -> MailRingRecorded    : "mail_record_ring",  System,   true,  "CourierHub records a courier ring outcome and optional delivery failure in StreamId::Mail.";

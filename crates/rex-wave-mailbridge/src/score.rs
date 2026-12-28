@@ -829,6 +829,8 @@ mod tests {
         let aliases = AliasMap::from_pairs([("carol-5.2", "carol")]);
         let report = ShadowPassReport {
             letters_scanned: 1,
+            unseated_addressees: 0,
+            unseated_recipients: Default::default(),
             acks_report: Default::default(),
             decisions: vec![RingDecision::Ring {
                 seat: SeatName::parse("carol").unwrap(),
@@ -872,6 +874,8 @@ mod tests {
         let inc = IncarnationId::parse("inc_1").unwrap();
         let report = ShadowPassReport {
             letters_scanned: 7,
+            unseated_addressees: 0,
+            unseated_recipients: Default::default(),
             acks_report: Default::default(),
             decisions: vec![
                 RingDecision::Ring {

@@ -1001,10 +1001,14 @@ impl MailState {
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| format!(" ({})", d.trim()))
                 .unwrap_or_default();
-            let notice = format!(
-                "delivery to @{} failed ({} via {}): {}{}",
-                failure.seat, status, failure.courier, failure.reason, detail_suffix
-            );
+            let notice = if failure.kind == DeliveryFailureKind::UnseatedRecipient {
+                format!("letter banked, delivery failed for unseated recipient{detail_suffix}")
+            } else {
+                format!(
+                    "delivery to @{} failed ({} via {}): {}{}",
+                    failure.seat, status, failure.courier, failure.reason, detail_suffix
+                )
+            };
             if seen_failures.insert((failure.seat.clone(), status.clone(), notice.clone())) {
                 out.push(MailDeliveryNotice {
                     seat: failure.seat.clone(),

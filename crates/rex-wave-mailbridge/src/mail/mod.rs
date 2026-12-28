@@ -18,4 +18,6 @@ pub use room_proj::*;
 pub use scan::*;
 pub use state::*;
 
-pub use rex_wave_api::mail::{CourierCounterState, DEFAULT_COURIER_DEGRADED_THRESHOLD};
+pub use rex_wave_api::mail::{
+    CourierCounterState, DEFAULT_COURIER_DEGRADED_THRESHOLD, MailMigrateVerifyReport,
+};

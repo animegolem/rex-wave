@@ -503,6 +503,23 @@ pub fn print_reply(reply: &WireReply, as_json: bool) {
                 );
             }
         }
+        WireReply::MailRead(page) => {
+            let next = page
+                .next_offset
+                .map_or_else(|| "end".to_owned(), |n| n.to_string());
+            eprintln!(
+                "mail @{} sha256={} offset={} total_bytes={} next_offset={} base64={} mutated_after_ack={} receipt_only={}",
+                page.seat,
+                page.sha256,
+                page.offset,
+                page.total_bytes,
+                next,
+                page.base64,
+                page.mutated_after_ack,
+                page.receipt_only
+            );
+            print!("{}", page.chunk);
+        }
         WireReply::MailAck(acked) => {
             let path_str = acked
                 .path

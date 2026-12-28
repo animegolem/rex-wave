@@ -373,9 +373,13 @@ impl MailBridge {
         };
 
         let mut work = {
+            let hub_owner_seat = self.config_watch.as_ref().map_or_else(
+                || config::MailConfig::default().hub_owner_seat,
+                |rx| rx.borrow().mail.hub_owner_seat.clone(),
+            );
             let mut st = self.state.lock().await;
             let MailWriterState { writer, mail } = &mut *st;
-            reconcile_commit_phase(
+            reconcile_commit_phase_with_owner(
                 mail,
                 writer,
                 inputs,
@@ -383,6 +387,7 @@ impl MailBridge {
                 export_enabled,
                 now,
                 self.hub.as_ref(),
+                &hub_owner_seat,
             )?
         };
 
@@ -766,6 +771,49 @@ impl MailBridge {
             &presence,
             ctx.at(),
         ))
+    }
+
+    async fn read(&self, req: MailRead, ctx: DecideCtx) -> Result<MailReadPage, ApiError> {
+        const PAGE_BYTES: usize = 4096;
+        let denied = || ApiError::Denied {
+            principal: ctx.by().to_string(),
+            action: format!("read mail {} outside addressed mailbox", req.sha256),
+        };
+        let seat = match ctx.by() {
+            Principal::Seat { seat } | Principal::Operator { seat } => seat,
+            Principal::Worker { .. } | Principal::System { .. } => return Err(denied()),
+        };
+        // Do not disclose existence, length, or offset validity to other seats.
+        let st = self.state.lock().await;
+        let entry = st
+            .mail
+            .messages
+            .get(&req.sha256)
+            .filter(|e| e.message.to.contains(seat) || e.message.cc.contains(seat))
+            .ok_or_else(denied)?;
+        let msg = &entry.message;
+        let base64 = msg.raw_bytes_b64.is_some();
+        let text = msg.raw_bytes_b64.as_deref().unwrap_or(&msg.raw_markdown);
+        let start = req.offset as usize;
+        if !text.is_char_boundary(start) || (base64 && !start.is_multiple_of(4)) {
+            return Err(ApiError::Invalid(InvalidId {
+                what: "offset".into(),
+                reason: "offset must be in range and on a UTF-8 or base64 boundary".into(),
+            }));
+        }
+        let chunk = truncate_utf8_prefix(&text[start..], PAGE_BYTES);
+        let end = start + chunk.len();
+        Ok(MailReadPage {
+            sha256: req.sha256,
+            seat: seat.clone(),
+            offset: req.offset,
+            total_bytes: text.len() as u32,
+            next_offset: (end < text.len()).then_some(end as u32),
+            base64,
+            chunk: chunk.to_owned(),
+            mutated_after_ack: entry.mutated_after_ack,
+            receipt_only: msg.receipt_only,
+        })
     }
 
     async fn search(&self, req: MailSearch, ctx: DecideCtx) -> Result<MailSearchView, ApiError> {
@@ -1789,6 +1837,7 @@ impl Service<MailCommand> for MailBridge {
                 MailCommand::MailCheck(req) => {
                     Ok(WireReply::MailCheck(self.check(req, ctx).await?))
                 }
+                MailCommand::MailRead(req) => Ok(WireReply::MailRead(self.read(req, ctx).await?)),
                 MailCommand::MailSearch(req) => {
                     Ok(WireReply::MailSearch(self.search(req, ctx).await?))
                 }

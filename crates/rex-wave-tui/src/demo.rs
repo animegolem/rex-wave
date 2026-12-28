@@ -1151,6 +1151,7 @@ impl Client for DemoClient {
                 }
                 WireCommand::MailSend(_)
                 | WireCommand::MailCheck(_)
+                | WireCommand::MailRead(_)
                 | WireCommand::MailSearch(_)
                 | WireCommand::MailReconcile(_) => {
                     return Err(ApiError::Unavailable {

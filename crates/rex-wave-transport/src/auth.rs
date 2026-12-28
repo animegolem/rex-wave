@@ -11,6 +11,18 @@ use std::path::{Path, PathBuf};
 /// The largest token store or worker token file read.
 const MAX_TOKEN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Which clients may use a matching Unix peer UID for operator access.
+/// The Hello client label is self-reported. Use Disabled to require tokens
+/// even from processes that claim to be the TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeerUidPolicy {
+    #[default]
+    All,
+    TuiOnly,
+    Disabled,
+}
+
 /// How a client proves who it is. Sent once, in `Hello`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -23,6 +35,11 @@ pub enum Credential {
 
 /// Maps a credential (plus the kernel-verified peer uid, on Unix) to a principal.
 pub trait Authenticator: Send + Sync + 'static {
+    /// Loopback HTTP may assume the operator only under the legacy All policy.
+    fn peer_uid_policy(&self) -> PeerUidPolicy {
+        PeerUidPolicy::All
+    }
+
     fn authenticate(
         &self,
         peer_uid: Option<u32>,
@@ -35,6 +52,15 @@ pub trait Authenticator: Send + Sync + 'static {
         credential: &Credential,
     ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
         self.authenticate(peer_uid, credential).map(|p| (p, None))
+    }
+
+    fn authenticate_client_session(
+        &self,
+        peer_uid: Option<u32>,
+        credential: &Credential,
+        _client: &str,
+    ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
+        self.authenticate_session(peer_uid, credential)
     }
 }
 
@@ -390,10 +416,15 @@ impl PrincipalTokenTable {
 pub struct PrincipalAuthenticator {
     pub operator: SeatName,
     pub daemon_uid: Option<u32>,
+    pub peer_uid_policy: PeerUidPolicy,
     pub tokens: PrincipalTokenTable,
 }
 
 impl Authenticator for PrincipalAuthenticator {
+    fn peer_uid_policy(&self) -> PeerUidPolicy {
+        self.peer_uid_policy
+    }
+
     fn authenticate(
         &self,
         peer_uid: Option<u32>,
@@ -408,7 +439,28 @@ impl Authenticator for PrincipalAuthenticator {
         peer_uid: Option<u32>,
         credential: &Credential,
     ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
+        self.authenticate_client_session(peer_uid, credential, "")
+    }
+
+    fn authenticate_client_session(
+        &self,
+        peer_uid: Option<u32>,
+        credential: &Credential,
+        client: &str,
+    ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
         match credential {
+            Credential::PeerUid if self.peer_uid_policy == PeerUidPolicy::Disabled => {
+                Err(ApiError::Denied {
+                    principal: "anonymous".into(),
+                    action: "peer-uid login is disabled; pass --token or REX_WAVE_TOKEN".into(),
+                })
+            }
+            Credential::PeerUid if self.peer_uid_policy == PeerUidPolicy::TuiOnly && client != "tui" => {
+                Err(ApiError::Denied {
+                    principal: "anonymous".into(),
+                    action: "tokenless peer-uid operator login is restricted to rex-wave tui; pass --token or REX_WAVE_TOKEN".into(),
+                })
+            }
             Credential::PeerUid => match (peer_uid, self.daemon_uid) {
                 (Some(peer), Some(daemon)) if peer == daemon => Ok((
                     Principal::Operator {
@@ -449,6 +501,7 @@ impl Authenticator for PrincipalAuthenticator {
 pub struct StateDirAuthenticator {
     pub operator: SeatName,
     pub daemon_uid: Option<u32>,
+    pub peer_uid_policy: PeerUidPolicy,
     pub tokens_path: PathBuf,
     pub worker_tokens_dir: PathBuf,
 }
@@ -458,13 +511,23 @@ impl StateDirAuthenticator {
         Self {
             operator,
             daemon_uid,
+            peer_uid_policy: PeerUidPolicy::All,
             tokens_path: state_dir.join("tokens.json"),
             worker_tokens_dir: worker_tokens_dir(state_dir),
         }
     }
+
+    pub fn with_peer_uid_policy(mut self, policy: PeerUidPolicy) -> Self {
+        self.peer_uid_policy = policy;
+        self
+    }
 }
 
 impl Authenticator for StateDirAuthenticator {
+    fn peer_uid_policy(&self) -> PeerUidPolicy {
+        self.peer_uid_policy
+    }
+
     fn authenticate(
         &self,
         peer_uid: Option<u32>,
@@ -479,6 +542,15 @@ impl Authenticator for StateDirAuthenticator {
         peer_uid: Option<u32>,
         credential: &Credential,
     ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
+        self.authenticate_client_session(peer_uid, credential, "")
+    }
+
+    fn authenticate_client_session(
+        &self,
+        peer_uid: Option<u32>,
+        credential: &Credential,
+        client: &str,
+    ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
         let tokens = match credential {
             Credential::PeerUid => PrincipalTokenTable::new(),
             Credential::Token { .. } => PrincipalTokenTable::load_state_dir(
@@ -490,8 +562,9 @@ impl Authenticator for StateDirAuthenticator {
         let auth = PrincipalAuthenticator {
             operator: self.operator.clone(),
             daemon_uid: self.daemon_uid,
+            peer_uid_policy: self.peer_uid_policy,
             tokens,
         };
-        auth.authenticate_session(peer_uid, credential)
+        auth.authenticate_client_session(peer_uid, credential, client)
     }
 }
