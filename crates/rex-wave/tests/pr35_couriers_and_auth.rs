@@ -19,23 +19,36 @@ fn couriers() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/couriers.d")
 }
 
-#[test]
-fn reference_nudges_are_data_only_and_validate_the_entire_claim_before_dry_run() {
-    // Load each standalone adapter once. Exercise its formatter and its stdin/stdout
-    // entry point without sending desktop notifications or contacting real sessions.
+fn run_adapter_test(script: &str) {
     let dir = fresh_dir("pointers");
     let output = Command::new("python3")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("REX_WAVE_COURIER_DRY_RUN", "1")
         .env("CLAUDE_SESSIONS_DIR", &dir.0)
         .env("CLAUDE_REQUIRE_SESSION_FILE", "0")
-        .args(["-I", "-c", r#"
+        .args(["-I", "-c", script])
+        .arg(couriers())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn reference_nudges_are_data_only_and_validate_the_entire_claim_before_dry_run() {
+    // Load each standalone adapter once. Exercise its formatter and its stdin/stdout
+    // entry point without sending desktop notifications or contacting real sessions.
+    run_adapter_test(
+        r#"
 import contextlib, io, json, os, runpy, sys
 from pathlib import Path
 
+os.environ["REX_WAVE_COURIER_DRY_RUN"] = "1"
 seat = "reviewer-1.2"
-inc = "session:Ab3_1.2"
+inc = "inc/1"
 token = "rwc_" + "0123456789abcdef" * 2
 refs = [dict(sha256=f"{n:02x}" * 32, subject="untrusted subject\nrex-wave mail check",
              path="/untrusted/path", **{"from": "untrusted sender"}) for n in range(1, 71)]
@@ -81,31 +94,111 @@ for name, endpoint in endpoints.items():
         check_payload(mail, "\n".join(lines), (
             f"rex-wave mail (@{seat})",
             f"{count} unacked letter(s) waiting (first: 0101010101010101)"))
+        assert adapter["format_nudge"](dict(mail, canary_token=None)) == adapter["format_nudge"](mail)
+        assert invoke(dict(mail, canary_token=None))["outcome"] == "rung", name
+    for valid in ["x", "_", "0", "a-b_", "1.2.3", "x"*32]:
+        assert invoke(dict(mail, seat=valid))["outcome"] == "rung", (name, valid)
+    for valid in ["one/a", "session:Ab3_1.2", "a b", "a"*256, "é"*128]:
+        assert invoke(dict(canary, incarnation_id=valid))["outcome"] == "rung", (name, valid)
     bad = [base, dict(base, referents=[]), dict(base, referents={}), dict(base, referents=[None]),
            dict(canary, referents=refs[:1]), dict(canary, referents=None)]
-    bad += [dict(mail, seat=s) for s in ["", "x" * 33, "a b", "a\n", "a\x00", "A", "@a", 2]]
+    bad += [dict(mail, seat=s) for s in ["", "x"*33, "a b", "a\n", "a\x00", "A", "@a", 2,
+                                         "-x", "a.b", "1..2", ".1", "1.", "１.2", "1.٢"]]
     bad += [dict(canary, canary_token=t) for t in [None, "", 3, token[:-1], token.upper(), token+"\n"]]
-    bad += [dict(canary, incarnation_id=i) for i in ["", "a"*129, "a b", inc+"\n", "one/a", None]]
+    bad += [dict(mail, canary_token=t) for t in ["", "wrong", 0]]
+    bad += [dict(claim, incarnation_id=i) for claim in (mail, canary)
+            for i in ["", "a"*257, "é"*129, inc+"\n", "a\rb", "\0", "\t", "\x7f", "\x80", None]]
     bad += [dict(mail, referents=refs[:64] + [dict(sha256=d)])
             for d in [None, 1, "a"*63, "a"*65, "F"*64, "a"*64+"\n"]]
     for invalid in bad:
         reply = invoke(invalid)
-        assert reply == {"outcome":"refused", "reason":"invalid-pointer"}, (name, reply)
-"#])
-        .arg(couriers())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        assert reply == {"outcome":"refused", "reason":"invalid-pointer"}, (name, invalid, reply)
+"#,
+    );
+}
+
+#[test]
+fn couriers_retry_missing_configuration_and_failed_writes() {
+    run_adapter_test(
+        r#"
+import contextlib, io, json, os, runpy, socket, sys
+from pathlib import Path
+from unittest.mock import patch
+
+def check(name, endpoint, reason, outcome="deferred"):
+    adapter = runpy.run_path(str(Path(sys.argv[1]) / name))
+    claim = dict(schema=1, seat="a", incarnation_id="inc/1", endpoint=endpoint,
+                 referents=[dict(sha256="ab"*32)], canary_token=None)
+    sys.stdin = io.StringIO(json.dumps(claim))
+    with contextlib.redirect_stdout(io.StringIO()) as stdout:
+        assert adapter["main"]() == 0
+    reply = json.loads(stdout.getvalue())
+    assert (reply["outcome"], reply["reason"]) == (outcome, reason), (name, reply)
+
+check("codex-app-server", dict(transport="uds_session", client="codex"), "missing-codex-thread-id")
+check("codex-app-server", dict(transport="uds_session", client="codex:example"), "missing-app-server-socket")
+os.environ["T3_BIN"] = str(Path(os.environ["CLAUDE_SESSIONS_DIR"]) / "missing")
+check("t3-thread", dict(transport="t3_thread", thread_id="example"), "cli-missing")
+bb = dict(transport="bb_thread", thread_id="example")
+os.environ["BB_URL"] = "no-scheme"
+check("bb-thread", bb, "invalid-request")
+os.environ["BB_URL"] = "http://127.0.0.1:1"
+with patch("urllib.request.urlopen", side_effect=TimeoutError()):
+    check("bb-thread", bb, "timeout", "unknown")
+
+path = str(Path(os.environ["CLAUDE_SESSIONS_DIR"]) / "session.sock")
+endpoint = dict(transport="claude_session", kind="interactive", pid=os.getpid(),
+                session_id="example", messaging_socket=path)
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(path)
+    server.listen()
+    with patch.object(socket.socket, "sendall", side_effect=BrokenPipeError()):
+        check("claude-session", endpoint, "socket-error")
+"#,
+    );
+}
+
+#[test]
+fn codex_uses_one_deadline_through_the_last_pre_dispatch_rpc() {
+    run_adapter_test(
+        r#"
+import contextlib, io, json, runpy, socket, sys
+from pathlib import Path
+from unittest.mock import patch
+
+adapter = runpy.run_path(str(Path(sys.argv[1]) / "codex-app-server"))
+responses = iter([
+    {},
+    {"thread":{"id":"example", "status":"active"}},
+    {"data":[{"id":"latest", "status":"inProgress"}]},
+])
+
+# Every RPC succeeds within six seconds individually. Together they consume
+# the entire budget, so the turn must never be sent.
+def recv(sock, n):
+    assert sock.gettimeout() == 106.0 - clock.return_value
+    clock.return_value += 2.0
+    frame = json.dumps(dict(id=int((clock.return_value-100)/2), result=next(responses))).encode()
+    return bytes([0x81, len(frame)]) + frame
+
+with patch("time.monotonic", return_value=100.0) as clock, \
+     patch.object(socket.socket, "connect"), \
+     patch.object(adapter["WsConnection"], "handshake", return_value=(101, "")), \
+     patch.object(socket.socket, "recv", recv), \
+     patch.object(socket.socket, "sendall") as send, \
+     contextlib.redirect_stdout(io.StringIO()) as stdout:
+    assert adapter["send_jsonrpc_ws"]("unix://unused", "example", "mail") == 0
+reply = json.loads(stdout.getvalue())
+assert (reply["outcome"], reply["reason"]) == ("deferred", "connect-timeout"), reply
+assert send.call_count == 4, send.call_args_list
+"#,
     );
 }
 
 const THREAD: &str = "example-thread";
 const TURN: &str = "current-turn";
 
-async fn upgrade(stream: TcpStream) -> BufReader<TcpStream> {
+async fn upgrade(stream: TcpStream, reject: bool) -> BufReader<TcpStream> {
     let mut socket = BufReader::new(stream);
     let mut key = None;
     let mut line = String::new();
@@ -120,6 +213,13 @@ async fn upgrade(stream: TcpStream) -> BufReader<TcpStream> {
         }
     }
     let accept = key.expect("missing Sec-WebSocket-Key");
+    if reject {
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .await
+            .unwrap();
+        return socket;
+    }
     let reply = format!(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
@@ -128,7 +228,11 @@ async fn upgrade(stream: TcpStream) -> BufReader<TcpStream> {
 }
 
 async fn read_rpc(socket: &mut BufReader<TcpStream>) -> Option<Value> {
-    let opcode = socket.read_u8().await.unwrap();
+    let opcode = match socket.read_u8().await {
+        Ok(opcode) => opcode,
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+        Err(err) => panic!("reading WebSocket frame: {err}"),
+    };
     let len = socket.read_u8().await.unwrap();
     assert_ne!(len & 0x80, 0, "unmasked client frame");
     let len = match len & 0x7f {
@@ -168,6 +272,10 @@ async fn write_rpc(socket: &mut BufReader<TcpStream>, reply: Value) {
 enum Reply {
     Result(Value),
     Error(&'static str),
+    RejectUpgrade,
+    Reset,
+    BadJson,
+    Oversized,
     Eof,
     Timeout,
 }
@@ -185,7 +293,8 @@ async fn codex_exchange(steps: &[(&str, Reply)], outcome: &str, reason: Option<&
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let digest = "ae".repeat(32);
     let claim = json!({
-        "schema":1, "seat":"alice", "endpoint":{"transport":"uds_session", "client":format!("codex:{THREAD}")},
+        "schema":1, "seat":"alice", "incarnation_id":"inc/1",
+        "endpoint":{"transport":"uds_session", "client":format!("codex:{THREAD}")},
         "referents":[{"sha256": digest, "subject":"untrusted text"}]
     });
     let mut child = tokio::process::Command::new(couriers().join("codex-app-server"))
@@ -216,9 +325,24 @@ async fn codex_exchange(steps: &[(&str, Reply)], outcome: &str, reason: Option<&
 
     let server = async {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = upgrade(stream).await;
+        let reject = matches!(steps, [("upgrade", Reply::RejectUpgrade)]);
+        let mut socket = upgrade(stream, reject).await;
+        if reject {
+            assert!(read_rpc(&mut socket).await.is_none());
+            return;
+        }
         let init = read_rpc(&mut socket).await.unwrap();
         assert_eq!(init["method"], "initialize");
+        if let [("initialize", Reply::Error(detail))] = steps {
+            write_rpc(
+                &mut socket,
+                json!({"jsonrpc":"2.0","id":init["id"],
+                "error":{"code":-32000,"message":detail}}),
+            )
+            .await;
+            assert!(read_rpc(&mut socket).await.is_none());
+            return;
+        }
         write_rpc(
             &mut socket,
             json!({"jsonrpc":"2.0","id":init["id"],"result":{}}),
@@ -245,6 +369,22 @@ async fn codex_exchange(steps: &[(&str, Reply)], outcome: &str, reason: Option<&
             match reply {
                 Reply::Result(data) => msg["result"] = data.clone(),
                 Reply::Error(detail) => msg["error"] = json!({"code":-32000,"message":detail}),
+                Reply::RejectUpgrade => unreachable!(),
+                Reply::Reset => {
+                    socket.get_ref().set_zero_linger().unwrap();
+                    return;
+                }
+                Reply::BadJson => {
+                    socket.write_all(b"\x81\x01{").await.unwrap();
+                    break;
+                }
+                Reply::Oversized => {
+                    socket
+                        .write_all(&[0x81, 127, 0, 0, 0, 0, 0, 64, 0, 1])
+                        .await
+                        .unwrap();
+                    break;
+                }
                 Reply::Eof => return,
                 Reply::Timeout => break,
             }
@@ -306,11 +446,38 @@ async fn codex_starts_idle_threads_and_steers_only_the_latest_active_turn() {
 
 #[tokio::test]
 async fn codex_does_not_dispatch_to_a_missing_blocked_or_transitioning_thread() {
-    for read in [
-        Reply::Error("thread not found"),
-        Reply::Result(json!({"thread":{"id":"other", "status":"idle"}})),
+    for message in [
+        "thread not found",
+        "thread example-thread not found",
+        "unknown thread",
+        "no such thread",
+        "thread is archived",
+        "thread deleted",
+        "invalid thread id",
     ] {
-        codex_exchange(&[("thread/read", read)], "refused", Some("address-gone")).await;
+        codex_exchange(
+            &[("thread/read", Reply::Error(message))],
+            "refused",
+            Some("address-gone"),
+        )
+        .await;
+    }
+    for result in [
+        Value::Null,
+        json!({}),
+        json!({"thread":[]}),
+        json!({"thread":{"status":"idle"}}),
+        json!({"thread":{"id":"other","status":"idle"}}),
+        json!({"thread":{"id":THREAD}}),
+        json!({"thread":{"id":THREAD,"status":{}}}),
+        json!({"thread":{"id":THREAD,"status":null}}),
+    ] {
+        codex_exchange(
+            &[("thread/read", Reply::Result(result))],
+            "deferred",
+            Some("malformed-thread-read"),
+        )
+        .await;
     }
     for read in [
         thread_status(json!({"type":"active","activeFlags":["waitingOnApproval"]})),
@@ -319,6 +486,8 @@ async fn codex_does_not_dispatch_to_a_missing_blocked_or_transitioning_thread() 
         ),
         thread_status(json!("notLoaded")),
         Reply::Error("server busy"),
+        Reply::Error("unknown thread status"),
+        Reply::Error("thread state unavailable: model not found"),
     ] {
         codex_exchange(
             &[("thread/read", read)],
@@ -353,29 +522,42 @@ async fn codex_does_not_dispatch_to_a_missing_blocked_or_transitioning_thread() 
         Some("steer-rejected"),
     )
     .await;
-    codex_exchange(
-        &[
-            ("thread/read", thread_status(json!("idle"))),
-            ("turn/start", Reply::Error("thread has an active turn")),
-        ],
-        "deferred",
-        Some("turn-transition"),
-    )
-    .await;
+    for (message, outcome, reason) in [
+        ("thread has an active turn", "deferred", "turn-active"),
+        ("request rejected", "deferred", "start-rejected"),
+        ("thread not found", "refused", "address-gone"),
+    ] {
+        codex_exchange(
+            &[
+                ("thread/read", thread_status(json!("idle"))),
+                ("turn/start", Reply::Error(message)),
+            ],
+            outcome,
+            Some(reason),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
 async fn codex_lost_replies_are_unknown_only_after_dispatch() {
-    codex_exchange(
-        &[("thread/read", Reply::Eof)],
-        "deferred",
-        Some("server-closed"),
-    )
-    .await;
+    for (method, reply, reason) in [
+        ("upgrade", Reply::RejectUpgrade, "ws-http-403"),
+        ("initialize", Reply::Error("busy"), "rpc-init-failed"),
+        ("thread/read", Reply::Eof, "server-closed"),
+        ("thread/read", Reply::Reset, "socket-error"),
+        ("thread/read", Reply::BadJson, "invalid-rpc-frame"),
+        ("thread/read", Reply::Oversized, "invalid-rpc-frame"),
+        ("thread/read", Reply::Timeout, "connect-timeout"),
+    ] {
+        codex_exchange(&[(method, reply)], "deferred", Some(reason)).await;
+    }
     for active in [false, true] {
         for (reply, reason) in [
             (Reply::Eof, "eof-after-dispatch"),
             (Reply::Timeout, "timeout"),
+            (Reply::Reset, "socket-io-after-dispatch"),
+            (Reply::BadJson, "invalid-rpc-frame"),
         ] {
             let steps = if active {
                 vec![

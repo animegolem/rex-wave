@@ -16,7 +16,9 @@ Environment overrides:
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -45,16 +47,20 @@ def matches(pattern: str, value: object) -> bool:
 def format_nudge(claim: dict) -> str:
     seat = claim.get("seat")
     refs = claim.get("referents")
-    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+    incarnation = claim.get("incarnation_id")
+    if (
+        not isinstance(seat, str)
+        or len(seat) > 32
+        or not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*", seat)
+        or not isinstance(refs, list)
+        # IncarnationId is opaque, with a UTF-8 byte limit and no control characters.
+        or not matches(r"[^\x00-\x1f\x7f-\x9f]+", incarnation)
+        or len(incarnation.encode("utf-8")) > 256
+    ):
         raise ValueError("invalid pointer")
-    if "canary_token" in claim:
+    if claim.get("canary_token") is not None:
         canary = claim["canary_token"]
-        incarnation = claim.get("incarnation_id")
-        if (
-            refs
-            or not matches(r"rwc_[0-9a-f]{32}", canary)
-            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
-        ):
+        if refs or not matches(r"rwc_[0-9a-f]{32}", canary):
             raise ValueError("invalid canary")
         return f"[rex-wave canary]\nseat: {seat}\nincarnation: {incarnation}\nchallenge: {canary}"
     if not refs or any(
@@ -83,12 +89,12 @@ def main() -> int:
     try:
         claim = json.load(sys.stdin)
     except Exception as err:
-        return emit("unknown", "invalid-claim", str(err))
+        return emit("deferred", "invalid-claim", str(err))
 
     if not isinstance(claim, dict):
         return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
-        return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
+        return emit("deferred", "unsupported-schema", f"schema={claim.get('schema')}")
 
     try:
         message = format_nudge(claim)
@@ -97,10 +103,10 @@ def main() -> int:
 
     endpoint = claim.get("endpoint")
     if not isinstance(endpoint, dict):
-        return emit("unknown", "wrong-transport")
+        return emit("deferred", "wrong-transport")
     if endpoint.get("transport") != "bb_thread":
         return emit(
-            "unknown",
+            "deferred",
             "wrong-transport",
             f"expected bb_thread, got {endpoint.get('transport')}",
         )
@@ -114,7 +120,12 @@ def main() -> int:
 
     base_url = os.environ.get("BB_URL", "http://127.0.0.1:38886").rstrip("/")
     token = os.environ.get("BB_TOKEN", "").strip()
-    timeout = float(os.environ.get("BB_TIMEOUT_SECS", "6"))
+    try:
+        timeout = float(os.environ.get("BB_TIMEOUT_SECS", "6"))
+    except ValueError:
+        return emit("deferred", "invalid-timeout")
+    if not math.isfinite(timeout) or timeout <= 0:
+        return emit("deferred", "invalid-timeout")
 
     # BB server-contract `/api/v1/threads/:id/send` (`SendMessageRequest`):
     body = json.dumps(
@@ -129,22 +140,26 @@ def main() -> int:
 
     encoded_tid = urllib.parse.quote(thread_id, safe="")
     url = f"{base_url}/api/v1/threads/{encoded_tid}/send"
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if 200 <= resp.status < 300:
                 return emit("rung")
             return emit("unknown", f"http-{resp.status}")
     except urllib.error.HTTPError as err:
+        if err.code in (409, 429) or 500 <= err.code < 600:
+            return emit("deferred", f"http-{err.code}", str(err))
         raw_err = err.read().decode("utf-8", errors="replace").strip()
         detail = raw_err[:240]
         if is_confirmed_bb_thread_gone(err.code, raw_err):
             return emit("refused", "address-gone", detail or f"bb thread {thread_id} not found")
-        if err.code in (409, 429, 503):
-            return emit("deferred", f"http-{err.code}", detail or "bb thread busy")
         return emit("unknown", f"http-{err.code}", detail or str(err))
     except urllib.error.URLError as err:
+        if isinstance(err.reason, TimeoutError):
+            return emit("unknown", "timeout", "bb HTTP request timed out")
         return emit("deferred", "bb-offline", str(err.reason))
+    except (ValueError, http.client.InvalidURL, OverflowError):
+        return emit("deferred", "invalid-request")
     except TimeoutError:
         return emit("unknown", "timeout", "bb HTTP request timed out")
 

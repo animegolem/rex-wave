@@ -351,10 +351,41 @@ pub(crate) fn parse_addressee_list(val: &str) -> Vec<RecipientCandidate> {
     recipient_candidates(val, false)
 }
 
-fn recipient_candidates(val: &str, split_slashes: bool) -> Vec<RecipientCandidate> {
+/// Keep annotations and quoted aliases together, including nested parentheses.
+fn recipient_units(val: &str) -> impl Iterator<Item = &str> {
     let trimmed = val.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = ' ';
+    trimmed.split(move |ch: char| {
+        let follows_word = previous.is_alphanumeric();
+        previous = ch;
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && delimiter == '"' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '"' => quote = Some(ch),
+                '\'' if !follows_word => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' | ';' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+fn recipient_candidates(val: &str, split_slashes: bool) -> Vec<RecipientCandidate> {
     let mut out = Vec::new();
-    for raw_unit in trimmed.split([',', ';']) {
+    for raw_unit in recipient_units(val) {
         let unit = unquote_yaml(raw_unit);
         let unit = unit.trim_matches(['"', '\'']).trim();
         if unit.is_empty() {
@@ -519,19 +550,16 @@ impl ParsedLetterHeaders {
                     }
                 }
                 "to" => {
-                    let first = val
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .split(',')
+                    let first = recipient_units(&entry.raw_value)
                         .next()
                         .unwrap_or("")
                         .trim();
                     if !first.is_empty() {
                         fm.to_first = Some(unquote_yaml(first));
                     }
-                    fm.to.extend(parse_addressee_list(&val));
+                    fm.to.extend(parse_addressee_list(&entry.raw_value));
                 }
-                "cc" => fm.cc.extend(parse_addressee_list(&val)),
+                "cc" => fm.cc.extend(parse_addressee_list(&entry.raw_value)),
                 "subject" => fm.subject = Some(val),
                 "topic" => fm.topic = Some(val),
                 "round" => fm.round = val.parse::<u32>().ok(),
@@ -554,6 +582,26 @@ impl ParsedLetterHeaders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipient_units_split_only_at_top_level() {
+        let headers = ParsedLetterHeaders::parse_lenient(
+            r#"---
+to: alice (review, urgent), bob
+cc: "last, first", "other, \"quoted\" name", 'o''malley, sam'
+---
+"#,
+        );
+        assert_eq!(headers.to_first.as_deref(), Some("alice (review, urgent)"));
+        assert_eq!(
+            headers
+                .cc
+                .iter()
+                .map(|c| c.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["last, first", "other, \"quoted\" name", "o'malley, sam"]
+        );
+    }
 
     #[test]
     fn lossless_parse_and_render_preserves_unknown_keys_and_crlf() {

@@ -652,8 +652,8 @@ pub fn parse_mail_message_from_bytes(
                     from_raw = Some(val);
                 }
             }
-            "to" => to_cands.extend(parse_addressee_list(&val)),
-            "cc" => cc_cands.extend(parse_addressee_list(&val)),
+            "to" => to_cands.extend(parse_addressee_list(&raw_val)),
+            "cc" => cc_cands.extend(parse_addressee_list(&raw_val)),
             "subject" => subject = Some(val),
             "id" => id_field = Some(val),
             "date_ms" => date_ms = Some(val),

@@ -247,6 +247,39 @@ async fn send_requires_one_seated_recipient_across_to_and_cc() {
 }
 
 #[test]
+fn recipient_annotations_do_not_create_addresses_or_unseated_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = br#"---
+from: carol
+to: alice (review, urgent), bob
+cc: [dave (reviewer's note (one, two); "right ) here, too"), 'last, first']
+---
+body"#;
+    let aliases = AliasMap::from_pairs([("last, first", "erin")]);
+    let msg = parse_mail_message_from_bytes(
+        "mail/test.md",
+        raw,
+        None,
+        &[],
+        None,
+        &aliases,
+        MailOrigin::Drop,
+    );
+    assert_eq!(msg.to, [seat("alice"), seat("bob")]);
+    assert_eq!(msg.cc, [seat("dave"), seat("erin")]);
+    assert!(msg.unseated_recipients.is_empty());
+
+    fs::write(dir.path().join("test.md"), raw).unwrap();
+    let ro = ReadOnlyInterchange::open(dir.path()).unwrap();
+    let scanned = ro.scan_letters(&aliases).unwrap();
+    assert_eq!(
+        scanned[0].recipients,
+        [seat("alice"), seat("bob"), seat("dave"), seat("erin")]
+    );
+    assert!(scanned[0].unseated_recipients.is_empty());
+}
+
+#[test]
 fn shadow_and_ingest_share_explicit_address_diagnostics_and_alias_rules() {
     let dir = tempfile::tempdir().unwrap();
     let raw = b"---\nfrom: alice\nto: [agent-6.2-alpha, agent-6.x, ops.alias, operator, '', ' ']\ncc: bob (review), 1/2, bad..seat, @BOB\n---\nbody";

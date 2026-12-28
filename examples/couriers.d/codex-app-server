@@ -23,11 +23,15 @@ import base64
 import errno
 import hashlib
 import json
+import math
 import os
+import queue
 import re
 import socket
 import struct
 import sys
+import threading
+import time
 import urllib.parse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -53,16 +57,20 @@ def matches(pattern: str, value: object) -> bool:
 def format_nudge(claim: dict) -> str:
     seat = claim.get("seat")
     refs = claim.get("referents")
-    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+    incarnation = claim.get("incarnation_id")
+    if (
+        not isinstance(seat, str)
+        or len(seat) > 32
+        or not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*", seat)
+        or not isinstance(refs, list)
+        # IncarnationId is opaque, with a UTF-8 byte limit and no control characters.
+        or not matches(r"[^\x00-\x1f\x7f-\x9f]+", incarnation)
+        or len(incarnation.encode("utf-8")) > 256
+    ):
         raise ValueError("invalid pointer")
-    if "canary_token" in claim:
+    if claim.get("canary_token") is not None:
         canary = claim["canary_token"]
-        incarnation = claim.get("incarnation_id")
-        if (
-            refs
-            or not matches(r"rwc_[0-9a-f]{32}", canary)
-            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
-        ):
+        if refs or not matches(r"rwc_[0-9a-f]{32}", canary):
             raise ValueError("invalid canary")
         return f"[rex-wave canary]\nseat: {seat}\nincarnation: {incarnation}\nchallenge: {canary}"
     if not refs or any(
@@ -87,19 +95,36 @@ def extract_codex_thread_id(endpoint: dict) -> str:
     return os.environ.get("CODEX_THREAD_ID", "").strip()
 
 
+def remaining(deadline: float) -> float:
+    budget = deadline - time.monotonic()
+    if budget <= 0:
+        raise TimeoutError("codex app-server deadline expired")
+    return max(0.05, budget)
+
+
 class WsConnection:
     """Minimal stdlib RFC 6455 WebSocket client over AF_UNIX or TCP sockets."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
         self.sock = sock
+        self.deadline = deadline
         self.buf = bytearray()
+        self.upgraded = False
+
+    def _send(self, data: bytes) -> None:
+        self.sock.settimeout(remaining(self.deadline))
+        self.sock.sendall(data)
+
+    def _recv(self, n: int) -> bytes:
+        self.sock.settimeout(remaining(self.deadline))
+        chunk = self.sock.recv(n)
+        if not chunk:
+            raise EOFError("codex app-server closed WebSocket connection")
+        return chunk
 
     def _read_exact(self, n: int) -> bytes:
         while len(self.buf) < n:
-            chunk = self.sock.recv(max(4096, n - len(self.buf)))
-            if not chunk:
-                raise EOFError("codex app-server closed WebSocket connection")
-            self.buf.extend(chunk)
+            self.buf.extend(self._recv(max(4096, n - len(self.buf))))
         out = bytes(self.buf[:n])
         del self.buf[:n]
         return out
@@ -120,15 +145,12 @@ class WsConnection:
         if bearer_token:
             lines.append(f"Authorization: Bearer {bearer_token}")
         req_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-        self.sock.sendall(req_bytes)
+        self._send(req_bytes)
 
         while b"\r\n\r\n" not in self.buf:
             if len(self.buf) > 65536:
                 raise ValueError("oversized HTTP response header during WebSocket upgrade")
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise EOFError("codex app-server closed connection before HTTP upgrade reply")
-            self.buf.extend(chunk)
+            self.buf.extend(self._recv(4096))
 
         idx = self.buf.index(b"\r\n\r\n")
         raw_hdr = bytes(self.buf[:idx]).decode("latin-1", errors="replace")
@@ -148,6 +170,7 @@ class WsConnection:
             return status_code, status_line
         if headers.get("sec-websocket-accept") != expected_accept:
             raise ValueError("invalid Sec-WebSocket-Accept from codex app-server")
+        self.upgraded = True
         return 101, status_line
 
     def send_frame(self, opcode: int, payload: bytes) -> None:
@@ -161,14 +184,15 @@ class WsConnection:
         else:
             hdr = bytes([b0, 0x80 | 127]) + struct.pack("!Q", n)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(hdr + mask + masked)
+        self._send(hdr + mask + masked)
 
     def send_text(self, text: str) -> None:
         self.send_frame(0x1, text.encode("utf-8"))
 
     def recv_text(self) -> str:
-        fragments: list[bytes] = []
+        fragments = bytearray()
         while True:
+            remaining(self.deadline)
             b0, b1 = self._read_exact(2)
             fin = bool(b0 & 0x80)
             opcode = b0 & 0x0F
@@ -178,8 +202,10 @@ class WsConnection:
                 (length,) = struct.unpack("!H", self._read_exact(2))
             elif length == 127:
                 (length,) = struct.unpack("!Q", self._read_exact(8))
-            if length > MAX_WS_PAYLOAD_BYTES:
-                raise ValueError(f"WebSocket frame {length} exceeds cap")
+            if length > MAX_WS_PAYLOAD_BYTES or (
+                opcode in (0x1, 0x2, 0x0) and len(fragments) + length > MAX_WS_PAYLOAD_BYTES
+            ):
+                raise ValueError("WebSocket payload exceeds cap")
             mask_key = self._read_exact(4) if masked else b""
             payload = self._read_exact(length)
             if masked:
@@ -193,16 +219,17 @@ class WsConnection:
             if opcode == 0x8:
                 raise EOFError("codex app-server sent WebSocket Close frame")
             if opcode in (0x1, 0x2, 0x0):
-                fragments.append(payload)
+                fragments.extend(payload)
                 if fin:
-                    return b"".join(fragments).decode("utf-8")
+                    return fragments.decode("utf-8")
                 continue
             raise ValueError(f"unsupported WebSocket opcode {opcode}")
 
     def close(self) -> None:
         try:
-            self.send_frame(0x8, b"")
-        except Exception:
+            if self.upgraded:
+                self.send_frame(0x8, b"")
+        except OSError:
             pass
         self.sock.close()
 
@@ -216,33 +243,43 @@ def read_rpc_response(ws: WsConnection, target_id: int) -> dict:
                 continue
             msg = json.loads(stripped)
             if isinstance(msg, dict) and msg.get("id") == target_id and "method" not in msg:
-                if "result" not in msg and "error" not in msg:
-                    raise ValueError("missing JSON-RPC result or error")
+                if ("result" in msg) == ("error" in msg):
+                    raise ValueError("expected one JSON-RPC result or error")
                 return msg
 
 
-def rpc(ws: WsConnection, request_id: int, method: str, params: dict) -> dict:
+def send_rpc(ws: WsConnection, request_id: int, method: str, params: dict) -> None:
     req = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
     ws.send_text(json.dumps(req, separators=(",", ":")))
+
+
+def rpc(ws: WsConnection, request_id: int, method: str, params: dict) -> dict:
+    send_rpc(ws, request_id, method, params)
     return read_rpc_response(ws, request_id)
 
 
 def rpc_error_message(reply: dict) -> str:
     err = reply["error"]
-    return str(err.get("message") or err) if isinstance(err, dict) else str(err)
+    message = err.get("message") if isinstance(err, dict) else err
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("invalid JSON-RPC error")
+    return message
 
 
-def thread_gone(message: str) -> bool:
-    lower = message.lower().replace("_", " ")
-    return "thread" in lower and any(
-        phrase in lower for phrase in (
-            "not found", "threadnotfound", "no such", "unknown thread", "no rollout found",
-            "archived", "deleted", "does not exist", "invalid thread id",
-        )
-    )
+def thread_gone(message: str, thread_id: str) -> bool:
+    # An unrelated "not found" in a thread diagnostic must not expire the route.
+    target = re.escape(thread_id.replace("_", " "))
+    return re.search(
+        r"\b(?:threadnotfound|invalid thread id"
+        rf"|(?:unknown|no such|archived|deleted) thread(?: id)?(?=$|[.:,;]|\s+['\"]?{target}\b)"
+        rf"|thread(?: with id| id)?(?: ['\"]?{target}['\"]?)?(?: is| was| has been)?"
+        r" (?:not found|unknown|archived|deleted|does not exist))\b",
+        message.strip().replace("_", " "),
+        re.IGNORECASE,
+    ) is not None
 
 
-def connect_endpoint(target: str, timeout: float) -> tuple[socket.socket, str, str]:
+def connect_endpoint(target: str, deadline: float) -> tuple[socket.socket, str, str]:
     if target.startswith("ws://"):
         parsed = urllib.parse.urlparse(target)
         host = parsed.hostname or "127.0.0.1"
@@ -250,36 +287,50 @@ def connect_endpoint(target: str, timeout: float) -> tuple[socket.socket, str, s
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
+        # create_connection's timeout excludes DNS and restarts for each address.
+        # Bound the entire dial. Only the caller can write to the socket.
+        result = queue.SimpleQueue()
+
+        def dial() -> None:
+            try:
+                result.put(socket.create_connection((host, port), timeout=remaining(deadline)))
+            except (OSError, ValueError) as err:
+                result.put(err)
+
+        threading.Thread(target=dial, daemon=True).start()
+        try:
+            sock = result.get(timeout=remaining(deadline))
+        except queue.Empty:
+            raise TimeoutError("codex app-server connect deadline expired") from None
+        if isinstance(sock, Exception):
+            raise sock
         return sock, f"{host}:{port}", path
 
     clean_path = target[len("unix://") :] if target.startswith("unix://") else target
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    sock.settimeout(remaining(deadline))
     sock.connect(clean_path)
     return sock, "localhost", "/"
 
 
-def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float) -> int:
+def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float = 6.0) -> int:
+    deadline = time.monotonic() + timeout
     bearer = os.environ.get("CODEX_WS_TOKEN", "").strip()
     ws: WsConnection | None = None
     dispatched_turn = False
     try:
-        raw_sock, host_hdr, path = connect_endpoint(target, timeout)
-        ws = WsConnection(raw_sock)
+        raw_sock, host_hdr, path = connect_endpoint(target, deadline)
+        ws = WsConnection(raw_sock, deadline)
         status_code, status_line = ws.handshake(host_hdr, path, bearer)
         if status_code != 101:
-            if status_code in (429, 503):
-                return emit("deferred", f"ws-http-{status_code}", status_line[:240])
-            return emit("unknown", f"ws-http-{status_code or 'bad'}", status_line[:240])
+            return emit("deferred", f"ws-http-{status_code or 'bad'}", status_line[:240])
 
         init_resp = rpc(ws, 1, "initialize", {
             "clientInfo": {"name": "rex-wave-courier", "version": "0.1.0"},
             "capabilities": {},
         })
         if "error" in init_resp:
-            return emit("unknown", "rpc-init-failed", rpc_error_message(init_resp)[:240])
+            return emit("deferred", "rpc-init-failed", rpc_error_message(init_resp)[:240])
 
         notif = {"jsonrpc": "2.0", "method": "initialized", "params": {}}
         ws.send_text(json.dumps(notif, separators=(",", ":")))
@@ -287,17 +338,19 @@ def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float) ->
         read = rpc(ws, 2, "thread/read", {"threadId": thread_id, "includeTurns": False})
         if "error" in read:
             message = rpc_error_message(read)
-            if thread_gone(message):
+            if thread_gone(message, thread_id):
                 return emit("refused", "address-gone", message[:240])
             return emit("deferred", "thread-unavailable", message[:240])
         result = read["result"]
         thread = result.get("thread") if isinstance(result, dict) else None
         if not isinstance(thread, dict) or thread.get("id") != thread_id:
-            return emit("refused", "address-gone", "thread/read returned no matching thread")
+            return emit("deferred", "malformed-thread-read", "thread/read returned no matching thread")
 
         status = thread.get("status")
         kind = status.get("type") if isinstance(status, dict) else status
         flags = (status if isinstance(status, dict) else thread).get("activeFlags", [])
+        if not isinstance(kind, str) or not kind.strip() or not isinstance(flags, list):
+            return emit("deferred", "malformed-thread-read", "invalid thread status")
         params = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
         if kind == "idle":
             method, request_id = "turn/start", 3
@@ -320,19 +373,20 @@ def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float) ->
         else:
             return emit("deferred", "thread-unavailable")
 
-        # A failed sendall can leave the caller uncertain how much reached the server.
+        # The server needs the complete masked frame to accept a turn.
+        send_rpc(ws, request_id, method, params)
         dispatched_turn = True
-        reply = rpc(ws, request_id, method, params)
+        reply = read_rpc_response(ws, request_id)
         if "error" not in reply:
             return emit("rung")
         message = rpc_error_message(reply)
         if method == "turn/steer":
             return emit("deferred", "steer-rejected", message[:240])
-        if thread_gone(message):
+        if thread_gone(message, thread_id):
             return emit("refused", "address-gone", message[:240])
         if any(word in message.lower() for word in ("busy", "active turn", "in progress")):
-            return emit("deferred", "turn-transition", message[:240])
-        return emit("unknown", "rpc-error", message[:240])
+            return emit("deferred", "turn-active", message[:240])
+        return emit("deferred", "start-rejected", message[:240])
     except (TimeoutError, socket.timeout):
         if dispatched_turn:
             return emit("unknown", "timeout", "codex app-server timed out after dispatch")
@@ -346,9 +400,9 @@ def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float) ->
             return emit("unknown", "socket-io-after-dispatch", str(err))
         if err.errno in (errno.ENOENT, errno.ECONNREFUSED, errno.EAGAIN, errno.EWOULDBLOCK):
             return emit("deferred", "server-unreachable", str(err))
-        return emit("unknown", "socket-error", str(err))
-    except ValueError as err:
-        return emit("unknown", "invalid-rpc-frame", str(err))
+        return emit("deferred", "socket-error", str(err))
+    except (ValueError, RecursionError) as err:
+        return emit("unknown" if dispatched_turn else "deferred", "invalid-rpc-frame", str(err))
     finally:
         if ws is not None:
             ws.close()
@@ -358,12 +412,12 @@ def main() -> int:
     try:
         claim = json.load(sys.stdin)
     except Exception as err:
-        return emit("unknown", "invalid-claim", str(err))
+        return emit("deferred", "invalid-claim", str(err))
 
     if not isinstance(claim, dict):
         return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
-        return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
+        return emit("deferred", "unsupported-schema", f"schema={claim.get('schema')}")
 
     try:
         message = format_nudge(claim)
@@ -372,10 +426,10 @@ def main() -> int:
 
     endpoint = claim.get("endpoint")
     if not isinstance(endpoint, dict):
-        return emit("unknown", "wrong-transport")
+        return emit("deferred", "wrong-transport")
     if endpoint.get("transport") != "uds_session":
         return emit(
-            "unknown",
+            "deferred",
             "wrong-transport",
             f"expected uds_session, got {endpoint.get('transport')}",
         )
@@ -386,7 +440,7 @@ def main() -> int:
     thread_id = extract_codex_thread_id(endpoint)
     if not thread_id:
         return emit(
-            "unknown",
+            "deferred",
             "missing-codex-thread-id",
             "set client='codex:<thread_id>' or CODEX_THREAD_ID",
         )
@@ -397,13 +451,19 @@ def main() -> int:
     )
     if not target:
         return emit(
-            "unknown",
+            "deferred",
             "missing-app-server-socket",
             "set CODEX_APP_SERVER_SOCKET (unix://...) or CODEX_APP_SERVER_URL (ws://...)",
         )
 
-    timeout = float(os.environ.get("CODEX_APP_SERVER_TIMEOUT_SECS", "6"))
-    return send_jsonrpc_ws(target, thread_id, message, timeout)
+    try:
+        timeout = float(os.environ.get("CODEX_APP_SERVER_TIMEOUT_SECS", "6"))
+    except ValueError:
+        return emit("deferred", "invalid-timeout")
+    if not math.isfinite(timeout) or timeout <= 0:
+        return emit("deferred", "invalid-timeout")
+    # Leave headroom for startup and stdout drain under the hub's 10 s limit.
+    return send_jsonrpc_ws(target, thread_id, message, min(timeout, 8.0))
 
 
 if __name__ == "__main__":

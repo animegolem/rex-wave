@@ -4958,8 +4958,8 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
         "inc-bob-10 (epoch 10) must not be dominated by inc-bob-9's same-ms tombstone (`Opus N1`)"
     );
 
-    // 2 (`Astra B5` + `S11`): HTTP 504 -> `unknown` (never `deferred`), generic BB 404 -> `unknown`,
-    //    and thread-specific BB 404 -> `refused`!
+    // BB retries explicit server errors. T3 gateway timeouts and generic BB 404s
+    // remain ambiguous. Only a thread-specific BB 404 expires the binding.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let examples_dir = manifest_dir.join("../../examples/couriers.d");
 
@@ -5003,24 +5003,41 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
         canary_token: Some(TEST_CANARY.into()),
     };
 
-    for (script_name, env_key, claim_ref, url) in [
+    for (script_name, env_key, claim_ref, url, expected) in [
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("500 Internal Server Error", "{}").await,
+            CourierOutcome::Deferred,
+        ),
+        (
+            "bb-thread",
+            "BB_URL",
+            &bb_claim,
+            serve_single_http_status("502 Bad Gateway", "{}").await,
+            CourierOutcome::Deferred,
+        ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("504 Gateway Timeout", r#"{"error":"gateway timeout"}"#).await,
+            CourierOutcome::Deferred,
         ),
         (
             "t3-thread",
             "T3_URL",
             &t3_claim,
             serve_single_http_status("504 Gateway Timeout", r#"{"error":"gateway timeout"}"#).await,
+            CourierOutcome::Unknown,
         ),
         (
             "bb-thread",
             "BB_URL",
             &bb_claim,
             serve_single_http_status("404 Not Found", r#"{"error":"Not Found"}"#).await,
+            CourierOutcome::Unknown,
         ),
     ] {
         let mut cmd = tokio::process::Command::new(examples_dir.join(script_name));
@@ -5039,8 +5056,8 @@ async fn round3_route_withdrawal_preserves_newer_machine_epoch_ordering_http504_
         let out = ch.wait_with_output().await.unwrap();
         assert_eq!(
             rex_wave_mailbridge::parse_courier_stdout(&out.stdout).outcome,
-            CourierOutcome::Unknown,
-            "{script_name} must classify ambiguous 504 / generic 404 as unknown"
+            expected,
+            "{script_name} response: {out:?}"
         );
     }
 

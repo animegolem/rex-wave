@@ -47,16 +47,20 @@ def matches(pattern: str, value: object) -> bool:
 def format_nudge(claim: dict) -> tuple[str, str]:
     seat = claim.get("seat")
     refs = claim.get("referents")
-    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+    incarnation = claim.get("incarnation_id")
+    if (
+        not isinstance(seat, str)
+        or len(seat) > 32
+        or not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]|(?<=[0-9])\.(?=[0-9]))*", seat)
+        or not isinstance(refs, list)
+        # IncarnationId is opaque, with a UTF-8 byte limit and no control characters.
+        or not matches(r"[^\x00-\x1f\x7f-\x9f]+", incarnation)
+        or len(incarnation.encode("utf-8")) > 256
+    ):
         raise ValueError("invalid pointer")
-    if "canary_token" in claim:
+    if claim.get("canary_token") is not None:
         canary = claim["canary_token"]
-        incarnation = claim.get("incarnation_id")
-        if (
-            refs
-            or not matches(r"rwc_[0-9a-f]{32}", canary)
-            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
-        ):
+        if refs or not matches(r"rwc_[0-9a-f]{32}", canary):
             raise ValueError("invalid canary")
         return f"rex-wave canary (@{seat})", f"incarnation {incarnation}"
     if not refs or any(
@@ -72,12 +76,12 @@ def main() -> int:
     try:
         claim = json.load(sys.stdin)
     except Exception as err:
-        return emit("unknown", "invalid-claim", str(err))
+        return emit("deferred", "invalid-claim", str(err))
 
     if not isinstance(claim, dict):
         return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
-        return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
+        return emit("deferred", "unsupported-schema", f"schema={claim.get('schema')}")
 
     try:
         title, body = format_nudge(claim)
@@ -86,10 +90,10 @@ def main() -> int:
 
     endpoint = claim.get("endpoint")
     if not isinstance(endpoint, dict):
-        return emit("unknown", "wrong-transport")
+        return emit("deferred", "wrong-transport")
     if endpoint.get("transport") != "operator_toast":
         return emit(
-            "unknown",
+            "deferred",
             "wrong-transport",
             f"expected operator_toast, got {endpoint.get('transport')}",
         )
@@ -98,11 +102,11 @@ def main() -> int:
         return emit("rung", detail="dry-run")
 
     if platform.system() != "Darwin":
-        return emit("unknown", "unsupported-platform", f"requires macOS (got {platform.system()})")
+        return emit("deferred", "unsupported-platform", f"requires macOS (got {platform.system()})")
 
     osascript = shutil.which("osascript")
     if not osascript:
-        return emit("unknown", "osascript-missing", "osascript binary not found")
+        return emit("deferred", "osascript-missing", "osascript binary not found")
 
     try:
         proc = subprocess.run(
@@ -115,7 +119,7 @@ def main() -> int:
     except subprocess.TimeoutExpired:
         return emit("unknown", "timeout", "osascript timed out")
     except OSError as err:
-        return emit("unknown", "spawn-failed", str(err))
+        return emit("deferred", "spawn-failed", str(err))
 
     if proc.returncode == 0:
         return emit("rung")
