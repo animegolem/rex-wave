@@ -9,7 +9,10 @@ use rex_wave_api::{
         CardUpsert, LaneName, Priority, Title,
     },
     config::{ConfigGet, ConfigSet, ConfigShow},
-    mail::{LetterPriority, MailAck, MailCheck, MailPromote, MailReconcile, MailSearch, MailSend},
+    mail::{
+        LetterPriority, MailAck, MailCheck, MailPromote, MailRead, MailReconcile, MailSearch,
+        MailSend,
+    },
     notify::InboxList,
     presence::{
         LivenessMode, PresenceBind, PresenceClaim, PresenceConfirmCanary, PresenceHeartbeat,
@@ -1456,8 +1459,8 @@ fn mail_to_command(cmd: &MailCmd) -> Result<WireCommand, ApiError> {
             wait_export,
             idem,
         } => {
-            if to.is_empty() {
-                return Err(invalid("to", "specify at least one --to <seat>"));
+            if to.is_empty() && cc.is_empty() {
+                return Err(invalid("to", "specify at least one --to or --cc <seat>"));
             }
             let parsed_to: Vec<SeatName> = to
                 .iter()
@@ -1487,6 +1490,10 @@ fn mail_to_command(cmd: &MailCmd) -> Result<WireCommand, ApiError> {
             seat: seat.as_deref().map(parse_seat_handle).transpose()?,
             include_all: *all,
             limit: *limit,
+        })),
+        MailCmd::Read { sha256, offset } => Ok(WireCommand::MailRead(MailRead {
+            sha256: Sha256Hex::parse(sha256.trim().to_ascii_lowercase())?,
+            offset: *offset,
         })),
         MailCmd::Ack {
             target,

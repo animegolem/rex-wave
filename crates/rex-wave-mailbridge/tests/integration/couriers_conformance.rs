@@ -1195,6 +1195,69 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 #[tokio::test]
+async fn unseated_recipient_escalates_once_to_sender_and_hub_owner() {
+    let h = E2eHarness::new("machine-a", Duration::from_secs(2)).await;
+    let mail = h._tmp.path().join("sandbox/mail");
+    std::fs::create_dir_all(&mail).unwrap();
+    std::fs::write(
+        mail.join("bad-address.md"),
+        b"---\nfrom: alice\nto: notes.md\ncc: notes.md\n---\nprivate letter body\n",
+    )
+    .unwrap();
+    assert_eq!(h.mail_bridge.reconcile().await.unwrap().files_ingested, 1);
+    wait_for(Duration::from_secs(5), || async {
+        let state = h.mail_bridge.mail_state_snapshot().await;
+        state.delivery_failures.len() == 1 && state.unreconciled_failures.is_empty()
+    })
+    .await;
+    h.mail_bridge.reconcile().await.unwrap();
+    h.sweep_now().await;
+    let state = h.mail_bridge.mail_state_snapshot().await;
+    assert_eq!(state.delivery_failures.len(), 1);
+    assert_eq!(
+        state.messages.len(),
+        3,
+        "one original and two escalation letters"
+    );
+    for name in ["alice", "postmaster"] {
+        let client = h.seat_client(name);
+        let inbox = client
+            .call(InboxList {
+                include_done: true,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        let alerts: Vec<_> = inbox
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    &i.draft.kind,
+                    NotifyKind::MailDeliveryFailed {
+                        failure_kind: DeliveryFailureKind::UnseatedRecipient,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].draft.preview.contains("notes.md"));
+        assert!(!alerts[0].draft.preview.contains("private letter body"));
+        let view = client.call(MailCheck::default()).await.unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert!(view.messages[0].subject.contains("unseated recipient"));
+        assert_eq!(
+            view.delivery_notices
+                .iter()
+                .filter(|n| n.status == "unseated_recipient")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn e2e_canary_lifecycle_gates_mail_until_confirmed_then_rings_once_body_blind() {
     let h = E2eHarness::new("node-a", Duration::from_secs(5)).await;
     let log_file = h._tmp.path().join("t3-thread.jsonl");

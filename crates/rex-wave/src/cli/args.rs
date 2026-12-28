@@ -521,7 +521,7 @@ pub enum MailCmd {
     /// Send an immutable content-addressed (`sha256`) letter, dissolved into DMs/threads and mirrored to Markdown.
     Send {
         /// Recipient seat(s) (repeat `--to` for multi-seat mail threads).
-        #[arg(long = "to", required = true)]
+        #[arg(long = "to", required_unless_present = "cc")]
         to: Vec<String>,
         /// Optional CC seat(s).
         #[arg(long = "cc")]
@@ -568,6 +568,14 @@ pub enum MailCmd {
         /// Maximum number of summaries to return.
         #[arg(long)]
         limit: Option<u32>,
+    },
+    /// Read one page of an addressed letter from the journal without acknowledging it.
+    Read {
+        /// Full 64-hex message digest.
+        sha256: String,
+        /// Byte offset in the returned Markdown or base64 text. Resume at next_offset.
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
     },
     /// Acknowledge a mail message by exact `sha256` hex or relative letter path (idempotent).
     Ack {

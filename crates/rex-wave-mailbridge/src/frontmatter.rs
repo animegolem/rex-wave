@@ -2,6 +2,10 @@
 //! shared across sandbox mail promotion, shadow scanning, and future dissolved
 //! `.md` export/import.
 
+use crate::acks::AliasMap;
+use rex_wave_api::SeatName;
+use rex_wave_api::presence::is_non_seat_target;
+
 /// One recipient token extracted from `to:`, `cc:`, or `from:`/`author:`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientCandidate {
@@ -327,10 +331,27 @@ fn strip_recipient_prefix(raw: &str) -> &str {
     s
 }
 
+fn slash_parts(head: &str) -> impl Iterator<Item = String> + '_ {
+    head.split('/').filter_map(|seg| {
+        let unquoted = unquote_yaml(seg);
+        let part = strip_recipient_prefix(unquoted.trim_matches(['"', '\'']).trim());
+        (!part.is_empty()).then(|| part.to_owned())
+    })
+}
+
 /// Parses a `to:` / `cc:` / `from:` scalar or inline `[a, b]` list into
 /// [`RecipientCandidate`]s, flagging `/`-split and parenthetical tokens as
 /// alias-only so embedded paths never materialize bogus seat names.
 pub fn parse_recipient_list(val: &str) -> Vec<RecipientCandidate> {
+    recipient_candidates(val, true)
+}
+
+/// Keep explicit slash-separated addresses intact until aliases are available.
+pub(crate) fn parse_addressee_list(val: &str) -> Vec<RecipientCandidate> {
+    recipient_candidates(val, false)
+}
+
+fn recipient_candidates(val: &str, split_slashes: bool) -> Vec<RecipientCandidate> {
     let trimmed = val.trim().trim_start_matches('[').trim_end_matches(']');
     let mut out = Vec::new();
     for raw_unit in trimmed.split([',', ';']) {
@@ -349,17 +370,12 @@ pub fn parse_recipient_list(val: &str) -> Vec<RecipientCandidate> {
         let head_unquoted = unquote_yaml(head_raw);
         let head_trimmed = head_unquoted.trim_matches(['"', '\'']).trim();
         let head = strip_recipient_prefix(head_trimmed);
-        if head.contains('/') {
-            for seg in head.split('/') {
-                let seg_unquoted = unquote_yaml(seg);
-                let seg_clean =
-                    strip_recipient_prefix(seg_unquoted.trim_matches(['"', '\'']).trim());
-                if !seg_clean.is_empty() {
-                    out.push(RecipientCandidate {
-                        raw: seg_clean.to_owned(),
-                        require_known_alias: true,
-                    });
-                }
+        if split_slashes && head.contains('/') {
+            for raw in slash_parts(head) {
+                out.push(RecipientCandidate {
+                    raw,
+                    require_known_alias: true,
+                });
             }
         } else if !head.is_empty() {
             out.push(RecipientCandidate {
@@ -381,6 +397,51 @@ pub fn parse_recipient_list(val: &str) -> Vec<RecipientCandidate> {
         }
     }
     out
+}
+
+/// Preserve every unresolved explicit header token for diagnostics. Parenthetical
+/// glosses and slash components can identify known aliases but never create seats
+/// from descriptive text or arbitrary path segments.
+pub(crate) fn resolve_addressees<'a>(
+    candidates: impl IntoIterator<Item = &'a RecipientCandidate>,
+    aliases: &AliasMap,
+    unseated: &mut Vec<String>,
+) -> Vec<SeatName> {
+    let mut seats = Vec::new();
+    for cand in candidates {
+        let raw = cand.raw.as_str();
+        if cand.require_known_alias
+            && (!aliases.contains_known(raw)
+                || aliases.is_operator_surface(raw)
+                || is_non_seat_target(raw))
+        {
+            continue;
+        }
+        if let Some(seat) = aliases.canonical_seat_name(raw) {
+            seats.push(seat);
+        } else if raw.contains('/') {
+            let mut parts = slash_parts(raw).peekable();
+            let mut unresolved = parts.peek().is_none();
+            for part in parts {
+                if aliases.is_operator_surface(&part) || is_non_seat_target(&part) {
+                    continue;
+                }
+                if aliases.contains_known(&part)
+                    && let Some(seat) = aliases.canonical_seat_name(&part)
+                {
+                    seats.push(seat);
+                } else {
+                    unresolved = true;
+                }
+            }
+            if unresolved {
+                unseated.push(cand.raw.clone());
+            }
+        } else if !aliases.is_operator_surface(raw) {
+            unseated.push(cand.raw.clone());
+        }
+    }
+    seats
 }
 
 pub fn is_receipt_only_status(val: &str) -> bool {
@@ -468,9 +529,9 @@ impl ParsedLetterHeaders {
                     if !first.is_empty() {
                         fm.to_first = Some(unquote_yaml(first));
                     }
-                    fm.to.extend(parse_recipient_list(&val));
+                    fm.to.extend(parse_addressee_list(&val));
                 }
-                "cc" => fm.cc.extend(parse_recipient_list(&val)),
+                "cc" => fm.cc.extend(parse_addressee_list(&val)),
                 "subject" => fm.subject = Some(val),
                 "topic" => fm.topic = Some(val),
                 "round" => fm.round = val.parse::<u32>().ok(),

@@ -9,8 +9,19 @@ fn is_mention_prev_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')
 }
 
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+fn mention_token_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        let numeric_dot = b == b'.'
+            && end > start
+            && bytes[end - 1].is_ascii_digit()
+            && bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || numeric_dot) {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 fn backtick_run(bytes: &[u8], at: usize) -> usize {
@@ -57,18 +68,12 @@ pub fn resolve_mentions(body: &Body, members: &BTreeMap<Handle, Principal>) -> M
                 .is_none_or(|ch| !is_mention_prev_char(ch))
         {
             let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && is_token_byte(bytes[end]) {
-                end += 1;
-            }
+            let end = mention_token_end(bytes, start);
             if end > start {
                 let seg1 = &text[start..end];
                 if end < bytes.len() && bytes[end] == b'/' {
                     let role_start = end + 1;
-                    let mut role_end = role_start;
-                    while role_end < bytes.len() && is_token_byte(bytes[role_end]) {
-                        role_end += 1;
-                    }
+                    let role_end = mention_token_end(bytes, role_start);
                     if role_end > role_start {
                         let seg2 = &text[role_start..role_end];
                         if let Some(worker) = members.values().find(|p| {

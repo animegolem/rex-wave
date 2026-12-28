@@ -4700,6 +4700,32 @@
     "name": "mail_check"
   },
   {
+    "description": "Read up to 4096 bytes of addressed mail by full sha256 without acknowledging it. Resume at next_offset.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Read an immutable letter as its addressed seat without acknowledging it.",
+      "properties": {
+        "offset": {
+          "default": 0,
+          "description": "Byte offset in the returned representation. Resume at the previous page's next_offset.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sha256"
+      ],
+      "title": "MailRead",
+      "type": "object"
+    },
+    "name": "mail_read"
+  },
+  {
     "description": "Full-text (SQLite FTS5) search across content-addressed mail messages.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

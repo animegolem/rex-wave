@@ -164,9 +164,9 @@ pub fn rebuild_mail_from_mirror(
         BTreeMap::new();
     let mut ack_path_by_sha: BTreeMap<Sha256Hex, String> = BTreeMap::new();
     for rec in &acks_report.records {
-        let Some((seat, sha, rel, ack_at, note)) = resolve_ack_record(
+        let Ok((seat, sha, rel, ack_at, note)) = resolve_ack_record(
             rec,
-            &sha16_map,
+            |s| sha16_map.get(s).and_then(Clone::clone),
             |sha| {
                 index_by_sha
                     .get(sha)
@@ -536,37 +536,6 @@ pub fn rebuild_mail_from_mirror(
     })
 }
 
-/// Full parity verification report returned by [`migrate_verify_interchange`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailMigrateVerifyReport {
-    pub interchange_dir: PathBuf,
-    pub work_dir: PathBuf,
-    pub source_files_scanned: usize,
-    pub unique_sha256_count: usize,
-    pub duplicate_content_copies: usize,
-    pub source_ack_lines_parsed: usize,
-    pub source_ack_lines_skipped: usize,
-    pub imported_messages: usize,
-    pub imported_acks: usize,
-    pub imported_mutated_after_ack: usize,
-    pub imported_dm_rooms: usize,
-    pub imported_thread_channels: usize,
-    pub rebuilt_messages: usize,
-    pub rebuilt_acks: usize,
-    pub rebuilt_mutated_after_ack: usize,
-    pub rebuilt_dm_rooms: usize,
-    pub rebuilt_thread_channels: usize,
-    pub blob_parity_count: usize,
-    pub working_tree_parity_count: usize,
-    pub expected_working_tree_count: usize,
-    pub fts_sample_query_hits: usize,
-    pub db_parity: bool,
-    pub ack_parity: bool,
-    pub flagged_parity: bool,
-    pub dm_room_parity: bool,
-    pub parity_ok: bool,
-}
-
 fn create_exclusive_verify_subdir(base: &Path) -> Result<PathBuf, SandboxError> {
     use std::os::unix::fs::DirBuilderExt as _;
     for attempt in 0u64..128 {
@@ -600,6 +569,7 @@ struct CanonicalMailProjection {
     from: String,
     to: Vec<SeatName>,
     cc: Vec<SeatName>,
+    unseated_recipients: Vec<String>,
     subject: String,
     body: String,
     path: PathBuf,
@@ -627,6 +597,7 @@ fn canonical_mail_projections(state: &MailState) -> BTreeMap<Sha256Hex, Canonica
                     from: m.from.clone(),
                     to: m.to.clone(),
                     cc: m.cc.clone(),
+                    unseated_recipients: m.unseated_recipients.clone(),
                     subject: m.subject.clone(),
                     body: m.body.clone(),
                     path: m.path.clone(),
@@ -705,6 +676,14 @@ fn snapshot_all_rooms(journal: &Journal) -> Result<RoomPostSnapshot, SandboxErro
     Ok(out)
 }
 
+fn unique_source_digest(index: &BTreeMap<&str, &Sha256Hex>, prefix: &str) -> Option<Sha256Hex> {
+    let mut matches = index
+        .range(prefix..)
+        .take_while(|(key, _)| key.starts_with(prefix));
+    let (_, sha) = matches.next()?;
+    matches.next().is_none().then(|| (*sha).clone())
+}
+
 /// Runs the strictly read-only migration + delete-journal + lossless-rebuild
 /// verification gate over `interchange_dir`, writing ONLY inside an exclusive
 /// scratch subdirectory beneath `work_dir` (verified outside `protected-roots`
@@ -769,7 +748,11 @@ pub fn migrate_verify_interchange(
         seen_at: UnixMs,
     }
     let mut by_sha: BTreeMap<Sha256Hex, SourceEntry> = BTreeMap::new();
+    let mut unseated_recipients = BTreeMap::new();
     for (letter, raw_bytes) in scanned_raw {
+        for token in letter.unseated_recipients {
+            *unseated_recipients.entry(token).or_insert(0usize) += 1;
+        }
         let box_seat = letter.rel_path.split_once('/').and_then(|(first, _)| {
             if first == "mail" || first == "to-desktop" {
                 None
@@ -818,23 +801,62 @@ pub fn migrate_verify_interchange(
     let unique_sha256_count = by_sha.len();
     let duplicate_content_copies = source_files_scanned.saturating_sub(unique_sha256_count);
 
-    let sha16_map = build_sha16_index(by_sha.keys());
-
+    let unseated_recipient_tokens = unseated_recipients.values().sum();
+    let digest_index: BTreeMap<_, _> = by_sha.keys().map(|sha| (sha.as_str(), sha)).collect();
+    let mut ack_reason_counts: BTreeMap<String, usize> = [
+        "imported",
+        "duplicate",
+        "unseated_acker",
+        "operator_surface",
+        "legacy_inline_sha16",
+        "unresolved_short_sha",
+        "missing_or_invalid_digest",
+        "missing_acker",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), 0))
+    .collect();
+    ack_reason_counts.insert("malformed_json".into(), acks_report.skipped_lines.len());
+    if acks_report.blank_lines != 0 {
+        ack_reason_counts.insert("blank_line".into(), acks_report.blank_lines);
+    }
+    if acks_report.non_ack_rows != 0 {
+        ack_reason_counts.insert("non_ack_row".into(), acks_report.non_ack_rows);
+    }
     let mut resolved_acks: BTreeMap<(SeatName, Sha256Hex), (String, UnixMs, Option<String>)> =
         BTreeMap::new();
     for rec in &acks_report.records {
-        let Some((seat, sha, rel, ack_at, note)) = resolve_ack_record(
+        let reason = match resolve_ack_record(
             rec,
-            &sha16_map,
+            |prefix| unique_source_digest(&digest_index, prefix),
             |sha| by_sha.get(sha).map(|c| c.rel_path.clone()),
             UnixMs(0),
-        ) else {
-            continue;
+        ) {
+            Ok((seat, sha, rel, ack_at, note)) => {
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    resolved_acks.entry((seat, sha))
+                {
+                    slot.insert((rel, ack_at, note));
+                    "imported"
+                } else {
+                    "duplicate"
+                }
+            }
+            Err("unseated_acker")
+                if rec
+                    .raw_seat
+                    .as_deref()
+                    .is_some_and(|s| aliases.is_operator_surface(s)) =>
+            {
+                "operator_surface"
+            }
+            Err(reason) => reason,
         };
-        resolved_acks
-            .entry((seat, sha))
-            .or_insert((rel, ack_at, note));
+        *ack_reason_counts.entry(reason.to_owned()).or_default() += 1;
     }
+    let unaccounted_ack_rows = acks_report
+        .expanded_rows
+        .abs_diff(ack_reason_counts.values().sum());
 
     let (canonical_ack_index, acked_shas) = build_canonical_ack_index(&resolved_acks);
 
@@ -1049,12 +1071,26 @@ pub fn migrate_verify_interchange(
         && proj1 == proj2
         && blob_parity_count == unique_sha256_count
         && working_tree_parity_count == expected_working_paths.len();
-    let ack_parity = acks1 == acks2;
+    let ack_parity = acks1 == acks2
+        && acks1.len() == ack_reason_counts["imported"]
+        && resolved_acks.iter().all(|(key, (path, at, note))| {
+            acks1
+                .get(key)
+                .is_some_and(|(stored_path, stored_note, stored_at)| {
+                    stored_path == Path::new(path) && stored_note == note && stored_at == at
+                })
+        });
     let flagged_parity = flagged1 == flagged2;
     let dm_room_parity = rooms1 == rooms2
         && imported_dm_rooms == rebuilt.dm_rooms_projected
         && imported_thread_channels == rebuilt.thread_channels_projected;
-    let parity_ok = db_parity && ack_parity && flagged_parity && dm_room_parity;
+    let parity_ok = db_parity
+        && ack_parity
+        && flagged_parity
+        && dm_room_parity
+        && unaccounted_ack_rows == 0
+        && ack_reason_counts["unseated_acker"] == 0
+        && unseated_recipient_tokens == 0;
 
     Ok(MailMigrateVerifyReport {
         interchange_dir: ro.root().to_path_buf(),
@@ -1062,8 +1098,17 @@ pub fn migrate_verify_interchange(
         source_files_scanned,
         unique_sha256_count,
         duplicate_content_copies,
-        source_ack_lines_parsed: acks_report.records.len(),
+        source_ack_lines_parsed: acks_report.total_lines
+            - acks_report.blank_lines
+            - acks_report.non_ack_rows
+            - acks_report.skipped_lines.len(),
         source_ack_lines_skipped: acks_report.skipped_lines.len(),
+        source_ack_lines_total: acks_report.total_lines,
+        source_ack_records: acks_report.records.len(),
+        ack_reason_counts,
+        unaccounted_ack_rows,
+        unseated_recipient_tokens,
+        unseated_recipients,
         imported_messages: db1.len(),
         imported_acks: acks1.len(),
         imported_mutated_after_ack: flagged1.len(),
@@ -1084,4 +1129,20 @@ pub fn migrate_verify_interchange(
         dm_room_parity,
         parity_ok,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_prefix_must_identify_exactly_one_distinct_blob() {
+        let a = Sha256Hex::parse("a".repeat(64)).unwrap();
+        let b = Sha256Hex::parse(format!("{}b", "a".repeat(63))).unwrap();
+        let index = BTreeMap::from([(a.as_str(), &a), (b.as_str(), &b)]);
+        assert_eq!(unique_source_digest(&index, &a.as_str()[..16]), None);
+        assert_eq!(unique_source_digest(&index, "ffff"), None);
+        let single = BTreeMap::from([(b.as_str(), &b)]);
+        assert_eq!(unique_source_digest(&single, &b.as_str()[..16]), Some(b));
+    }
 }

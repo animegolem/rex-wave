@@ -299,6 +299,23 @@ fn resolve_mentions_parses_handles_qualified_roles_all_and_ignores_emails() {
 }
 
 #[test]
+fn versioned_mentions_consume_the_whole_version_but_leave_sentence_punctuation() {
+    let members = ["agent-6.2-alpha", "agent-6", "agent-6_2-alpha", "1.2"]
+        .into_iter()
+        .map(|name| (Handle::parse(name).unwrap(), seat(name)))
+        .collect();
+    let resolve = |body: &str| resolve_mentions(&Body::parse(body).unwrap(), &members).principals;
+    assert_eq!(
+        resolve("Ping @agent-6.2-alpha. Also @agent-6.3-alpha"),
+        vec![seat("agent-6.2-alpha")]
+    );
+    assert!(resolve("@agent-6.3-alpha and @1.2.3").is_empty());
+    assert!(resolve("`@agent-6.2-alpha` user@1.2").is_empty());
+    assert_eq!(resolve("See @1.2."), vec![seat("1.2")]);
+    assert_eq!(resolve("@agent-6."), vec![seat("agent-6")]);
+}
+
+#[test]
 fn resolve_mentions_skips_inline_code_and_fenced_blocks() {
     let mut members = BTreeMap::new();
     let sam = seat("sam");

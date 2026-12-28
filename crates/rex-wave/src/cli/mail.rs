@@ -328,6 +328,13 @@ pub async fn execute_mail_shadow(
             let jsonl = report.to_jsonl_with_aliases(&aliases);
             write_file_atomic_outside(out, ro.root(), jsonl.as_bytes())?;
         }
+        if to_stdout && report.unseated_addressees != 0 {
+            eprintln!(
+                "mail shadow: unseated_addressees={} unseated_recipients={}",
+                report.unseated_addressees,
+                serde_json::json!(report.unseated_recipients)
+            );
+        }
         if !to_stdout {
             if as_json {
                 println!(
@@ -337,6 +344,8 @@ pub async fn execute_mail_shadow(
                         "out": out.to_string_lossy(),
                         "live_presence": live_presence,
                         "letters_scanned": report.letters_scanned,
+                        "unseated_addressees": report.unseated_addressees,
+                        "unseated_recipients": report.unseated_recipients,
                         "acks_records": report.acks_report.records.len(),
                         "acks_skipped_lines": report.acks_report.skipped_lines.len(),
                         "decisions": report.decisions.len(),
@@ -349,8 +358,10 @@ pub async fn execute_mail_shadow(
                     .map(|n| format!(" appended_decisions={n}"))
                     .unwrap_or_default();
                 println!(
-                    "mail shadow: scanned={} acks={} skipped_ack_lines={} decisions={}{} live_presence={} out={}",
+                    "mail shadow: scanned={} unseated_addressees={} unseated_recipients={} acks={} skipped_ack_lines={} decisions={}{} live_presence={} out={}",
                     report.letters_scanned,
+                    report.unseated_addressees,
+                    serde_json::json!(report.unseated_recipients),
                     report.acks_report.records.len(),
                     report.acks_report.skipped_lines.len(),
                     report.decisions.len(),
@@ -481,6 +492,20 @@ pub fn execute_mail_migrate_verify(
             report.expected_working_tree_count,
             report.fts_sample_query_hits,
             report.parity_ok,
+        );
+        println!(
+            "source_ack_lines_total={} source_ack_lines_parsed={} source_ack_lines_skipped={} source_ack_records={} ack_reason_counts={} unaccounted_ack_rows={}",
+            report.source_ack_lines_total,
+            report.source_ack_lines_parsed,
+            report.source_ack_lines_skipped,
+            report.source_ack_records,
+            serde_json::json!(report.ack_reason_counts),
+            report.unaccounted_ack_rows
+        );
+        println!(
+            "unseated_recipient_tokens={} unseated_recipients={}",
+            report.unseated_recipient_tokens,
+            serde_json::json!(report.unseated_recipients)
         );
     }
     if report.parity_ok {

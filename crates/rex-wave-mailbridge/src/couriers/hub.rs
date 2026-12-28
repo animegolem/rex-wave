@@ -736,7 +736,9 @@ impl CourierHubInner {
         }
         if matches!(
             failure.kind,
-            DeliveryFailureKind::Refused | DeliveryFailureKind::GiveUp
+            DeliveryFailureKind::Refused
+                | DeliveryFailureKind::GiveUp
+                | DeliveryFailureKind::UnseatedRecipient
         ) && let Some(ref sender) = failure.sender_seat
             && !self.cfg.is_operator_target(sender)
             && !recipients.contains(sender)
@@ -771,6 +773,13 @@ impl CourierHubInner {
             .unwrap_or_default();
 
         let (subject, title, body) = match failure.kind {
+            DeliveryFailureKind::UnseatedRecipient => (
+                "Mail delivery failed for an unseated recipient".to_owned(),
+                "Unseated mail recipient".to_owned(),
+                format!(
+                    "The letter was banked, but an address could not be seated.{detail_line}\nCheck the to and cc headers and resend to the corrected address."
+                ),
+            ),
             DeliveryFailureKind::Refused => (
                 format!(
                     "Delivery refused for @{} ({})",

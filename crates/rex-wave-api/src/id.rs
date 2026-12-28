@@ -40,6 +40,26 @@ fn slug(s: &str, max: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn seat_or_handle(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() || s.len() > 32 {
+        return Err("length out of range");
+    }
+    if s.starts_with('-') {
+        return Err("must not start with '-'");
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => {}
+            b'.' if i > 0
+                && bytes[i - 1].is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {}
+            _ => return Err("only [a-z0-9_-] and dots between ASCII digits allowed"),
+        }
+    }
+    Ok(())
+}
+
 fn opaque(s: &str) -> Result<(), &'static str> {
     if s.is_empty() || s.len() > 256 || s.chars().any(char::is_control) {
         return Err("must be 1..=256 printable chars");
@@ -134,7 +154,7 @@ macro_rules! branded_str {
 
 branded_str!(
     /// A named, long-lived seat (`sam`, `alice`, `owner`, ...).
-    SeatName, "seat", |s| slug(&s, 32));
+    SeatName, "seat", |s| seat_or_handle(&s));
 branded_str!(
     /// A worker's role inside one wave (`author-jwt`, `verifier`). Unique per wave.
     RoleName, "role", |s| slug(&s, 32));
@@ -537,11 +557,47 @@ branded_str!(
     /// Short `@handle` unique *within one room* (`verifier`, `sam`). Rooms
     /// resolve handles to principals at post time, so mention resolution never
     /// needs a cross-actor lookup.
-    Handle, "handle", |s| slug(&s, 32));
+    Handle, "handle", |s| seat_or_handle(&s));
 
 #[cfg(test)]
 mod compat_tests {
     use super::*;
+
+    #[test]
+    fn only_seats_and_handles_accept_numeric_version_dots() {
+        for s in [
+            "agent-6.2-alpha",
+            "model-6.1",
+            "bot-5.5",
+            "1.2",
+            "1.20.3",
+            &format!("{}1.2", "x".repeat(29)),
+        ] {
+            assert_eq!(SeatName::parse(s).unwrap().as_str(), s);
+            assert_eq!(Handle::parse(s).unwrap().as_str(), s);
+            assert!(RoleName::parse(s).is_err());
+            assert!(WaveSlug::parse(s).is_err());
+            assert!(ChannelName::parse(s).is_err());
+        }
+        for s in [
+            "",
+            ".1",
+            "1.",
+            "1..2",
+            "notes.md",
+            "a.b",
+            "v1.a",
+            "-1.2",
+            "1/2",
+            "A1.2",
+            "１.2",
+            "1.٢",
+            &format!("{}1.2", "x".repeat(30)),
+        ] {
+            assert!(SeatName::parse(s).is_err(), "{s:?}");
+            assert!(Handle::parse(s).is_err(), "{s:?}");
+        }
+    }
 
     #[test]
     fn bb_aliases_preserve_tuple_pattern_and_json_schema_names() {
