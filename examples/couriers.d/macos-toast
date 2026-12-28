@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference couriers.d/ adapter for macOS desktop notifications (`TransportEndpoint::OperatorToast`).
 
-Strictly body-blind: renders seat name, letter count, and first subject only.
+Renders only a validated seat, incarnation, count, or digest prefix.
 Passes all untrusted text through AppleScript `on run argv` arguments (never
 interpolated into shell or AppleScript source).
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -39,34 +40,59 @@ def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> 
     return 0
 
 
+def matches(pattern: str, value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def format_nudge(claim: dict) -> tuple[str, str]:
+    seat = claim.get("seat")
+    refs = claim.get("referents")
+    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+        raise ValueError("invalid pointer")
+    if "canary_token" in claim:
+        canary = claim["canary_token"]
+        incarnation = claim.get("incarnation_id")
+        if (
+            refs
+            or not matches(r"rwc_[0-9a-f]{32}", canary)
+            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
+        ):
+            raise ValueError("invalid canary")
+        return f"rex-wave canary (@{seat})", f"incarnation {incarnation}"
+    if not refs or any(
+        not isinstance(ref, dict) or not matches(r"[0-9a-f]{64}", ref.get("sha256"))
+        for ref in refs
+    ):
+        raise ValueError("invalid referents")
+    first = refs[0]["sha256"][:16]
+    return f"rex-wave mail (@{seat})", f"{len(refs)} unacked letter(s) waiting (first: {first})"
+
+
 def main() -> int:
     try:
         claim = json.load(sys.stdin)
     except Exception as err:
         return emit("unknown", "invalid-claim", str(err))
 
+    if not isinstance(claim, dict):
+        return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
         return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
 
-    endpoint = claim.get("endpoint") or {}
+    try:
+        title, body = format_nudge(claim)
+    except ValueError:
+        return emit("refused", "invalid-pointer")
+
+    endpoint = claim.get("endpoint")
+    if not isinstance(endpoint, dict):
+        return emit("unknown", "wrong-transport")
     if endpoint.get("transport") != "operator_toast":
         return emit(
             "unknown",
             "wrong-transport",
             f"expected operator_toast, got {endpoint.get('transport')}",
         )
-
-    seat = str(claim.get("seat") or "unknown")
-    incarnation = str(claim.get("incarnation_id") or "unknown")
-    canary = claim.get("canary_token")
-    if canary:
-        title = f"rex-wave canary (@{seat})"
-        body = f"rex-wave presence confirm-canary --seat {seat} --incarnation {incarnation} --canary {canary}"
-    else:
-        refs = claim.get("referents") or []
-        first_subject = str(refs[0].get("subject", "New mail")) if refs else "New mail"
-        title = f"rex-wave mail (@{seat})"
-        body = f"{len(refs)} letter(s): {first_subject}"[:180]
 
     if os.environ.get("REX_WAVE_COURIER_DRY_RUN") == "1":
         return emit("rung", detail="dry-run")

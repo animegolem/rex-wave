@@ -264,6 +264,7 @@ pub(super) async fn dispatch_json_route(
             json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
+                "git_sha": env!("REX_WAVE_GIT_SHA"),
                 "principal": principal,
             }),
         )),

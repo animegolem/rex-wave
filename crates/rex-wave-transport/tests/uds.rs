@@ -8,7 +8,7 @@ use rex_wave_api::*;
 use rex_wave_runtime::*;
 use rex_wave_store::Journal;
 use rex_wave_transport::{
-    Authenticator, ConnectionHooks, Credential, Endpoint, FnConnectionHooks,
+    Authenticator, ConnectionHooks, Credential, Endpoint, FnConnectionHooks, PeerUidPolicy,
     PrincipalAuthenticator, PrincipalTokenTable, RemoteClient, StateDirAuthenticator, bind_unix,
     serve_listener, serve_listener_with_hooks, write_worker_token_file,
 };
@@ -216,6 +216,7 @@ async fn uds_hello_multiplexed_calls_watches_and_cancellations_round_trip() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens,
     });
 
@@ -465,6 +466,7 @@ async fn abrupt_socket_hangup_wakes_pending_call_with_transport_error() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens: PrincipalTokenTable::new(),
     });
 
@@ -650,6 +652,7 @@ fn serve_on(sock: &std::path::Path, router: Arc<Router>) -> tokio::task::JoinHan
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens: PrincipalTokenTable::new(),
     });
     tokio::spawn(async move {
@@ -1065,6 +1068,71 @@ async fn daemon_restart_reconnects_and_resumes_watches_from_their_cursor() {
     second.abort();
 }
 
+#[test]
+fn peer_uid_requires_a_known_matching_uid_and_an_allowed_client() {
+    let mut auth = PrincipalAuthenticator {
+        operator: SeatName::parse("owner").unwrap(),
+        daemon_uid: Some(10),
+        peer_uid_policy: PeerUidPolicy::TuiOnly,
+        tokens: PrincipalTokenTable::new(),
+    };
+    let cred = Credential::PeerUid;
+    assert!(auth.authenticate(Some(10), &cred).is_err());
+    assert!(auth.authenticate_session(Some(10), &cred).is_err());
+    for policy in [
+        PeerUidPolicy::All,
+        PeerUidPolicy::TuiOnly,
+        PeerUidPolicy::Disabled,
+    ] {
+        auth.peer_uid_policy = policy;
+        for (peer, daemon) in [
+            (None, None),
+            (None, Some(10)),
+            (Some(10), None),
+            (Some(11), Some(10)),
+        ] {
+            auth.daemon_uid = daemon;
+            assert!(matches!(
+                auth.authenticate_client_session(peer, &cred, "tui"),
+                Err(ApiError::Denied { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn client_aware_default_preserves_custom_session_authentication() {
+    struct SessionAuth;
+    impl Authenticator for SessionAuth {
+        fn authenticate(&self, _: Option<u32>, _: &Credential) -> Result<Principal, ApiError> {
+            panic!("expected the session override")
+        }
+
+        fn authenticate_session(
+            &self,
+            peer_uid: Option<u32>,
+            credential: &Credential,
+        ) -> Result<(Principal, Option<BbThreadId>), ApiError> {
+            assert_eq!(peer_uid, Some(10));
+            assert!(matches!(credential, Credential::Token { token } if token == "example"));
+            Ok((
+                Principal::Worker {
+                    wave: WaveSlug::parse("wave").unwrap(),
+                    role: RoleName::parse("reviewer").unwrap(),
+                },
+                Some(BbThreadId::parse("thread-1").unwrap()),
+            ))
+        }
+    }
+    let token = Credential::Token {
+        token: "example".into(),
+    };
+    let (_, thread) = SessionAuth
+        .authenticate_client_session(Some(10), &token, "mcp")
+        .unwrap();
+    assert_eq!(thread.unwrap().as_str(), "thread-1");
+}
+
 #[tokio::test]
 async fn principal_tokens_and_worker_token_files_authenticate_seat_worker_operator() {
     use std::os::unix::fs::PermissionsExt;
@@ -1295,6 +1363,7 @@ async fn principal_tokens_and_worker_token_files_authenticate_seat_worker_operat
     let mem_auth = PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(uid),
+        peer_uid_policy: Default::default(),
         tokens: table,
     };
     assert_eq!(
@@ -1329,6 +1398,7 @@ async fn serve_listener_with_hooks_fires_raii_disconnect_on_eof_and_abort() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(uid),
+        peer_uid_policy: Default::default(),
         tokens: table,
     });
 
@@ -1483,6 +1553,7 @@ async fn disconnect_hook_waits_for_and_aborts_in_flight_calls_before_firing() {
     let auth: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(uid),
+        peer_uid_policy: Default::default(),
         tokens: table,
     });
 
@@ -1722,6 +1793,7 @@ async fn redial_fatal_on_revoked_token_terminates_watches_and_calls() {
     let auth1: Arc<dyn Authenticator> = Arc::new(PrincipalAuthenticator {
         operator: SeatName::parse("owner").unwrap(),
         daemon_uid: Some(daemon_uid),
+        peer_uid_policy: Default::default(),
         tokens,
     });
     let server1 = tokio::spawn(serve_listener(listener1, toy_router(&journal), auth1));

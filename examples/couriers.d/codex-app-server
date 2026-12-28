@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reference couriers.d/ adapter for Codex `app-server` threads.
 
-Speaks Codex `app-server` JSON-RPC 2.0 (`initialize` -> `initialized` -> `turn/start`
-with `{"threadId": <codex-thread-id>, "input": [...]}`) over RFC 6455 WebSocket on
+Reads the Codex thread state, then starts an idle turn or steers a matching
+in-progress turn via app-server JSON-RPC 2.0 over RFC 6455 WebSocket on
 either an `AF_UNIX` listener (`codex app-server --listen unix://<path>`) or a TCP
 `ws://host:port` listener (`CODEX_APP_SERVER_SOCKET` or `CODEX_APP_SERVER_URL`).
 
@@ -24,6 +24,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -31,6 +32,7 @@ import urllib.parse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024
+MAX_DIGESTS = 64
 
 
 def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> int:
@@ -44,23 +46,34 @@ def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> 
     return 0
 
 
+def matches(pattern: str, value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
 def format_nudge(claim: dict) -> str:
-    seat = claim.get("seat", "unknown")
-    incarnation = claim.get("incarnation_id", "unknown")
-    canary = claim.get("canary_token")
-    if canary:
-        return (
-            f"[rex-wave canary] Confirm session for @{seat} ({incarnation}):\n"
-            f"rex-wave presence confirm-canary --seat {seat} --incarnation {incarnation} --canary {canary}"
-        )
-    refs = claim.get("referents") or []
-    lines = [f"[rex-wave mail] {len(refs)} letter(s) waiting for @{seat}:"]
-    for ref in refs[:8]:
-        sha16 = str(ref.get("sha256", ""))[:16]
-        lines.append(
-            f"- {sha16} from @{ref.get('from', 'unknown')}: {ref.get('subject', '(no subject)')}"
-        )
-    lines.append(f"Run `rex-wave mail check --seat {seat}`.")
+    seat = claim.get("seat")
+    refs = claim.get("referents")
+    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+        raise ValueError("invalid pointer")
+    if "canary_token" in claim:
+        canary = claim["canary_token"]
+        incarnation = claim.get("incarnation_id")
+        if (
+            refs
+            or not matches(r"rwc_[0-9a-f]{32}", canary)
+            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
+        ):
+            raise ValueError("invalid canary")
+        return f"[rex-wave canary]\nseat: {seat}\nincarnation: {incarnation}\nchallenge: {canary}"
+    if not refs or any(
+        not isinstance(ref, dict) or not matches(r"[0-9a-f]{64}", ref.get("sha256"))
+        for ref in refs
+    ):
+        raise ValueError("invalid referents")
+    lines = ["[rex-wave mail]", f"seat: {seat}", f"count: {len(refs)}", "sha256:"]
+    lines.extend(ref["sha256"] for ref in refs[:MAX_DIGESTS])
+    if len(refs) > MAX_DIGESTS:
+        lines.append(f"omitted: {len(refs) - MAX_DIGESTS}")
     return "\n".join(lines)
 
 
@@ -202,8 +215,31 @@ def read_rpc_response(ws: WsConnection, target_id: int) -> dict:
             if not stripped:
                 continue
             msg = json.loads(stripped)
-            if isinstance(msg, dict) and msg.get("id") == target_id:
+            if isinstance(msg, dict) and msg.get("id") == target_id and "method" not in msg:
+                if "result" not in msg and "error" not in msg:
+                    raise ValueError("missing JSON-RPC result or error")
                 return msg
+
+
+def rpc(ws: WsConnection, request_id: int, method: str, params: dict) -> dict:
+    req = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+    ws.send_text(json.dumps(req, separators=(",", ":")))
+    return read_rpc_response(ws, request_id)
+
+
+def rpc_error_message(reply: dict) -> str:
+    err = reply["error"]
+    return str(err.get("message") or err) if isinstance(err, dict) else str(err)
+
+
+def thread_gone(message: str) -> bool:
+    lower = message.lower().replace("_", " ")
+    return "thread" in lower and any(
+        phrase in lower for phrase in (
+            "not found", "threadnotfound", "no such", "unknown thread", "no rollout found",
+            "archived", "deleted", "does not exist", "invalid thread id",
+        )
+    )
 
 
 def connect_endpoint(target: str, timeout: float) -> tuple[socket.socket, str, str]:
@@ -238,59 +274,69 @@ def send_jsonrpc_ws(target: str, thread_id: str, prompt: str, timeout: float) ->
                 return emit("deferred", f"ws-http-{status_code}", status_line[:240])
             return emit("unknown", f"ws-http-{status_code or 'bad'}", status_line[:240])
 
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "rex-wave-courier", "version": "0.1.0"},
-                "capabilities": {},
-            },
-        }
-        ws.send_text(json.dumps(init_req, separators=(",", ":")))
-        init_resp = read_rpc_response(ws, 1)
+        init_resp = rpc(ws, 1, "initialize", {
+            "clientInfo": {"name": "rex-wave-courier", "version": "0.1.0"},
+            "capabilities": {},
+        })
         if "error" in init_resp:
-            return emit("unknown", "rpc-init-failed", json.dumps(init_resp["error"])[:240])
+            return emit("unknown", "rpc-init-failed", rpc_error_message(init_resp)[:240])
 
         notif = {"jsonrpc": "2.0", "method": "initialized", "params": {}}
         ws.send_text(json.dumps(notif, separators=(",", ":")))
 
-        turn_req = {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": prompt}],
-            },
-        }
-        ws.send_text(json.dumps(turn_req, separators=(",", ":")))
+        read = rpc(ws, 2, "thread/read", {"threadId": thread_id, "includeTurns": False})
+        if "error" in read:
+            message = rpc_error_message(read)
+            if thread_gone(message):
+                return emit("refused", "address-gone", message[:240])
+            return emit("deferred", "thread-unavailable", message[:240])
+        result = read["result"]
+        thread = result.get("thread") if isinstance(result, dict) else None
+        if not isinstance(thread, dict) or thread.get("id") != thread_id:
+            return emit("refused", "address-gone", "thread/read returned no matching thread")
+
+        status = thread.get("status")
+        kind = status.get("type") if isinstance(status, dict) else status
+        flags = (status if isinstance(status, dict) else thread).get("activeFlags", [])
+        params = {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]}
+        if kind == "idle":
+            method, request_id = "turn/start", 3
+        elif kind == "active" and flags == []:
+            page = rpc(ws, 3, "thread/turns/list", {
+                "threadId": thread_id, "sortDirection": "desc", "limit": 1, "itemsView": "notLoaded",
+            })
+            if "error" in page:
+                return emit("deferred", "turn-transition", rpc_error_message(page)[:240])
+            result = page["result"]
+            turns = result.get("data") if isinstance(result, dict) else None
+            turn = turns[0] if isinstance(turns, list) and turns else None
+            if not isinstance(turn, dict) or turn.get("status") != "inProgress":
+                return emit("deferred", "turn-transition")
+            turn_id = turn.get("id")
+            if not isinstance(turn_id, str) or not turn_id.strip():
+                return emit("deferred", "turn-transition")
+            params["expectedTurnId"] = turn_id
+            method, request_id = "turn/steer", 4
+        else:
+            return emit("deferred", "thread-unavailable")
+
+        # A failed sendall can leave the caller uncertain how much reached the server.
         dispatched_turn = True
-        turn_resp = read_rpc_response(ws, 2)
-        if "error" not in turn_resp:
+        reply = rpc(ws, request_id, method, params)
+        if "error" not in reply:
             return emit("rung")
-        err_obj = turn_resp.get("error") or {}
-        err_msg = str(err_obj.get("message") or err_obj)
-        lower = err_msg.lower()
-        if "thread" in lower and any(
-            kw in lower
-            for kw in (
-                "not found",
-                "unknown",
-                "no such",
-                "archived",
-                "deleted",
-                "invalid thread id",
-            )
-        ):
-            return emit("refused", "address-gone", err_msg[:240])
-        if "busy" in lower or "active turn" in lower or "in progress" in lower:
-            return emit("deferred", "turn-active", err_msg[:240])
-        return emit("unknown", "rpc-error", err_msg[:240])
-    except TimeoutError:
+        message = rpc_error_message(reply)
+        if method == "turn/steer":
+            return emit("deferred", "steer-rejected", message[:240])
+        if thread_gone(message):
+            return emit("refused", "address-gone", message[:240])
+        if any(word in message.lower() for word in ("busy", "active turn", "in progress")):
+            return emit("deferred", "turn-transition", message[:240])
+        return emit("unknown", "rpc-error", message[:240])
+    except (TimeoutError, socket.timeout):
         if dispatched_turn:
-            return emit("unknown", "timeout", "codex turn/start timed out after dispatch")
-        return emit("deferred", "connect-timeout", "codex app-server handshake timed out")
+            return emit("unknown", "timeout", "codex app-server timed out after dispatch")
+        return emit("deferred", "connect-timeout", "codex app-server timed out before dispatch")
     except EOFError as err:
         if dispatched_turn:
             return emit("unknown", "eof-after-dispatch", str(err))
@@ -314,10 +360,19 @@ def main() -> int:
     except Exception as err:
         return emit("unknown", "invalid-claim", str(err))
 
+    if not isinstance(claim, dict):
+        return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
         return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
 
-    endpoint = claim.get("endpoint") or {}
+    try:
+        message = format_nudge(claim)
+    except ValueError:
+        return emit("refused", "invalid-pointer")
+
+    endpoint = claim.get("endpoint")
+    if not isinstance(endpoint, dict):
+        return emit("unknown", "wrong-transport")
     if endpoint.get("transport") != "uds_session":
         return emit(
             "unknown",
@@ -348,7 +403,7 @@ def main() -> int:
         )
 
     timeout = float(os.environ.get("CODEX_APP_SERVER_TIMEOUT_SECS", "6"))
-    return send_jsonrpc_ws(target, thread_id, format_nudge(claim), timeout)
+    return send_jsonrpc_ws(target, thread_id, message, timeout)
 
 
 if __name__ == "__main__":

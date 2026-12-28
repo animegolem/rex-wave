@@ -9,7 +9,7 @@
 //!
 //! Auth happens once per connection, in `Hello`, and yields the session
 //! [`Principal`]:
-//! * Unix socket + peer uid == daemon uid -> `Operator{seat}` (TUI, CLI);
+//! * matching Unix peer uid, subject to [`PeerUidPolicy`] -> `Operator{seat}`;
 //! * `Token` minted by `rex-wave token --seat sam` -> `Seat{sam}` (MCP);
 //! * the BB bridge runs in-process and never uses this crate.
 //!
@@ -27,8 +27,8 @@ mod wire;
 pub mod worker_tokens;
 
 pub use auth::{
-    Authenticator, Credential, PrincipalAuthenticator, PrincipalTokenTable, StateDirAuthenticator,
-    read_private_file,
+    Authenticator, Credential, PeerUidPolicy, PrincipalAuthenticator, PrincipalTokenTable,
+    StateDirAuthenticator, read_private_file,
 };
 pub use client::{ConnectError, RemoteClient};
 pub use server::{

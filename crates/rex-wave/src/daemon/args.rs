@@ -1,5 +1,6 @@
 use rex_wave_api::{Principal, SystemPart};
 use rex_wave_t3::{T3AuthSource, T3Config, T3EndpointSource, T3Origin, runtime_file_path};
+use rex_wave_transport::PeerUidPolicy;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +19,7 @@ pub enum RunnerMode {
     Claude,
     Codex,
     Native,
+    None,
 }
 
 impl RunnerMode {
@@ -30,8 +32,25 @@ impl RunnerMode {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Native => "native",
+            Self::None => "none",
         }
     }
+}
+
+// Keep clap out of the transport library.
+fn peer_uid_policy_parser() -> impl clap::builder::TypedValueParser<Value = PeerUidPolicy> {
+    use clap::builder::{EnumValueParser, TypedValueParser};
+    #[derive(Clone, clap::ValueEnum)]
+    enum Policy {
+        All,
+        TuiOnly,
+        Disabled,
+    }
+    EnumValueParser::<Policy>::new().map(|value| match value {
+        Policy::All => PeerUidPolicy::All,
+        Policy::TuiOnly => PeerUidPolicy::TuiOnly,
+        Policy::Disabled => PeerUidPolicy::Disabled,
+    })
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -51,9 +70,9 @@ pub struct DaemonArgs {
     /// BB plugin bridge bearer token.
     #[arg(long, env = "REX_WAVE_BB_TOKEN", default_value = "")]
     pub bb_token: String,
-    /// Worker host runner backend (`bb`, `t3`, `both`, `acp`, `claude`, `codex`, or `native`).
+    /// Worker host runner backend. Use `none` to disable all runner bridges and hosts.
     /// Defaults to `both` when T3 is configured or a local T3 runtime exists, otherwise `bb`.
-    /// Native runners (`acp:*`, `claude:*`, `codex:*`) are always registered alongside.
+    /// Other modes also register native runners (`acp:*`, `claude:*`, `codex:*`).
     #[arg(long, env = "REX_WAVE_RUNNER", value_enum)]
     pub runner: Option<RunnerMode>,
     /// T3 Code base directory (default: `~/.t3`).
@@ -68,6 +87,11 @@ pub struct DaemonArgs {
     /// Operator seat name bound to peer-UID sessions and unauthenticated loopback HTTP.
     #[arg(long, env = "REX_WAVE_OPERATOR", default_value = "owner")]
     pub operator: String,
+    /// Tokenless operator login. `tui-only` trusts a self-reported client label.
+    /// Use `disabled` to require a token for every client. Defaults to `all`
+    /// unless house.json sets peer_uid_tui_only.
+    #[arg(long, env = "REX_WAVE_PEER_UID_POLICY", value_parser = peer_uid_policy_parser())]
+    pub peer_uid_policy: Option<PeerUidPolicy>,
     /// Local machine identifier stamped on presence bindings (`OneMachineRings`).
     #[arg(long, env = "REX_WAVE_MACHINE_ID")]
     pub machine_id: Option<String>,
@@ -75,8 +99,8 @@ pub struct DaemonArgs {
     #[arg(long, env = "REX_WAVE_WAKE_BELL")]
     pub wake_bell: Option<SocketAddr>,
     /// Optional loopback HTTP/1.1 + SSE API listener (`127.0.0.1:<port>` or `[::1]:<port>`).
-    /// Opt-in for single-user machines: unauthenticated loopback requests run as `Principal::Operator`
-    /// without Unix peer-UID checks, while `Authorization: Bearer <token>` pins to a seat or worker.
+    /// The `all` policy allows unauthenticated loopback requests as operator.
+    /// Other policies require `Authorization: Bearer <token>`.
     #[arg(long)]
     pub http: Option<SocketAddr>,
     /// `MailUnrung` reconnect grace window in milliseconds (tests shorten it).

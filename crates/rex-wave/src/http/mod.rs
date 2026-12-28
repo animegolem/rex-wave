@@ -3,8 +3,8 @@
 //! Enforces loopback-only bind, bounded concurrent connections, loopback
 //! `Host`, matching loopback `Origin`, `Sec-Fetch-Site: same-origin|none`,
 //! CSRF header/content-type checks on mutating methods, authentication and
-//! route validation *before* reading request bodies, unauthenticated
-//! `Principal::Operator` pinning, Bearer token authentication, and
+//! route validation *before* reading request bodies, policy-controlled
+//! `Principal::Operator` fallback, Bearer token authentication, and
 //! `404 Not Found` visibility masking.
 
 mod routes;
@@ -25,7 +25,7 @@ use wire::{
 
 use rex_wave_api::SeatName;
 use rex_wave_runtime::Router;
-use rex_wave_transport::Authenticator;
+use rex_wave_transport::{Authenticator, PeerUidPolicy};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -221,11 +221,15 @@ async fn handle_connection(
         return write_error_response(&mut write_half, &err).await;
     }
 
-    let (principal, worker_thread) =
-        match authenticate_request(&head.headers, auth.as_ref(), &operator) {
-            Ok(pair) => pair,
-            Err(err) => return write_error_response(&mut write_half, &err).await,
-        };
+    let (principal, worker_thread) = match authenticate_request(
+        &head.headers,
+        auth.as_ref(),
+        &operator,
+        auth.peer_uid_policy() == PeerUidPolicy::All,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => return write_error_response(&mut write_half, &err).await,
+    };
 
     let route = match match_route(head.method, &head.path) {
         Ok(r) => r,

@@ -1,7 +1,7 @@
 use super::format::CliError;
 use rex_wave::daemon;
 use rex_wave_api::{ApiError, RunnerKind};
-use rex_wave_transport::{ConnectError, Credential, Endpoint, RemoteClient};
+use rex_wave_transport::{ConnectError, Credential, Endpoint, PeerUidPolicy, RemoteClient};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -288,6 +288,14 @@ pub async fn connect_or_autostart_tui(
     if let Some(runner) = profile.runner {
         cmd.env_remove("REX_WAVE_RUNNER");
         cmd.arg("--runner").arg(runner.as_cli_str());
+    }
+    if let Some(policy) = profile.peer_uid_policy {
+        cmd.env_remove("REX_WAVE_PEER_UID_POLICY");
+        cmd.arg("--peer-uid-policy").arg(match policy {
+            PeerUidPolicy::All => "all",
+            PeerUidPolicy::TuiOnly => "tui-only",
+            PeerUidPolicy::Disabled => "disabled",
+        });
     }
     if let Some(ref t3_home) = profile.t3_home {
         cmd.env_remove("REX_WAVE_T3_HOME");

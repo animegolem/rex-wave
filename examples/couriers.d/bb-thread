@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+MAX_DIGESTS = 64
 
 
 def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> int:
@@ -35,23 +38,34 @@ def emit(outcome: str, reason: str | None = None, detail: str | None = None) -> 
     return 0
 
 
+def matches(pattern: str, value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
 def format_nudge(claim: dict) -> str:
-    seat = claim.get("seat", "unknown")
-    incarnation = claim.get("incarnation_id", "unknown")
-    canary = claim.get("canary_token")
-    if canary:
-        return (
-            f"[rex-wave canary] Confirm thread route for @{seat} ({incarnation}):\n"
-            f"rex-wave presence confirm-canary --seat {seat} --incarnation {incarnation} --canary {canary}"
-        )
-    refs = claim.get("referents") or []
-    lines = [f"[rex-wave mail] {len(refs)} letter(s) waiting for @{seat}:"]
-    for ref in refs[:8]:
-        sha16 = str(ref.get("sha256", ""))[:16]
-        lines.append(
-            f"- {sha16} from @{ref.get('from', 'unknown')}: {ref.get('subject', '(no subject)')} ({ref.get('path', '')})"
-        )
-    lines.append(f"Run `rex-wave mail check --seat {seat}`.")
+    seat = claim.get("seat")
+    refs = claim.get("referents")
+    if not matches(r"[-a-z0-9_.]{1,32}", seat) or not isinstance(refs, list):
+        raise ValueError("invalid pointer")
+    if "canary_token" in claim:
+        canary = claim["canary_token"]
+        incarnation = claim.get("incarnation_id")
+        if (
+            refs
+            or not matches(r"rwc_[0-9a-f]{32}", canary)
+            or not matches(r"[-a-zA-Z0-9_.:]{1,128}", incarnation)
+        ):
+            raise ValueError("invalid canary")
+        return f"[rex-wave canary]\nseat: {seat}\nincarnation: {incarnation}\nchallenge: {canary}"
+    if not refs or any(
+        not isinstance(ref, dict) or not matches(r"[0-9a-f]{64}", ref.get("sha256"))
+        for ref in refs
+    ):
+        raise ValueError("invalid referents")
+    lines = ["[rex-wave mail]", f"seat: {seat}", f"count: {len(refs)}", "sha256:"]
+    lines.extend(ref["sha256"] for ref in refs[:MAX_DIGESTS])
+    if len(refs) > MAX_DIGESTS:
+        lines.append(f"omitted: {len(refs) - MAX_DIGESTS}")
     return "\n".join(lines)
 
 
@@ -71,10 +85,19 @@ def main() -> int:
     except Exception as err:
         return emit("unknown", "invalid-claim", str(err))
 
+    if not isinstance(claim, dict):
+        return emit("refused", "invalid-pointer")
     if claim.get("schema") != 1:
         return emit("unknown", "unsupported-schema", f"schema={claim.get('schema')}")
 
-    endpoint = claim.get("endpoint") or {}
+    try:
+        message = format_nudge(claim)
+    except ValueError:
+        return emit("refused", "invalid-pointer")
+
+    endpoint = claim.get("endpoint")
+    if not isinstance(endpoint, dict):
+        return emit("unknown", "wrong-transport")
     if endpoint.get("transport") != "bb_thread":
         return emit(
             "unknown",
@@ -96,7 +119,7 @@ def main() -> int:
     # BB server-contract `/api/v1/threads/:id/send` (`SendMessageRequest`):
     body = json.dumps(
         {
-            "input": [{"type": "text", "text": format_nudge(claim)}],
+            "input": [{"type": "text", "text": message}],
             "mode": "auto",
         }
     ).encode("utf-8")
