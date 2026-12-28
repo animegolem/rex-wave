@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(
     name = "rex-wave",
-    version,
+    version = env!("REX_WAVE_VERSION"),
     about = "Waves, #channels, DMs, kanban, tasks, presence, and notifications for BB + T3 + Rex"
 )]
 pub struct Cli {

@@ -644,6 +644,12 @@ async fn runner_none_never_dials_configured_bridges_and_health_reports_revision(
         env!("REX_WAVE_VERSION"),
         format!("{} ({sha})", env!("CARGO_PKG_VERSION"))
     );
+    let ver_out = rex_wave(&dir.0).arg("--version").output().unwrap();
+    assert!(ver_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_out.stdout).trim(),
+        format!("rex-wave {}", env!("REX_WAVE_VERSION"))
+    );
     assert_eq!(
         send_http(daemon.http, "GET", "/v1/presence", &[], None)
             .await
